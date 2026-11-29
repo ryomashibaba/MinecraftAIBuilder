@@ -15,6 +15,19 @@ test('arbitrary brief prepares the real owned adapter without network and change
  assert.notEqual(a.requestSha256,b.requestSha256);assert.notEqual(a.briefSha256,b.briefSha256);
  await assert.rejects(prepareR125StudioNewRequest({...input,model:'unapproved'}));
 });
+test('owned Studio wire exposes optional full-block facade detail without review-only overlays',async()=>{
+ let wire;
+ const request=await prepareR125StudioNewRequest(input,{onWireBody:body=>{wire=JSON.parse(body);}});
+ assert.equal(request.modelPostCount,0);
+ for(const v of wire.response_format.json_schema.schema.anyOf){
+  assert.deepEqual(v.properties.windowRelief.enum,['hoods','surrounds']);
+  assert.deepEqual(v.properties.wallRelief.enum,['pilasters','framed-bays']);
+  assert.ok(!v.required.includes('windowRelief')&&!v.required.includes('wallRelief'));
+  assert.ok(!Object.hasOwn(v.properties,'blockPalette')&&!Object.hasOwn(v.properties,'roofSurface'));
+ }
+ assert.match(wire.messages[0].content,/FULL-BLOCK FACADE DETAIL/);
+ assert.equal(wire.max_tokens,4096);
+});
 test('owned Studio wire omits speculative observation but retains explicit work-view requests',async()=>{
  const wireFor=async prompt=>{
   let wire;const req=await prepareR125StudioNewRequest({...input,prompt},{onWireBody:body=>{wire=body;}});
