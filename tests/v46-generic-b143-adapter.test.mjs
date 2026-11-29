@@ -89,3 +89,31 @@ test('generic review rejects changed revision identity',async()=>{
  const {generateGenericReview}=await import('../source/ai/v46-generic-review.mjs');
  await assert.rejects(generateGenericReview({model:'test-local',prompt,previousDesign:{...design,id:'other-ring'},fetcher:async()=>({ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({design,explanation:'Ring geometry.',assumptions:[]})}}]})})}),/REVISION_ID_CHANGED/);
 });
+
+
+test('offline preparation captures the exact later generic dispatch bytes without network',async()=>{
+ const {generateGenericReview,prepareGenericReviewRequest}=await import('../source/ai/v46-generic-review.mjs');
+ const {createHash}=await import('node:crypto');
+ let captured,actual,calls=0;
+ const options={model:'test-local',prompt,endpoint:'http://127.0.0.1:11435/v1/chat/completions',boundsLimit:{width:40,height:20,depth:50},maxOutputTokens:4096};
+ const prepared=await prepareGenericReviewRequest({...options,fetcher:async()=>{throw Error('must not use caller transport');}},{onWireBody:body=>{captured=body;}});
+ assert.equal(prepared.modelPostCount,0);
+ assert.equal(prepared.requestSha256,createHash('sha256').update(captured).digest('hex'));
+ await generateGenericReview({...options,fetcher:async(url,init)=>{
+  calls++;actual=init.body;assert.equal(url,prepared.endpoint);
+  return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({design,explanation:'Ring geometry.',assumptions:[]})}}]})};
+ }});
+ assert.equal(calls,1);
+ assert.equal(actual,captured);
+ const changed=await prepareGenericReviewRequest({...options,boundsLimit:{width:41,height:20,depth:50}});
+ assert.notEqual(changed.requestSha256,prepared.requestSha256);
+});
+test('offline preparation propagates invalid input and cancellation without invoking callback',async()=>{
+ const {prepareGenericReviewRequest}=await import('../source/ai/v46-generic-review.mjs');
+ let called=false;
+ const capture={onWireBody:()=>{called=true;}};
+ await assert.rejects(prepareGenericReviewRequest({model:'test-local',prompt,boundsLimit:{width:1,height:20,depth:50}},capture),/INVALID_B143_BOUNDS_LIMIT/);
+ const controller=new AbortController();controller.abort();
+ await assert.rejects(prepareGenericReviewRequest({model:'test-local',prompt,signal:controller.signal},capture),/CANCELLED/);
+ assert.equal(called,false);
+});
