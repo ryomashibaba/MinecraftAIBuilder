@@ -610,6 +610,27 @@ export function r125ResponseFormatForEndpoint(endpoint,{observationRequired=fals
     ownedSchema===true&&endpoint==='http://127.0.0.1:11435/v1/chat/completions'){
   const schema=structuredClone(R125_ARCHITECTURE_RESPONSE_SCHEMA);
   if(spatialTreeOnly)schema.anyOf=[schema.anyOf[0]];
+  // The optional conventional recessed court needs six clear room cells
+  // across, plus three recessed and two approach cells behind the wall.
+  // A conservative, non-template authoring envelope leaves those spans
+  // even at the extreme allowed split ratios. Ordinary entrances and
+  // independently attached spatial-tree volumes keep their full grammar.
+  if(ownedSchema&&revisionBase===null){
+   for(const variant of schema.anyOf){
+    if(!variant.required.includes('entry')||!variant.required.includes('expression'))continue;
+    variant.properties.footprint=r125obj({width:r125int(20,32),depth:r125int(20,32)},['width','depth']);
+    const level=variant.properties.levels.items;
+    const balanced=[40,45,50,55,60];
+    level.properties.splitPercent={type:'integer',enum:balanced};
+    level.properties.spaces.maxItems=3;
+    level.anyOf=level.anyOf.filter(v=>v.properties.spaces.maxItems<=3);
+    for(const shape of level.anyOf){
+     shape.properties.splitPercent={type:'integer',enum:balanced};
+     if(shape.properties.secondarySplitPercent)
+      shape.properties.secondarySplitPercent.enum=[45,50,55];
+    }
+   }
+  }
   // Ordinary Studio briefs do not need a speculative internal staff-view
   // relation. Constrain the authoring grammar, not the returned geometry.
   // Explicit work-view briefs and existing revision relations retain it.
@@ -687,7 +708,7 @@ onNormalizedModelPlan=null,signal,allowDelegatedDimensions=false,ownedSchema=fal
   revisionContext=null}={}){
   if(typeof prompt!=='string'||prompt.length<8||prompt.length>8000)
    refuse('INVALID_MODEL_REQUEST');
-  const revisionSystem=system+(spatialTreeOnly?'\nHOST-SELECTED EXPERIMENTAL RESPONSE FORM: This one trial is constrained to the existing spatial-tree JSON variant. This selects only the representation; it does not prescribe room count beyond the brief, room dimensions, attachment directions/shifts, roof heights/forms, or fixture choices. The author must choose those. The conventional variants are unavailable in this explicitly constrained experiment.':'')+(revisionContext?.sourceDiagnosis?'\nSOURCE DIAGNOSTIC REVISION: The supplied previousSourceDiagnosis is deterministic R125 compiler evidence, not a HOST proposal. Correct the named failure in your own complete R125 plan, preserve useful authored geometry and equipment when possible, and never report a diagnostic-only or HOST-adjusted result as your source.':'')+(revisionContext===null?'':'\n'+[
+  const revisionSystem=system+(ownedSchema&&revisionContext===null?'\nCONVENTIONAL RECESSED ENTRY: choose entry.shelterDepth:3 only when a six-wide three-deep recess genuinely improves arrival. This optional variant needs a 20..32 by 20..32 footprint, two or three rooms, primary split 40..60%, secondary split 45..55%. For x-split choose an explicit public/shared entryZone; for z-split enter the public/shared first room. Reserve six contiguous clear cells across the entry room and five cells behind its facade (three recessed plus two interior approach); furniture must remain outside the recess and circulation. If that does not suit the brief, choose a normal entrance or another compatible author-selected form. Do not add an optional recess just to appear elaborate. Spatial-tree projecting shelters have their own geometry rules.':'')+(spatialTreeOnly?'\nHOST-SELECTED EXPERIMENTAL RESPONSE FORM: This one trial is constrained to the existing spatial-tree JSON variant. This selects only the representation; it does not prescribe room count beyond the brief, room dimensions, attachment directions/shifts, roof heights/forms, or fixture choices. The author must choose those. The conventional variants are unavailable in this explicitly constrained experiment.':'')+(revisionContext?.sourceDiagnosis?'\nSOURCE DIAGNOSTIC REVISION: The supplied previousSourceDiagnosis is deterministic R125 compiler evidence, not a HOST proposal. Correct the named failure in your own complete R125 plan, preserve useful authored geometry and equipment when possible, and never report a diagnostic-only or HOST-adjusted result as your source.':'')+(revisionContext===null?'':'\n'+[
   'REVISION MODE — HIGHEST PRIORITY: read previousArchitecturePlan and revisionRequest. The requested scope controls the revision. When asked for a partial improvement, preserve all unaffected authored fields exactly, including footprint, room topology, exterior roof, entry and daylight unless the request requires changing them. Do not enlarge the building just to make placement easier. When a whole-building redesign is requested, freely reconsider the relevant geometry. When revisionRequest calls for independent activities or rooms, represent them with independently authored spaces and purposes; do not combine them in a way the request rejects. A response that changes only unrelated fields while leaving the requested deficiency unresolved is a failed revision.',
   'When revisionRequest asks for richer function, choose fixtures for actual activities in their own rooms, use existing space efficiently, and keep clear two-wide routes. Do not add equipment merely to increase the fixture count; each added role must serve the original purpose or requested change. Only resize rooms when necessary and permitted by the request. When it asks for a less box-like building or a new spatial composition, choose and declare a supported R125 massing/topology feature that changes the actual authored volumes or plan shape; decorative fins or a roof profile alone do not change a rectangular shell. Select any supported geometry that fits—spatial-tree is optional, never mandatory—and do not claim geometry that is absent from your JSON.',
   'Before answering, compare the complete proposed JSON to previousArchitecturePlan and every requirement in revisionRequest. Check that the requested improvement is represented, unchanged fields stay unchanged, and every new fixture has a functional reason. Preserve an already suitable opening or roof rather than choosing a new one gratuitously. Return only one complete R125 ArchitecturePlan JSON; do not claim it passed source, walking, or art review.'

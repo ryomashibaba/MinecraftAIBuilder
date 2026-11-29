@@ -37,6 +37,38 @@ test('owned Studio wire omits speculative observation but retains explicit work-
  assert.ok(wire.response_format.json_schema.schema.anyOf.every(v=>Object.hasOwn(v.properties,'observationLink')&&v.required.includes('observationLink')));
  assert.match(JSON.parse(wire.messages[1].content).observationRelationRule,/REQUIRED BY THIS BRIEF/);
 });
+test('owned conventional court authoring envelope preserves feasible entry spans without changing other variants',async()=>{
+ let wire;
+ await prepareR125StudioNewRequest(input,{onWireBody:body=>{wire=JSON.parse(body);}});
+ const variants=wire.response_format.json_schema.schema.anyOf;
+ const court=variants.find(v=>v.required.includes('entry')&&v.required.includes('expression'));
+ assert.ok(court);
+ assert.equal(court.properties.footprint.properties.width.minimum,20);
+ assert.equal(court.properties.footprint.properties.depth.minimum,20);
+ const level=court.properties.levels.items;
+ assert.equal(level.properties.spaces.maxItems,3);
+ assert.equal(level.anyOf.length,2);
+ for(const shape of level.anyOf){
+  assert.deepEqual(shape.properties.splitPercent.enum,[40,45,50,55,60]);
+  if(shape.properties.secondarySplitPercent)assert.deepEqual(shape.properties.secondarySplitPercent.enum,[45,50,55]);
+ }
+ // Exhaustive rectangular dimension check against the actual compiler's
+ // envelope/partition formulas. Not a claim that fixtures or routes pass.
+ for(let w=20;w<=32;w++)for(let d=20;d<=32;d++)for(const pct of level.properties.splitPercent.enum){
+  const x=Math.max(5,Math.min(w-6,Math.round(1+(w-3)*pct/100)));
+  const z=Math.max(5,Math.min(d-6,Math.round(1+(d-3)*pct/100)));
+  assert.ok(x-2>=6&&w-3-x>=6&&z-1>=6);
+  for(const secondary of [45,50,55]){
+   const k=Math.floor(1+(d-3)*secondary/100);
+   assert.ok(k-1>=6);
+  }
+ }
+ const ordinary=variants.filter(v=>v!==court);
+ assert.ok(ordinary.every(v=>v.properties.footprint.properties.width.minimum===16));
+ assert.ok(ordinary.some(v=>v.properties.levels.maxItems===2));
+ assert.ok(ordinary.some(v=>v.properties.entry?.properties.shelterDepth.enum.includes(1)));
+ assert.match(wire.messages[0].content,/CONVENTIONAL RECESSED ENTRY/);
+});
 test('request mismatch and missing existing cross-project lease are pre-POST HOLD',async()=>{
  const request=await prepareR125StudioNewRequest(input);let stopped=0,posts=0;
  const controller={headSha:input.headSha,servicePid:123,checkResourceSafety(){throw Error('must not sample')},async stop(){stopped++;return {ownerStopConfirmed:true,monitorStopConfirmed:true}}};
