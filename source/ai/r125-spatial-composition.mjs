@@ -45,9 +45,10 @@ export function validateSpatialComposition(p){
   const optionalSpatialUse=Object.hasOwn(r,'spatialUse')?['spatialUse']:[];
   const optionalRoofForm=Object.hasOwn(r,'roofForm')?['roofForm']:[];
   const optionalRoofAxis=Object.hasOwn(r,'roofAxis')?['roofAxis']:[];
+  const optionalRoofRise=Object.hasOwn(r,'roofRise')?['roofRise']:[];
   const optionalFacadeRelief=Object.hasOwn(r,'facadeRelief')?['facadeRelief']:[];
-  if(!keys(r,i===0?['id','purpose','width','depth','roofY',...optionalDaylight,...optionalSpatialUse,...optionalRoofForm,...optionalRoofAxis,...optionalFacadeRelief]:
-    ['id','purpose','width','depth','roofY','attach',...optionalDaylight,...optionalSpatialUse,...optionalRoofForm,...optionalRoofAxis,...optionalFacadeRelief])||
+  if(!keys(r,i===0?['id','purpose','width','depth','roofY',...optionalDaylight,...optionalSpatialUse,...optionalRoofForm,...optionalRoofAxis,...optionalRoofRise,...optionalFacadeRelief]:
+    ['id','purpose','width','depth','roofY','attach',...optionalDaylight,...optionalSpatialUse,...optionalRoofForm,...optionalRoofAxis,...optionalRoofRise,...optionalFacadeRelief])||
    !slug(r.id)||seen.has(r.id)||!prose(r.purpose)||
    !int(r.width,6,14)||!int(r.depth,6,14)||!int(r.roofY,6,10)||
    (r.daylight!==undefined&&
@@ -56,6 +57,9 @@ export function validateSpatialComposition(p){
     (r.spatialUse!=='open-court'||i!==0||r.daylight!==undefined))||
    (r.facadeRelief!==undefined&&
     (r.facadeRelief!=='front-piers'||r.spatialUse==='open-court'))||
+   (Object.hasOwn(r,'roofRise')&&(!int(r.roofRise,2,4)||
+    !['gable','shed'].includes(r.roofForm)||
+    (r.roofForm==='gable'&&(r.roofAxis==='x'?r.width:r.depth)<2*r.roofRise+1)))||
    (r.roofForm===undefined&&r.roofAxis!==undefined)||
    (r.roofForm!==undefined&&
     (!['ridge','shed','gable','hip'].includes(r.roofForm)||!['x','z'].includes(r.roofAxis)||
@@ -116,7 +120,7 @@ export function compileSpatialComposition(value){
   wall:d.wall+(d.axis==='z'?sx:sz),
   along:d.along+(d.axis==='z'?sz:sx)}));
  const bounds={width:Math.max(...rooms.map(maxX))+3,
-  height:Math.max(...rooms.map(r=>r.roofY+(['gable','hip'].includes(r.roofForm)?4:2)))+1,
+  height:Math.max(...rooms.map(r=>r.roofY+Math.max(r.roofRise??0,['gable','hip'].includes(r.roofForm)?4:2)))+1,
   depth:Math.max(...rooms.map(maxZ))+3};
  if(bounds.width>128||bounds.depth>128)fail('BOUNDS');
  const elements=[],mat=plan.materials;
@@ -144,8 +148,13 @@ export function compileSpatialComposition(value){
     // MODEL-authored roofs. Historic ridge elements stay unchanged.
     // Shed rises toward positive roofAxis and has a sealed high end.
     const axis=r.roofAxis,n=axis==='x'?r.width:r.depth;
-    const rise=k=>r.roofForm==='shed'?
-     Math.min(2,Math.floor(k*3/n)):
+    // Explicit rise is an exact author-selected peak, not a cap or a HOST
+    // aesthetic substitution. Width validation guarantees at most one
+    // block of height change per column, so existing risers seal each step.
+    const rise=k=>r.roofRise!==undefined?
+     (r.roofForm==='shed'?Math.floor(k*r.roofRise/(n-1)):
+      Math.floor(Math.min(k,n-1-k)*r.roofRise/Math.floor((n-1)/2))):
+     r.roofForm==='shed'?Math.min(2,Math.floor(k*3/n)):
      r.roofForm==='gable'?taperedR125RidgeHeight(k,n,4):
       Math.min(2,Math.floor(Math.min(k,n-1-k)/2));
     for(let start=0;start<n;){
@@ -378,6 +387,7 @@ export function compileSpatialComposition(value){
    ...(r.daylight?{daylight:r.daylight}:{}),
    ...(r.facadeRelief?{facadeRelief:r.facadeRelief}:{}),
    ...(r.roofForm?{roofForm:r.roofForm,roofAxis:r.roofAxis}:{}),
+   ...(r.roofRise!==undefined?{roofRise:r.roofRise}:{}),
    ...(r.spatialUse?{spatialUse:r.spatialUse}:{})})),
   connectedDoors:doors.length,exteriorWindows:windows
  }};
