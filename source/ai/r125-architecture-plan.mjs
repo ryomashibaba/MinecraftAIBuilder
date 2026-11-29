@@ -463,9 +463,13 @@ export function validateArchitecturePlan(p){
      ...(Object.hasOwn(volume??{},'attach')?['attach']:[]),
      ...(Object.hasOwn(volume??{},'roofForm')?['roofForm']:[]),
      ...(Object.hasOwn(volume??{},'roofAxis')?['roofAxis']:[]),
+     ...(Object.hasOwn(volume??{},'roofRise')?['roofRise']:[]),
      ...(Object.hasOwn(volume??{},'facadeRelief')?['facadeRelief']:[])])&&
      integer(volume.width,6,14)&&integer(volume.depth,6,14)&&
      integer(volume.roofY,6,10)&&
+     (!Object.hasOwn(volume,'roofRise')||(integer(volume.roofRise,2,4)&&
+      ['gable','shed'].includes(volume.roofForm)&&
+      (volume.roofForm!=='gable'||(volume.roofAxis==='x'?volume.width:volume.depth)>=2*volume.roofRise+1)))&&
      (volume.facadeRelief===undefined||
       (volume.facadeRelief==='front-piers'&&space.spatialUse!=='open-court'))&&
      ((volume.roofForm===undefined&&volume.roofAxis===undefined)||
@@ -731,6 +735,7 @@ function compileR125SpatialArchitecturePlan(original){
    ...(space.volume.facadeRelief?{facadeRelief:space.volume.facadeRelief}:{}),
    ...(space.volume.roofForm?{roofForm:space.volume.roofForm,
     roofAxis:space.volume.roofAxis}:{}),
+   ...(space.volume.roofRise!==undefined?{roofRise:space.volume.roofRise}:{}),
    ...(space.volume.attach?{attach:space.volume.attach}:{}),
    ...(space.daylight?{daylight:space.daylight}:{}),
    ...(space.spatialUse?{spatialUse:space.spatialUse}:{})}))};
