@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {createB198GLocalModelAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
 import {compileDesign,verifyCompiled} from '../source/ai/b143-building-dsl.mjs';
 
@@ -93,7 +94,6 @@ test('generic review rejects changed revision identity',async()=>{
 
 test('offline preparation captures the exact later generic dispatch bytes without network',async()=>{
  const {generateGenericReview,prepareGenericReviewRequest}=await import('../source/ai/v46-generic-review.mjs');
- const {createHash}=await import('node:crypto');
  let captured,actual,calls=0;
  const options={model:'test-local',prompt,endpoint:'http://127.0.0.1:11435/v1/chat/completions',boundsLimit:{width:40,height:20,depth:50},maxOutputTokens:4096};
  const prepared=await prepareGenericReviewRequest({...options,fetcher:async()=>{throw Error('must not use caller transport');}},{onWireBody:body=>{captured=body;}});
@@ -172,4 +172,46 @@ test('owned generic runner stops before transport for mismatched request or leas
  }
  assert.equal(calls,0);
  assert.equal(stops,2);
+});
+
+test('owned generic lifecycle approves, monitors one POST, compiles, saves and settles', {timeout:15000}, async()=>{
+ const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
+ const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun}=
+  await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const prompt='Create a freestanding stone sculpture with a square base.';
+ const headSha='a'.repeat(40),model='qwen3:14b',digest='bdbd181c33f2ed1b31c972991882db3cf4d192569092138a7d29e973cd9debe8';
+ const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'square-sculpture',title:'Square sculpture',brief:'A square stone sculpture.',bounds:{width:8,height:8,depth:8},elements:[{id:'base',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[8,1,8]}],designOnly:true};
+ const request=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:32,height:20,depth:32}});
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-v46-owned-generic-')),outDir=path.join(root,'run');
+ let seq=0,posts=0,approvals=0,stops=0,loaded=false,observedResolve,probeCalls=0;
+ const observed=new Promise(resolve=>{observedResolve=resolve;});
+ const controller={headSha,port:11435,servicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),killOnCloseJob:true,configuredContextLength:16384,ollamaExecutableSha256:'d'.repeat(64),configuredParallelRequests:1,configuredMaxLoadedModels:1,configuredKeepAliveSeconds:0,cloudDisabled:true,configuredFlashAttention:false,configuredKvCacheType:'f16',configuredGpuOverheadBytes:0,configuredScheduleSpread:false,configuredMaxQueue:1,
+  async checkResourceSafety(){const now=Date.now();return {independentMonitorActive:true,ownedServiceInKillOnCloseJob:true,ownedServicePort:11435,ownedServicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),monitorHeartbeatEpochMs:now,monitorSequence:++seq,observedResourcesMiB:{ramFree:13000,commitHeadroom:23000,gpuFree:15000,gpuTotal:16384}};},
+  async stop(){stops++;return {ownerStopConfirmed:true,monitorStopConfirmed:true};}};
+ const calibratedResourceProbe=async({sensor,service,architectureRequestSha256,wireBody,mode,purpose,responseFormat})=>{
+  probeCalls++;
+  assert.equal(createHash('sha256').update(wireBody).digest('hex'),request.requestSha256);assert.equal(mode,'creation');assert.equal(purpose,'GENERIC_B143_REVIEW');assert.equal(responseFormat,'json_object');
+  const calibrated={...sensor,status:'SAFE_FOR_ONE_REQUEST',resourceSafetyCertified:true,inferenceMemoryPeakCalibrated:true,model,modelDigest:digest,contextLength:16384,maxOutputTokens:4096,calibrationProofSha256:'f'.repeat(64),calibrationResponseFormat:'json_object',calibrationOllamaExecutableSha256:controller.ollamaExecutableSha256,architectureRequestSha256,headSha,resourceCalibrationId:'injected-test-only',measuredAtEpochMs:Date.now(),sharedServiceIdle:true};
+  return calibrated;};
+ const fetcher=async(url,init)=>{
+  if(init.method==='POST'){
+   assert.equal(url,request.endpoint);assert.equal(createHash('sha256').update(init.body).digest('hex'),request.requestSha256);assert.equal(JSON.parse(init.body).response_format.type,'json_object');posts++;loaded=true;
+   return {ok:true,status:200,async text(){let timer;try{await Promise.race([observed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_NOT_OBSERVED')),4000);})]);}finally{clearTimeout(timer);}loaded=false;return JSON.stringify({choices:[{message:{content:JSON.stringify({design,explanation:'A stone sculpture.',assumptions:[]})},finish_reason:'stop'}]});}};
+  }
+  assert.equal(init.method,'GET');
+  if(url.endsWith('/api/tags'))return {ok:true,json:async()=>({models:[{name:model,digest,size:9276198565,details:{quantization_level:'Q4_K_M'}}]})};
+  if(url==='http://127.0.0.1:11435/api/ps'&&loaded)return {ok:true,json:async()=>{observedResolve();return {models:[{name:model,digest,context_length:16384,size:9276198565,size_vram:9276198565}]};}};
+  return {ok:true,json:async()=>({models:[]})};
+ };
+ try{
+  const result=await runR125ArchitecturePlanOwned({model,prompt,outDir,boundsLimit:request.effectiveBoundsLimit},{controller,studioRequest:request,projectLease:{assertHeld:async()=>true},calibratedResourceProbe,exactRequestApprovalVerifier:async value=>{approvals++;assert.equal(value.purpose,'GENERIC_B143_REVIEW');assert.equal(value.mode,'creation');assert.equal(value.responseFormat,'json_object');assert.equal(value.effectiveBoundsLimit.width,32);assert.equal(value.requestSha256,request.requestSha256);assert.equal(createHash('sha256').update(value.wireBody).digest('hex'),request.requestSha256);assert.equal(value.outDir,outDir);return true;},fetcher});
+  assert.equal(result.sourceVerified,true,JSON.stringify({result,probeCalls}));assert.equal(result.modelPostCount,1);assert.equal(result.unloadConfirmed,true);assert.equal(result.ownedServiceStopConfirmed,true);assert.equal(result.monitorStopConfirmed,true);assert.equal(result.loadedModelObserved,true);
+  assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);assert.ok(seq>=3);
+  const saved=JSON.parse(fs.readFileSync(path.join(outDir,'RUN_REPORT.json'),'utf8'));
+  assert.equal(saved.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(saved.worldWrites,0);assert.equal(saved.voxels,64);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),'utf8')).id,design.id);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8')).design.id,design.id);
+  const receipt=summarizeR125StudioRun(request,result,outDir,true);
+  assert.equal(receipt.mode,'generic-review');assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(receipt.runPath,outDir);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
 });

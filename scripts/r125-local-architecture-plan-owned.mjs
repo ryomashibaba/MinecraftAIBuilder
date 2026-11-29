@@ -121,7 +121,7 @@ export function ownedStartupSettlement(error){
 
 /** Start only a fresh owned server on 127.0.0.1:11435 and a separate sensor. */
 export async function createWindowsOwnedOllamaController({
- pythonExe,ollamaExe,expectedHead,repoRoot=ROOT,now=()=>Date.now(),
+ pythonExe,ollamaExe,expectedHead,expectedBranch=BRANCH,repoRoot=ROOT,now=()=>Date.now(),
  spawnProcess=spawn
 }={}){
  if(process.platform!=='win32'||!path.isAbsolute(pythonExe??'')||
@@ -132,7 +132,7 @@ export async function createWindowsOwnedOllamaController({
  const branch=execFileSync('git.exe',['-C',repoRoot,'branch','--show-current'],opts).trim();
  const dirty=execFileSync('git.exe',['-C',repoRoot,'status','--porcelain=v1',
   '--untracked-files=normal'],opts);
- if(head!==expectedHead||branch!==BRANCH||dirty!=='')
+ if(head!==expectedHead||branch!==expectedBranch||dirty!=='')
   throw Error('PINNED_CLEAN_RESEARCH_HEAD_REQUIRED');
  if(!fs.statSync(pythonExe).isFile()||!fs.statSync(ollamaExe).isFile())
   throw Error('DIRECT_EXECUTABLE_REQUIRED');
@@ -837,7 +837,7 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  const ready=settled&&result.sourceVerified===true&&
   result.requestSha256===request.briefSha256&&result.model===request.model&&
   SHA256_RE.test(result.sourceSha256??'')&&SHA256_RE.test(result.geometrySha256??'');
- return {schema:'r125-studio-owned-result-v1',mode:'new',
+ return {schema:'r125-studio-owned-result-v1',mode:request.schema==='mab-generic-review-request-v1'?'generic-review':'new',
   status:ready?'SOURCE_READY_REVIEW_ONLY':result?.reason==='MONITOR_INTERRUPTED'?'INTERRUPTED':'HOLD',
   reason:ready?null:result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
   headSha:request.headSha,model:request.model,modelDigest:MODEL_DIGEST,
@@ -1281,7 +1281,8 @@ export function parseOwnedArgs(argv){
 
 async function runOwnedCli(argv){
  const bounded=argv[0]==='--studio-new-bounded';
- const studio=argv[0]==='--studio-new'||bounded;
+ const generic=argv[0]==='--generic-review';
+ const studio=argv[0]==='--studio-new'||bounded||generic;
  const requestSha256=studio?argv[1]:null;
  if(studio&&!SHA256_RE.test(requestSha256??''))throw Error('STUDIO_EXACT_REQUEST_SHA_REQUIRED');
  const args=parseOwnedArgs(studio?argv.slice(2):argv);
@@ -1297,7 +1298,7 @@ async function runOwnedCli(argv){
  const branch=execFileSync('git.exe',['-C',ROOT,'branch','--show-current'],opts).trim();
  const dirty=execFileSync('git.exe',['-C',ROOT,'status','--porcelain=v1',
   '--untracked-files=normal'],opts);
- if(observed!==expectedHead||branch!==BRANCH||dirty!=='')
+ if(observed!==expectedHead||(!generic&&branch!==BRANCH)||!branch||dirty!=='')
   throw Error('PINNED_CLEAN_RESEARCH_HEAD_REQUIRED');
  const ci=await checkExactHeadCi(expectedHead);
  if(ci?.safeToRunModel!==true)throw Error('EXACT_HEAD_REQUIRED_CI_NOT_SUCCESS');
@@ -1311,7 +1312,8 @@ async function runOwnedCli(argv){
     typeof bindings.verifyExactRequestApproval!=='function'))
   throw Error('PRIVATE_CALIBRATION_AND_REQUEST_APPROVAL_REQUIRED');
  if(studio){
-  const request=await prepareR125StudioNewRequest({...args,headSha:expectedHead});
+  const request=generic?await prepareOwnedGenericReviewRequest({...args,headSha:expectedHead}):
+   await prepareR125StudioNewRequest({...args,headSha:expectedHead});
   if(request.requestSha256!==requestSha256)throw Error('STUDIO_REQUEST_SHA_MISMATCH');
   args.outDir=path.resolve(args.outDir);ensurePrivateNewDirectory(args.outDir);
   // Thin binding to the ALREADY EXISTING cross-project operator lock.
@@ -1324,7 +1326,8 @@ async function runOwnedCli(argv){
    lease=await bindings.acquireProjectModelLock(request);
    if(typeof lease?.assertHeld!=='function'||typeof lease?.release!=='function'||await lease.assertHeld()!==true)
     throw Error('PROJECT_MODEL_LOCK_NOT_ACQUIRED');
-   controller=await createWindowsOwnedOllamaController({pythonExe,ollamaExe,expectedHead,repoRoot:ROOT});
+   controller=await createWindowsOwnedOllamaController({pythonExe,ollamaExe,expectedHead,
+    ...(generic?{expectedBranch:branch}:{}),repoRoot:ROOT});
    result=await runR125ArchitecturePlanOwned(args,{controller,studioRequest:request,projectLease:lease,
     calibratedResourceProbe:bindings.calibratedResourceProbe,exactRequestApprovalVerifier:bindings.verifyExactRequestApproval,
     ...(bounded?{boundedStudio:{loadEvidence:bindings.loadStudioBoundedEvidence,verifyApproval:bindings.verifyBoundedStudioRequestApproval}}:{})});
@@ -1467,11 +1470,16 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
   else if(argv[0]==='--prepare-studio-new'){
    const args=parseOwnedArgs(argv.slice(1));
    console.log(JSON.stringify(await prepareR125StudioNewRequest({...args,headSha:process.env.MAB_HEAD})));
+  }else if(argv[0]==='--prepare-generic-review'){
+   const args=parseOwnedArgs(argv.slice(1));
+   const headSha=execFileSync('git.exe',['-C',ROOT,'rev-parse','HEAD'],
+    {encoding:'utf8',timeout:10000,windowsHide:true}).trim();
+   console.log(JSON.stringify(await prepareOwnedGenericReviewRequest({...args,headSha})));
   }else await runOwnedCli(argv);
  }
  catch(error){
-  if(['--studio-new','--studio-new-bounded','--prepare-studio-new'].includes(process.argv[2]))
-   console.log(JSON.stringify({schema:'r125-studio-owned-result-v1',mode:'new',status:'HOLD',
+  if(['--studio-new','--studio-new-bounded','--prepare-studio-new','--generic-review','--prepare-generic-review'].includes(process.argv[2]))
+   console.log(JSON.stringify({schema:'r125-studio-owned-result-v1',mode:process.argv[2].includes('generic')?'generic-review':'new',status:'HOLD',
     reason:String(error?.message??'R125_OWNED_ARCHPLAN_HOLD').slice(0,160),runPath:null,sourceVerified:false,
     modelPostCount:0,automaticRetries:0,worldContacts:0,worldWrites:0}));
   else console.error('R125_OWNED_ARCHPLAN_HOLD');
