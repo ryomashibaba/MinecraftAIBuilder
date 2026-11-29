@@ -56,3 +56,36 @@ test('legacy architecture remains default and unchanged',async()=>{
 test('generic cannot be combined with legacy planned architecture source mode',()=>{
  assert.throws(()=>setup({designMode:'generic',plannedSourceMode:true}),/INVALID_DESIGN_MODE/);
 });
+
+
+test('generic review produces a compiled scene with one injected transport request',async()=>{
+ const {generateGenericReview}=await import('../source/ai/v46-generic-review.mjs');
+ let calls=0;
+ const fetcher=async()=>{calls++;return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({design,explanation:'Ring geometry.',assumptions:[]})}}]})};};
+ const result=await generateGenericReview({model:'test-local',prompt,boundsLimit:{width:40,height:20,depth:50},fetcher});
+ assert.equal(calls,1);
+ assert.ok(verifyCompiled(result.design,result.scene));
+ assert.equal(result.scene.worldContacts,0);
+});
+test('generic review requires a transport and rejects pre-cancelled requests without dispatch',async()=>{
+ const {generateGenericReview}=await import('../source/ai/v46-generic-review.mjs');
+ await assert.rejects(generateGenericReview({model:'test-local',prompt}),/TRANSPORT_REQUIRED/);
+ const controller=new AbortController();
+ controller.abort();
+ let calls=0;
+ await assert.rejects(generateGenericReview({model:'test-local',prompt,signal:controller.signal,fetcher:async()=>{calls++;}}),/CANCELLED/);
+ assert.equal(calls,0);
+});
+test('generic review discards a cancelled response',async()=>{
+ const {generateGenericReview}=await import('../source/ai/v46-generic-review.mjs');
+ const controller=new AbortController();
+ await assert.rejects(generateGenericReview({model:'test-local',prompt,signal:controller.signal,fetcher:async(url,init)=>{
+  controller.abort();
+  assert.ok(init.signal.aborted);
+  return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({design,explanation:'Ring geometry.',assumptions:[]})}}]})};
+ }}),/CANCELLED/);
+});
+test('generic review rejects changed revision identity',async()=>{
+ const {generateGenericReview}=await import('../source/ai/v46-generic-review.mjs');
+ await assert.rejects(generateGenericReview({model:'test-local',prompt,previousDesign:{...design,id:'other-ring'},fetcher:async()=>({ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({design,explanation:'Ring geometry.',assumptions:[]})}}]})})}),/REVISION_ID_CHANGED/);
+});
