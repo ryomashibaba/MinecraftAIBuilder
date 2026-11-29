@@ -43,10 +43,32 @@ const SYSTEM=[
  'Explain assumptions honestly; do not claim in-game walking, artistic merit, building approval, or real construction.'
 ].join('\n');
 
+// Opt-in category-neutral authoring; the original architecture mode remains default.
+const GENERIC_SYSTEM=[
+ 'You are an original Minecraft voxel creator. Design any requested building, terrain, object, sculpture, creature, or composite scene, not a preset genre.',
+ 'Return ONLY JSON with EXACT keys design, explanation, assumptions. explanation is a plain string 3..800 characters; assumptions is an array of 0..12 plain strings each at most 250 characters.',
+ 'design uses exactly schema,id,title,brief,bounds,elements,designOnly. schema=minecraftaibuilder-b143-building-dsl-v1; designOnly=true; id lowercase slug ^[a-z][a-z0-9-]{2,47}$. title 1..100 and brief 1..500 characters.',
+ 'bounds has width (X), height (Y), depth (Z); each >=8, width/depth <=128, height <=96, product <=500000. Never exceed effectiveBoundsLimit. Choose actual size rather than filling the allowed volume.',
+ 'Integer coordinates in X,Y,Z order. Each element has unique id, shape, mode:add|cut, material for add only. Materials: stone,concrete,metal,glass,wood,glow,accent.',
+ 'box: origin,size. ellipsoid: center,radii. cylinder: origin,axis:x|y|z,radius,length. torus: center,axis:x|y|z,majorRadius:3..45,tubeRadius:1..9,majorRadius>tubeRadius+1. beam: start,end,thickness:1..3. staircase: add only, origin,axis:x|z,direction:1|-1,width:2..12,steps:2..32,treadDepth:1..3.',
+ 'Optional shell integer 1..4 for add box/ellipsoid/cylinder/torus where relevant radii exceed shell (box sizes >2*shell). Beam domains include thickness padding. Optional repeat:{count:2..32,offset:[dx,dy,dz]}, nonzero integer offset; every translated domain must fit bounds.',
+ 'Use only fields applicable to the shape. At most 160 elements, 160000 occupied voxels, and 1750000 scanned domain cells including repeats/cuts. Add/cut order matters. Every complete primitive domain fits within bounds.',
+ 'Compose coherent silhouettes, meaningful scale, detail, material contrast and negative space as appropriate. Do not force rooms, floors or foundations on non-building subjects. For functional architecture, provide usable empty interiors and connected openings.',
+ 'For revisions preserve design id and useful prior geometry unless changes are requested. No world coordinates, Minecraft commands, templates or construction claims.'
+].join('\n');
+const B143_MAX_BOUNDS={width:128,height:96,depth:128};
+function effectiveB143Bounds(limit){
+ if(limit===undefined)return {...B143_MAX_BOUNDS};
+ if(!limit||typeof limit!=='object'||Array.isArray(limit)||
+    Object.keys(limit).length!==3||!Object.keys(B143_MAX_BOUNDS).every(k=>
+     Object.hasOwn(limit,k)&&Number.isSafeInteger(limit[k])&&limit[k]>=8))
+  refuse('INVALID_B143_BOUNDS_LIMIT');
+ return Object.fromEntries(Object.keys(B143_MAX_BOUNDS).map(k=>[k,Math.min(limit[k],B143_MAX_BOUNDS[k])]));
+}
 export function createB198GLocalModelAdapter({
  model,endpoint=DEFAULT_LOCAL_ENDPOINT,fetcher=fetch,timeoutMs=120000,
  plannedSourceMode=false,reasoningEffort=undefined,maxOutputTokens=undefined,
- onRawModelResponse=null
+ onRawModelResponse=null,designMode='architecture'
 }={}){
  if(typeof model!=='string'||!MODEL_RE.test(model))
   refuse('EXPLICIT_MODEL_ID_REQUIRED');
@@ -55,6 +77,8 @@ export function createB198GLocalModelAdapter({
   refuse('ONLY_EXPLICIT_127_0_0_1_CHAT_COMPLETIONS_ALLOWED');
  if(typeof fetcher!=='function')refuse('INVALID_FETCHER');
  if(typeof plannedSourceMode!=='boolean')refuse('INVALID_PLANNED_MODE');
+ if(!['architecture','generic'].includes(designMode)||designMode==='generic'&&plannedSourceMode)
+  refuse('INVALID_DESIGN_MODE');
  if(onRawModelResponse!==null&&typeof onRawModelResponse!=='function')
   refuse('INVALID_RAW_CAPTURE_CALLBACK');
  if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1000||timeoutMs>900000)
@@ -65,17 +89,19 @@ export function createB198GLocalModelAdapter({
   maxOutputTokens<256||maxOutputTokens>16384))
   refuse('INVALID_MAX_OUTPUT_TOKENS');
  return async function sourceGenerator({
-  mode,prompt,previousDesign=null,feedback=[],attempt=1,maxAttempts=2
+  mode,prompt,previousDesign=null,feedback=[],attempt=1,maxAttempts=2,boundsLimit=undefined
  }={}){
   if(!['creation','revision'].includes(mode)||typeof prompt!=='string'||
     prompt.length<8||prompt.length>8000)
     refuse('INVALID_MODEL_REQUEST');
   if(!Array.isArray(feedback)||feedback.length>3)
     refuse('FEEDBACK_BOUNDS');
+  if(designMode!=='generic'&&boundsLimit!==undefined)refuse('BOUNDS_LIMIT_REQUIRES_GENERIC_MODE');
+  const effectiveBoundsLimit=designMode==='generic'?effectiveB143Bounds(boundsLimit):null;
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),timeoutMs);
   try{
-   const input={mode,architectural_request:prompt,previousDesign,
+   const input={mode,...(designMode==='generic'?{creative_request:prompt,effectiveBoundsLimit}:{architectural_request:prompt}),previousDesign,
     strictCompilerFeedback:feedback.map(x=>String(x.reason??'').slice(0,350)),
     attempt,maxAttempts,
     output:plannedSourceMode?'R4 one-response B143 design plus model spatialPlan':
@@ -87,7 +113,7 @@ export function createB198GLocalModelAdapter({
      response_format:{type:'json_object'},
      ...(reasoningEffort!==undefined?{reasoning_effort:reasoningEffort}:{}),
      ...(maxOutputTokens!==undefined?{max_tokens:maxOutputTokens}:{}),
-     messages:[{role:'system',content:plannedSourceMode?
+     messages:[{role:'system',content:designMode==='generic'?GENERIC_SYSTEM:plannedSourceMode?
       SYSTEM.replace('Return ONLY a JSON object with EXACT keys design, explanation, assumptions.',
        'Return ONLY a JSON object with EXACT keys design, explanation, assumptions, spatialPlan.')+
        '\n'+R4_PLANNING_GUIDE:SYSTEM},
@@ -108,7 +134,10 @@ export function createB198GLocalModelAdapter({
    if(choice.finish_reason==='length')refuse('TRUNCATED_MODEL_RESPONSE');
    // A local provider is never a trusted source. Reuse the real strict adapter
    // grammar, and let B198A/B143 independently compile every proposed design.
-   return plannedSourceMode?readR4PlannedProposal(raw):readModelProposal(raw);
+   const proposal=plannedSourceMode?readR4PlannedProposal(raw):readModelProposal(raw);
+   if(effectiveBoundsLimit&&Object.keys(effectiveBoundsLimit).some(k=>proposal.design.bounds[k]>effectiveBoundsLimit[k]))
+    refuse('B143_BOUNDS_LIMIT_EXCEEDED');
+   return proposal;
   }finally{clearTimeout(timer);}
  };
 }
