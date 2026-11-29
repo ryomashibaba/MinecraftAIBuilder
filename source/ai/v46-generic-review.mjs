@@ -70,3 +70,39 @@ export async function prepareGenericReviewRequest(options={}, {onWireBody=null}=
   requestSha256:createHash('sha256').update(captured.body).digest('hex'),
   modelPostCount:0};
 }
+
+/**
+ * Adapter for the existing PRIVATE owned runner. Its fetcher must be the
+ * runner's already-monitored single-POST transport; this function adds no
+ * lock, resource policy, service lifecycle, or approval substitute.
+ */
+export async function runGenericReviewUnderOwner(options={}, {
+ request,projectLease,verifyExactRequestApproval,fetcher,signal,onRawModelResponse
+}={}){
+ if(!request||typeof request.requestSha256!=='string'||
+    typeof projectLease?.assertHeld!=='function'||
+    typeof verifyExactRequestApproval!=='function'||typeof fetcher!=='function')
+  throw Error('V46_GENERIC_EXISTING_OWNER_BINDINGS_REQUIRED');
+ let dispatched=false;
+ const checkedFetch=async(url,init)=>{
+  if(dispatched||init.method!=='POST'||init.redirect!=='error'||
+     createHash('sha256').update(String(init.body??'')).digest('hex')!==request.requestSha256)
+   throw Error('V46_GENERIC_EXACT_REQUEST_MISMATCH');
+  if(signal?.aborted||await projectLease.assertHeld()!==true)
+   throw Error('V46_GENERIC_OWNER_CANCELLED_OR_LEASE_LOST');
+  const allowed=await verifyExactRequestApproval({requestSha256:request.requestSha256,
+   model:request.model,endpoint:url,maxPosts:1,automaticRetries:0,
+   purpose:'GENERIC_B143_REVIEW',mode:request.mode,
+   effectiveBoundsLimit:request.effectiveBoundsLimit});
+  if(allowed!==true)throw Error('V46_GENERIC_EXACT_REQUEST_APPROVAL_REQUIRED');
+  if(signal?.aborted||await projectLease.assertHeld()!==true)
+   throw Error('V46_GENERIC_OWNER_CANCELLED_OR_LEASE_LOST');
+  dispatched=true;
+  return fetcher(url,{...init,signal});
+ };
+ const result=await generateGenericReview({...options,fetcher:checkedFetch,signal,
+  onRawModelResponse});
+ if(!dispatched)throw Error('V46_GENERIC_OWNER_DISPATCH_MISSING');
+ return {...result,requestSha256:request.requestSha256,modelPostCount:1,
+  worldWrites:0,reviewOnly:true};
+}

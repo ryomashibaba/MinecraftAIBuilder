@@ -117,3 +117,20 @@ test('offline preparation propagates invalid input and cancellation without invo
  await assert.rejects(prepareGenericReviewRequest({model:'test-local',prompt,signal:controller.signal},capture),/CANCELLED/);
  assert.equal(called,false);
 });
+
+test('existing owned transport requires exact request approval and live project lease',async()=>{
+ const {prepareGenericReviewRequest,runGenericReviewUnderOwner}=
+  await import('../source/ai/v46-generic-review.mjs');
+ const options={model:'test-local',endpoint:'http://127.0.0.1:11435/v1/chat/completions',
+  prompt,boundsLimit:{width:40,height:20,depth:50},timeoutMs:5000,maxOutputTokens:2048};
+ const request=await prepareGenericReviewRequest(options);
+ let posts=0,approvals=0,held=true;
+ const projectLease={async assertHeld(){return held;}};
+ const fetcher=async()=>{posts++;return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({design,explanation:'A ring in space.',assumptions:[]})}}]})};};
+ const verifyExactRequestApproval=async value=>{approvals++;assert.equal(value.requestSha256,request.requestSha256);assert.equal(value.purpose,'GENERIC_B143_REVIEW');return true;};
+ const result=await runGenericReviewUnderOwner(options,{request,projectLease,verifyExactRequestApproval,fetcher});
+ assert.equal(posts,1);assert.equal(approvals,1);assert.equal(result.reviewOnly,true);assert.ok(result.scene.stats.voxels>0);
+ held=false;
+ await assert.rejects(runGenericReviewUnderOwner(options,{request,projectLease,verifyExactRequestApproval,fetcher}),/LEASE_LOST/);
+ assert.equal(posts,1);
+});
