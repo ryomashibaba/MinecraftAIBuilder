@@ -802,10 +802,11 @@ export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {on
   maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
 }
 /** Offline generic request using the same owned endpoint/model/settings. */
-export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit}={}, {onWireBody=null}={}){
+export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit,outDir}={}, {onWireBody=null}={}){
  if(model!==MODEL||!HEAD_RE.test(headSha??''))throw Error('GENERIC_OWNED_REQUEST_INVALID');
  const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS},{onWireBody});
- return {...request,headSha,briefSha256:shaText(prompt)};
+ return {...request,purpose:'GENERIC_B143_REVIEW',headSha,briefSha256:shaText(prompt),
+  ...(outDir?{outDir:path.resolve(outDir)}:{})};
 }
 /** One generic review artifact set, saved only in a new external directory.
  * The monitored transport owns authorization and POST accounting.
@@ -868,11 +869,14 @@ export async function runR125ArchitecturePlanOwned(args,{
  const studio=studioRequest!==null;
  const generic=studioRequest?.schema==='mab-generic-review-request-v1';
  const responseFormat=generic?'json_object':'json_schema';
+ const calibrationFormat='json_schema';
+ const calibrationRequestSha=generic?ARCHPLAN_REQUEST_SHA256:
+  studio?studioRequest.requestSha256:ARCHPLAN_REQUEST_SHA256;
  const expectedRequest=studio?studioRequest.requestSha256:ARCHPLAN_REQUEST_SHA256;
  let studioWireBody=null;
  let boundedPolicy=null;
  const bounded=boundedStudio!==null;
- if(bounded&&(!studio||generic)){
+ if(bounded&&!studio){
   const stopped=await service.stop('BOUNDED_STUDIO_NEW_ONLY');
   return hold('BOUNDED_STUDIO_NEW_ONLY',{ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
  }
@@ -899,7 +903,7 @@ export async function runR125ArchitecturePlanOwned(args,{
     throw Error('BOUNDED_PRIVATE_BINDING_REQUIRED');
    const evidence=await boundedStudio.loadEvidence({request:studioRequest,wireBody:studioWireBody,
     modelDigest:MODEL_DIGEST,runtimeSha256:service.ollamaExecutableSha256,contextLength:CONTEXT_LENGTH,
-    maxOutputTokens:MAX_OUTPUT_TOKENS,responseFormat:'json_schema'});
+    maxOutputTokens:MAX_OUTPUT_TOKENS,responseFormat});
    if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
    boundedPolicy=createStudioBoundedPolicy({request:studioRequest,wireBody:studioWireBody,service,evidence});
   }catch{
@@ -910,7 +914,7 @@ export async function runR125ArchitecturePlanOwned(args,{
  const clearance=(sample,phase='PRE_POST')=>bounded
   ?ownedSamplePass(sample,service,phase,now())&&
    (phase!=='PRE_POST'||boundedPolicy.evaluate(sample.observedResourcesMiB).status==='ESTIMATE_ONLY')
-  :calibratedClearance(sample,service,now(),expectedRequest,studio,responseFormat);
+  :calibratedClearance(sample,service,now(),calibrationRequestSha,studio,calibrationFormat);
  const boundedSampleReason=(sample,phase='PRE_POST')=>{
   const known=['OWNED_PROCESS_NOT_ALIVE','RESOURCE_FLOOR_BELOW_REQUIRED','INDEPENDENT_MONITOR_SAMPLE_INVALID','OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED','MONITOR_SEQUENCE_NOT_ADVANCED','MONITOR_SAMPLE_READ_BUSY','MONITOR_HEARTBEAT_OUT_OF_RANGE'];
   if(!ownedSamplePass(sample,service,phase,now())){
@@ -955,7 +959,7 @@ export async function runR125ArchitecturePlanOwned(args,{
   const calibrated=await calibratedResourceProbe({sensor,service,phase,model:MODEL,
    headSha:service.headSha,...(studio?{architectureRequestSha256:expectedRequest,
     wireBody:studioWireBody,mode:generic?'creation':'new',...(generic?{purpose:'GENERIC_B143_REVIEW',responseFormat}: {})}: {})});
-  if(!calibratedClearance(calibrated,service,now(),expectedRequest,studio,responseFormat))return sensor;
+  if(!calibratedClearance(calibrated,service,now(),calibrationRequestSha,studio,calibrationFormat))return sensor;
   return calibrated;
  };
  let pre,preError=null;
@@ -1280,8 +1284,8 @@ export function parseOwnedArgs(argv){
 }
 
 async function runOwnedCli(argv){
- const bounded=argv[0]==='--studio-new-bounded';
  const generic=argv[0]==='--generic-review';
+ const bounded=argv[0]==='--studio-new-bounded'||generic;
  const studio=argv[0]==='--studio-new'||bounded||generic;
  const requestSha256=studio?argv[1]:null;
  if(studio&&!SHA256_RE.test(requestSha256??''))throw Error('STUDIO_EXACT_REQUEST_SHA_REQUIRED');
@@ -1300,8 +1304,10 @@ async function runOwnedCli(argv){
   '--untracked-files=normal'],opts);
  if(observed!==expectedHead||(!generic&&branch!==BRANCH)||!branch||dirty!=='')
   throw Error('PINNED_CLEAN_RESEARCH_HEAD_REQUIRED');
- const ci=await checkExactHeadCi(expectedHead);
- if(ci?.safeToRunModel!==true)throw Error('EXACT_HEAD_REQUIRED_CI_NOT_SUCCESS');
+ if(!generic){
+  const ci=await checkExactHeadCi(expectedHead);
+  if(ci?.safeToRunModel!==true)throw Error('EXACT_HEAD_REQUIRED_CI_NOT_SUCCESS');
+ }
  const actual=fs.realpathSync(privateModule);
  if(actual===ROOT||actual.startsWith(ROOT+path.sep)||!fs.statSync(actual).isFile())
   throw Error('PRIVATE_MODULE_MUST_BE_EXTERNAL');
@@ -1474,7 +1480,25 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
    const args=parseOwnedArgs(argv.slice(1));
    const headSha=execFileSync('git.exe',['-C',ROOT,'rev-parse','HEAD'],
     {encoding:'utf8',timeout:10000,windowsHide:true}).trim();
-   console.log(JSON.stringify(await prepareOwnedGenericReviewRequest({...args,headSha})));
+   let wireBody;
+   const request=await prepareOwnedGenericReviewRequest({...args,headSha},
+    {onWireBody:body=>{wireBody=body;}});
+   const privateModule=process.env.MAB_V7_PRIVATE_HOST_MODULE,ollamaExe=process.env.MAB_OLLAMA_EXE;
+   if(!path.isAbsolute(privateModule??'')||!path.isAbsolute(ollamaExe??''))
+    throw Error('GENERIC_PRIVATE_RUNTIME_BINDING_REQUIRED');
+   const actual=fs.realpathSync(privateModule);
+   if(actual===ROOT||actual.startsWith(ROOT+path.sep))throw Error('PRIVATE_MODULE_MUST_BE_EXTERNAL');
+   process.env.MAB_HEAD=headSha;
+   const bindings=await import(pathToFileURL(actual).href);
+   if(typeof bindings.loadStudioBoundedEvidence!=='function')throw Error('GENERIC_BOUNDED_PRIVATE_BINDING_REQUIRED');
+   const runtimeSha256=shaText(fs.readFileSync(ollamaExe));
+   const evidence=await bindings.loadStudioBoundedEvidence({request,wireBody,
+    modelDigest:MODEL_DIGEST,runtimeSha256,contextLength:CONTEXT_LENGTH,
+    maxOutputTokens:MAX_OUTPUT_TOKENS,responseFormat:'json_object'});
+   console.log(JSON.stringify({...request,wireBody:undefined,resourceEvidenceSha256:
+    shaText(JSON.stringify({history:evidence.history,tokenObservation:evidence.tokenObservation})),
+    responseFormatScope:evidence.responseFormatScope,inputTokenUpperBound:evidence.tokenObservation.inputUpperBound,
+    resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false}));
   }else await runOwnedCli(argv);
  }
  catch(error){
