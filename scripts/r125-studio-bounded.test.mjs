@@ -11,10 +11,10 @@ const model='qwen3:14b',runtime='d'.repeat(64),headSha='a'.repeat(40);
 const start={ramFree:14000,commitHeadroom:33000,gpuFree:16003,gpuTotal:16384};
 const prompt='未知の用途に対応し、入口・屋内動線・採光を持つ独創的な店舗を設計してください。';
 const original=fs.readFileSync(new URL('../evidence/r125-real-l-corner-20261101/MODEL_RESPONSE_ORIGINAL.txt',import.meta.url),'utf8');
-for(const scenario of ['success','cross-format-success','missing-evidence','low-budget','denied','lease-lost','post-approval-budget','during-floor','wrong-placement','estimate-exceeded','missing-usage','wrong-usage','transport-failure','shared-busy','tags-transient','owned-ps-transient','shared-ps-transient','shared-ps-permanent','owned-ps-invalid-json','during-sequence-wait','during-owned-reset','during-owned-permanent'])test('bounded Studio (injected only): '+scenario,{timeout:15000},async()=>{
+for(const scenario of ['success','cross-format-success','missing-evidence','low-budget','denied','lease-lost','post-approval-budget','during-floor','wrong-placement','estimate-exceeded','missing-usage','wrong-usage','transport-failure','shared-busy','tags-transient','owned-ps-transient','shared-ps-transient','shared-ps-permanent','owned-ps-invalid-json','during-sequence-wait','during-owned-reset','during-owned-permanent','preflight-read-busy','preflight-budget-drop','preflight-identity-fault','preflight-stale'])test('bounded Studio (injected only): '+scenario,{timeout:15000},async()=>{
  const request=await prepareR125StudioNewRequest({model,prompt,headSha});
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-bounded-test-')),outDir=path.join(root,'run');
- let seq=0,posts=0,approvals=0,stops=0,loaded=false,leased=true,duringSamples=0,duringGets=0;
+ let seq=0,posts=0,approvals=0,stops=0,loaded=false,leased=true,duringSamples=0,duringGets=0,preSamples=0;
  const getCounts=new Map();
  let observed;const loadedObserved=new Promise(resolve=>{observed=resolve});
  const controller={headSha,port:11435,servicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),killOnCloseJob:true,configuredContextLength:16384,ollamaExecutableSha256:runtime,configuredParallelRequests:1,configuredMaxLoadedModels:1,configuredKeepAliveSeconds:0,cloudDisabled:true,configuredFlashAttention:false,configuredKvCacheType:'f16',configuredGpuOverheadBytes:0,configuredScheduleSpread:false,configuredMaxQueue:1,
@@ -26,9 +26,17 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
   // A real new sensor sequence carries a later timestamp; model that in the fake.
   if(phase==='DURING_INFERENCE')await new Promise(resolve=>setTimeout(resolve,3));
   const now=Date.now(),resources={...start};
+  if(phase==='PRE_POST'){
+   preSamples++;
+   if(preSamples===2&&scenario==='preflight-read-busy'){
+    assert.equal(waitForNewSequence,true);return {status:'HOLD',reason:'MONITOR_SAMPLE_READ_BUSY'};
+   }
+   if(preSamples===2&&scenario==='preflight-identity-fault')return {status:'HOLD',reason:'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED'};
+   if(preSamples===2&&scenario==='preflight-budget-drop')resources.gpuFree=15000;
+  }
   if(scenario==='low-budget'||(scenario==='post-approval-budget'&&approvals))resources.gpuFree=15000;
   if(phase==='DURING_INFERENCE'&&scenario==='during-floor')resources.gpuFree=1000;
-  return {independentMonitorActive:true,ownedServiceInKillOnCloseJob:true,ownedServicePort:11435,ownedServicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),monitorHeartbeatEpochMs:now,monitorSequence:++seq,observedResourcesMiB:resources};
+  return {independentMonitorActive:true,ownedServiceInKillOnCloseJob:true,ownedServicePort:11435,ownedServicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),monitorHeartbeatEpochMs:scenario==='preflight-stale'&&preSamples===2?now-4000:now,monitorSequence:++seq,observedResourcesMiB:resources};
  },async stop(){stops++;loaded=false;observed();return {ownerStopConfirmed:true,monitorStopConfirmed:true,...(scenario==='transport-failure'?{providerDiagnostics:{classes:['MODEL_RUNNER_EXIT','MEMORY_ALLOCATION'],chunks:6,complete:true,raw:'PRIVATE'},providerStopReason:'OWNED_OLLAMA_EXITED_UNEXPECTEDLY',monitorFaultClass:'GPU_QUERY_TIMEOUT',monitorExitCode:0}:{})}}};
  const evidence={schema:'r125-studio-bounded-private-evidence-v1',provenanceVerified:scenario!=='missing-evidence',headSha,requestSha256:request.requestSha256,
   tokenObservation:{requestSha256:request.requestSha256,modelDigest:digest,runtimeSha256:runtime,inputUpperBound:8000},
@@ -63,9 +71,9 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
  try{
   const result=await runR125ArchitecturePlanOwned({model,prompt,outDir},{controller,studioRequest:request,projectLease:{assertHeld:async()=>leased},boundedStudio,calibratedResourceProbe:()=>{throw Error('legacy calibration must not be used')},exactRequestApprovalVerifier:()=>{throw Error('legacy approval must not be used')},fetcher});
   const receipt=summarizeR125StudioRun(request,result,outDir,true);
-  const pre=['missing-evidence','low-budget','denied','lease-lost','post-approval-budget','shared-ps-permanent','owned-ps-invalid-json'].includes(scenario);
+  const pre=['missing-evidence','low-budget','denied','lease-lost','post-approval-budget','shared-ps-permanent','owned-ps-invalid-json','preflight-budget-drop','preflight-identity-fault','preflight-stale'].includes(scenario);
   assert.equal(posts,pre?0:1);assert.equal(result.modelPostCount,posts);assert.ok(stops>=1);
-  if(['success','cross-format-success','estimate-exceeded','missing-usage','tags-transient','owned-ps-transient','shared-ps-transient','during-sequence-wait','during-owned-reset'].includes(scenario)){
+  if(['success','cross-format-success','estimate-exceeded','missing-usage','tags-transient','owned-ps-transient','shared-ps-transient','during-sequence-wait','during-owned-reset','preflight-read-busy'].includes(scenario)){
    assert.equal(result.sourceVerified,true,JSON.stringify(result));assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(result.resourceMode,'BOUNDED_REAL_REQUEST_TRIAL');assert.equal(result.responseFormatScope,scenario==='cross-format-success'?'JSON_OBJECT_TO_JSON_SCHEMA_UNCALIBRATED':'SAME_FORMAT');assert.equal(result.resourceSafetyCertified,false);assert.equal(result.inferenceMemoryPeakCalibrated,false);
    assert.ok(fs.existsSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')));
   }else{assert.notEqual(receipt.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(receipt.runPath,null);}
@@ -96,7 +104,11 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
    assert.equal(receipt.monitorFailureDetail,'PREFLIGHT_OWNED_PS_CONNECTION_RESET');
    assert.equal(receipt.unloadConfirmed,false);
   }
-  if(scenario==='during-floor')assert.equal(receipt.monitorFailureDetail,'RESOURCE_OR_HEARTBEAT_HOLD');
+  if(scenario==='during-floor')assert.equal(receipt.monitorFailureDetail,'RESOURCE_FLOOR_BELOW_REQUIRED');
+  if(scenario==='preflight-budget-drop')assert.equal(receipt.reason,'ESTIMATED_BUDGET_INSUFFICIENT');
+  if(scenario==='preflight-identity-fault')assert.equal(receipt.reason,'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED');
+  if(scenario==='preflight-stale')assert.equal(receipt.reason,'MONITOR_HEARTBEAT_OUT_OF_RANGE');
+  if(['preflight-budget-drop','preflight-identity-fault','preflight-stale'].includes(scenario))assert.equal(approvals,0);
   if(scenario==='shared-busy')assert.equal(receipt.monitorFailureDetail,'SHARED_SERVICE_BECAME_BUSY');
   if(scenario==='wrong-placement')assert.equal(receipt.monitorFailureDetail,'BOUNDED_MODEL_PLACEMENT_MISMATCH');
   if(scenario==='shared-ps-permanent'){

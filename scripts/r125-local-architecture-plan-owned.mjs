@@ -301,7 +301,7 @@ export async function createWindowsOwnedOllamaController({
         monitorSequence:sample.seq,observedResourcesMiB:{ramFree:d.ramFreeMiB,
          commitHeadroom:d.commitHeadroomMiB,gpuFree:d.gpuFreeMiB,
          gpuTotal:d.gpuTotalMiB},phase};
-      if(waitForNewSequence===true)
+      if(waitForNewSequence===true&&sample.seq===sequence)
        return {status:'HOLD',reason:'MONITOR_SEQUENCE_NOT_ADVANCED',
         resourceSafetyCertified:false,independentMonitorActive:false,
         monitorSequence:sample.seq,phase};
@@ -310,8 +310,13 @@ export async function createWindowsOwnedOllamaController({
      }
      sequence=sample.seq;
      return {...result,phase};
-    }catch{return {status:'HOLD',reason:'INDEPENDENT_MONITOR_SAMPLE_INVALID',
-     resourceSafetyCertified:false};}
+    }catch(error){
+     // A Windows file sharing conflict is not a valid sample. Let the
+     // bounded caller re-read, within its existing freshness deadline.
+     const transient=waitForNewSequence===true&&['EACCES','EPERM','EBUSY'].includes(error?.code);
+     return {status:'HOLD',reason:transient?'MONITOR_SAMPLE_READ_BUSY':'INDEPENDENT_MONITOR_SAMPLE_INVALID',
+      resourceSafetyCertified:false};
+    }
    },
    async stop(reason='RUN_FINISHED'){return stop(reason);}
   };
@@ -874,21 +879,44 @@ export async function runR125ArchitecturePlanOwned(args,{
   ?ownedSamplePass(sample,service,phase,now())&&
    (phase!=='PRE_POST'||boundedPolicy.evaluate(sample.observedResourcesMiB).status==='ESTIMATE_ONLY')
   :calibratedClearance(sample,service,now(),expectedRequest,studio);
+ const boundedSampleReason=(sample,phase='PRE_POST')=>{
+  const known=['OWNED_PROCESS_NOT_ALIVE','RESOURCE_FLOOR_BELOW_REQUIRED','INDEPENDENT_MONITOR_SAMPLE_INVALID','OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED','MONITOR_SEQUENCE_NOT_ADVANCED','MONITOR_SAMPLE_READ_BUSY'];
+  if(!ownedSamplePass(sample,service,phase,now())){
+   if(known.includes(sample?.reason))return sample.reason;
+   if(sample?.independentMonitorActive===true){
+    const stamp=sample.monitorHeartbeatEpochMs;
+    if(Number.isSafeInteger(stamp)&&(stamp>now()||now()-stamp>3000))return 'MONITOR_HEARTBEAT_OUT_OF_RANGE';
+    const r=sample.observedResourcesMiB,f=phase==='PRE_POST'?RESOURCE_FLOORS.pre:RESOURCE_FLOORS.during;
+    if(r&&[r.ramFree,r.commitHeadroom,r.gpuFree].every(int)&&
+       (r.ramFree<f.ram||r.commitHeadroom<f.commit||r.gpuFree<f.gpu))return 'RESOURCE_FLOOR_BELOW_REQUIRED';
+    return 'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED';
+   }
+   return 'RESOURCE_OR_HEARTBEAT_HOLD';
+  }
+  if(phase==='PRE_POST'&&boundedPolicy.evaluate(sample.observedResourcesMiB).status!=='ESTIMATE_ONLY'){
+   const reason=boundedPolicy.evaluate(sample.observedResourcesMiB).reason;
+   return ['ESTIMATED_BUDGET_INSUFFICIENT','HISTORICAL_RESOURCE_OBSERVATION_INVALID','INPUT_TOKEN_BOUND_UNKNOWN_OR_TOO_LARGE','HISTORICAL_RUNTIME_SCOPE_UNKNOWN','REQUEST_SCOPE_MISMATCH','REQUEST_BINDING_INVALID'].includes(reason)?reason:'BOUNDED_BUDGET_UNVERIFIED';
+  }
+  return null;
+ };
+ const assertFreshBounded=(sample,prior)=>{
+  const reason=boundedSampleReason(sample);
+  if(reason)throw Error(reason);
+  if(prior&&sample.monitorSequence<=prior.monitorSequence)throw Error('MONITOR_SEQUENCE_NOT_ADVANCED');
+ };
  const attest=async (phase,{waitForNewSequence=false}={})=>{
   let sensor;
   const deadline=Date.now()+3000;
   for(;;){
    if(studio&&await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
    sensor=await service.checkResourceSafety({phase,model:MODEL,headSha:service.headSha,waitForNewSequence});
-   if(!waitForNewSequence||sensor?.reason!=='MONITOR_SEQUENCE_NOT_ADVANCED')break;
+   if(!waitForNewSequence||!(sensor?.reason==='MONITOR_SEQUENCE_NOT_ADVANCED'||
+     bounded&&sensor?.reason==='MONITOR_SAMPLE_READ_BUSY'))break;
    if(Date.now()>=deadline)throw Error('PRE_POST_MONITOR_SEQUENCE_TIMEOUT');
    await delay(50);
   }
   if(studio&&!ownedSamplePass(sensor,service,phase,now())){
-   if(bounded&&phase==='DURING_INFERENCE'){
-    const known=new Set(['OWNED_PROCESS_NOT_ALIVE','RESOURCE_FLOOR_BELOW_REQUIRED','INDEPENDENT_MONITOR_SAMPLE_INVALID','OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED','MONITOR_SEQUENCE_NOT_ADVANCED']);
-    return hold(known.has(sensor?.reason)?sensor.reason:'RESOURCE_OR_HEARTBEAT_HOLD');
-   }
+   if(bounded)return sensor;
    return hold('RESOURCE_OR_HEARTBEAT_HOLD');
   }
   if(bounded||!calibratedResourceProbe)return sensor;
@@ -898,11 +926,11 @@ export async function runR125ArchitecturePlanOwned(args,{
   if(!calibratedClearance(calibrated,service,now(),expectedRequest,studio))return sensor;
   return calibrated;
  };
- let pre;
- try{pre=await attest('PRE_POST');}catch{pre=null;}
+ let pre,preError=null;
+ try{pre=await attest('PRE_POST',{waitForNewSequence:bounded});}catch(error){pre=null;preError=error;}
  if(!clearance(pre)){
   const stopped=await service.stop('UNCALIBRATED_PRE_POST_HOLD');
-  return hold(bounded?'BOUNDED_PRE_POST_BUDGET_OR_MONITOR_HOLD':pre?.reason??'QWEN_PEAK_CALIBRATION_REQUIRED',{
+  return hold(bounded?(['PROJECT_LEASE_LOST','PRE_POST_MONITOR_SEQUENCE_TIMEOUT'].includes(preError?.message)?preError.message:boundedSampleReason(pre)??'BOUNDED_PRE_POST_BUDGET_OR_MONITOR_HOLD'):pre?.reason??'QWEN_PEAK_CALIBRATION_REQUIRED',{
    observedResourcesMiB:pre?.observedResourcesMiB??null,
    ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,
    monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
@@ -915,8 +943,7 @@ export async function runR125ArchitecturePlanOwned(args,{
   catch(error){
    if(!new RegExp('^PREFLIGHT_'+label+'_(TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED)$').test(error?.message??''))throw error;
    const fresh=await attest('PRE_POST',{waitForNewSequence:true});
-   if(!clearance(fresh)||fresh.monitorSequence<=pre.monitorSequence)
-    throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
+   assertFreshBounded(fresh,pre);
    pre=fresh;
    if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
    return preflightJsonObject(fetcher,url,label,10000);
@@ -968,14 +995,14 @@ export async function runR125ArchitecturePlanOwned(args,{
   // independently measured clearance; never extend the old one.
   if(studio){
    const fresh=await attest('PRE_POST',{waitForNewSequence:true});
-   if(!clearance(fresh)||
-      fresh.monitorSequence<=pre.monitorSequence)throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
+   if(bounded)assertFreshBounded(fresh,pre);
+   else if(!clearance(fresh)||fresh.monitorSequence<=pre.monitorSequence)throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
    pre=fresh;
   }
  }catch(error){
   const stopped=await service.stop('OWNED_MODEL_PREFLIGHT_FAILED');
   const message=String(error?.message??'');
-  const detail=/^(?:PREFLIGHT_(?:OWNED_TAGS|OWNED_PS|SHARED_PS)_(?:TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|COMMUNICATION_ERROR|INVALID_JSON|HTTP_(?:[1-5][0-9]{2}|UNKNOWN))|RESOURCE_OR_HEARTBEAT_HOLD|PROJECT_LEASE_LOST|PRE_POST_MONITOR_SEQUENCE_TIMEOUT)$/.test(message)?message:'PREFLIGHT_UNCLASSIFIED';
+  const detail=/^(?:PREFLIGHT_(?:OWNED_TAGS|OWNED_PS|SHARED_PS)_(?:TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|COMMUNICATION_ERROR|INVALID_JSON|HTTP_(?:[1-5][0-9]{2}|UNKNOWN))|RESOURCE_OR_HEARTBEAT_HOLD|PROJECT_LEASE_LOST|PRE_POST_MONITOR_SEQUENCE_TIMEOUT|OWNED_PROCESS_NOT_ALIVE|RESOURCE_FLOOR_BELOW_REQUIRED|INDEPENDENT_MONITOR_SAMPLE_INVALID|OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED|MONITOR_SEQUENCE_NOT_ADVANCED|MONITOR_SAMPLE_READ_BUSY|MONITOR_HEARTBEAT_OUT_OF_RANGE|ESTIMATED_BUDGET_INSUFFICIENT|HISTORICAL_RESOURCE_OBSERVATION_INVALID|INPUT_TOKEN_BOUND_UNKNOWN_OR_TOO_LARGE|HISTORICAL_RUNTIME_SCOPE_UNKNOWN|REQUEST_SCOPE_MISMATCH|REQUEST_BINDING_INVALID|BOUNDED_BUDGET_UNVERIFIED)$/.test(message)?message:'PREFLIGHT_UNCLASSIFIED';
   return hold(bounded?detail:'OWNED_MODEL_PREFLIGHT_UNAVAILABLE',{
    ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,
    monitorStopConfirmed:stopped?.monitorStopConfirmed===true,
@@ -1020,9 +1047,15 @@ export async function runR125ArchitecturePlanOwned(args,{
      jsonObject(fetcher,'http://127.0.0.1:11434/api/ps')]);
     if(!Array.isArray(ownedIdle?.models)||ownedIdle.models.length!==0||!Array.isArray(sharedIdle?.models)||sharedIdle.models.length!==0)throw Error('BOUNDED_COMPETING_MODEL_HOLD');
     const fresh=await attest('PRE_POST',{waitForNewSequence:true});
-    if(monitorFault||!clearance(fresh)||fresh.monitorSequence<=previous.monitorSequence||await projectLease.assertHeld()!==true||init.signal?.aborted)throw Error('BOUNDED_FINAL_PRE_POST_HOLD');
-    if(!clearance(fresh))throw Error('BOUNDED_FINAL_PRE_POST_EXPIRED');
-    previous=fresh;
+    assertFreshBounded(fresh,previous);
+    if(monitorFault||await projectLease.assertHeld()!==true||init.signal?.aborted)throw Error('BOUNDED_FINAL_PRE_POST_HOLD');
+    // An asynchronous PRIVATE lease check can take longer than the sample
+    // lifetime. Re-acquire a fresh sample rather than accepting stale data.
+    if(!clearance(fresh)){
+     const renewed=await attest('PRE_POST',{waitForNewSequence:true});
+     assertFreshBounded(renewed,fresh);
+     previous=renewed;
+    }else previous=fresh;
    }else if(!clearance(previous))throw Error('PRE_POST_CLEARANCE_EXPIRED');
   }
   posts++;
@@ -1043,7 +1076,7 @@ export async function runR125ArchitecturePlanOwned(args,{
   // read-only provider status call is pending. Never reuse a stale sample.
   const duringSample=async(after)=>{
    const s=await attest('DURING_INFERENCE',{waitForNewSequence:true});
-   if(!clearance(s,'DURING_INFERENCE'))throw Error(s?.reason??'RESOURCE_OR_HEARTBEAT_HOLD');
+   if(!clearance(s,'DURING_INFERENCE'))throw Error(boundedSampleReason(s,'DURING_INFERENCE')??'RESOURCE_OR_HEARTBEAT_HOLD');
    if(s.monitorSequence<=after.monitorSequence||
       s.monitorHeartbeatEpochMs<=after.monitorHeartbeatEpochMs)
     throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
@@ -1082,7 +1115,7 @@ export async function runR125ArchitecturePlanOwned(args,{
    if(bounded){
     pending=Promise.resolve().then(boundedPulse).catch(error=>{
      const msg=String(error?.message??'');
-     monitorFailureDetail=/^(?:PREFLIGHT_(?:OWNED_PS|SHARED_PS)_(?:TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|COMMUNICATION_ERROR|INVALID_JSON|HTTP_(?:[1-5][0-9]{2}|UNKNOWN))|PROJECT_LEASE_LOST|PRE_POST_MONITOR_SEQUENCE_TIMEOUT|RESOURCE_OR_HEARTBEAT_HOLD|OWNED_PROCESS_NOT_ALIVE|RESOURCE_FLOOR_BELOW_REQUIRED|INDEPENDENT_MONITOR_SAMPLE_INVALID|OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED|MONITOR_SEQUENCE_NOT_ADVANCED|SHARED_SERVICE_BECAME_BUSY|BOUNDED_MODEL_PLACEMENT_MISMATCH|LOADED_MODEL_IDENTITY_MISMATCH)$/.test(msg)?msg:'MONITOR_UNCLASSIFIED';
+     monitorFailureDetail=/^(?:PREFLIGHT_(?:OWNED_PS|SHARED_PS)_(?:TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|COMMUNICATION_ERROR|INVALID_JSON|HTTP_(?:[1-5][0-9]{2}|UNKNOWN))|PROJECT_LEASE_LOST|PRE_POST_MONITOR_SEQUENCE_TIMEOUT|RESOURCE_OR_HEARTBEAT_HOLD|OWNED_PROCESS_NOT_ALIVE|RESOURCE_FLOOR_BELOW_REQUIRED|INDEPENDENT_MONITOR_SAMPLE_INVALID|OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED|MONITOR_SEQUENCE_NOT_ADVANCED|MONITOR_SAMPLE_READ_BUSY|MONITOR_HEARTBEAT_OUT_OF_RANGE|SHARED_SERVICE_BECAME_BUSY|BOUNDED_MODEL_PLACEMENT_MISMATCH|LOADED_MODEL_IDENTITY_MISMATCH)$/.test(msg)?msg:'MONITOR_UNCLASSIFIED';
      fault('RESOURCE_MONITOR_FAILED');
     }).finally(()=>{pending=null;});
     return;
