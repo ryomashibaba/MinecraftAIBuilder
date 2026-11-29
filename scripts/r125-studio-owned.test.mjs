@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {prepareR125StudioNewRequest,summarizeR125StudioRun,runR125ArchitecturePlanOwned,runR125ResourceCalibrationOwned} from './r125-local-architecture-plan-owned.mjs';
+import {SCHEMA,validateArchitecturePlan,compileArchitecturePlan} from '../source/ai/r125-architecture-plan.mjs';
+import {verifyCompiled} from '../source/ai/b143-building-dsl.mjs';
 const input={model:'qwen3:14b',prompt:'自然光が入る小さな交流施設を作ってください。',headSha:'a'.repeat(40)};
 test('arbitrary brief prepares the real owned adapter without network and changes request hash',async()=>{
  let wire;
@@ -27,6 +29,54 @@ test('owned Studio wire exposes optional full-block facade detail without review
  }
  assert.match(wire.messages[0].content,/FULL-BLOCK FACADE DETAIL/);
  assert.equal(wire.max_tokens,4096);
+});
+test('owned author can select exact gable and shed rise; SOURCE carries it through real B143',async()=>{
+ let wire;
+ await prepareR125StudioNewRequest(input,{onWireBody:body=>{wire=JSON.parse(body);}});
+ const spatial=wire.response_format.json_schema.schema.anyOf.find(v=>v.properties.levels.items.properties.rootSpace);
+ const level=spatial.properties.levels.items.properties;
+ for(const volume of [level.rootSpace.properties.volume,level.attachedSpaces.items.properties.volume]){
+  const explicit=volume.anyOf.find(v=>v.required.includes('roofRise'));
+  assert.deepEqual(explicit.properties.roofForm.enum,['gable','shed']);
+  assert.equal(explicit.properties.roofRise.minimum,2);
+  assert.equal(explicit.properties.roofRise.maximum,4);
+  assert.ok(volume.anyOf.filter(v=>v!==explicit).every(v=>!Object.hasOwn(v.properties,'roofRise')));
+ }
+ const plan={schema:SCHEMA,id:'roof-rise-study',title:'Two independent volumes',brief:'A public hall connected to a small reading room.',
+  footprint:{width:32,depth:24},materials:{floor:'wood',wall:'concrete',roof:'stone'},
+  levels:[{layoutMode:'spatial-tree',spaces:[
+   {id:'public-hall',purpose:'Public hall',access:'public',volume:{width:12,depth:12,roofY:8}},
+   {id:'reading-room',purpose:'Reading room',access:'public',volume:{width:10,depth:10,roofY:6,attach:{to:'public-hall',side:'east',shift:0}}}
+  ]}]};
+ const original=structuredClone(plan);
+ const old=compileArchitecturePlan(plan);
+ assert.deepEqual(plan,original);
+ for(const roofForm of ['gable','shed'])for(const roofAxis of ['x','z']){
+  const hashes=new Set();
+  for(const roofRise of [2,4]){
+   const candidate=structuredClone(plan);
+   Object.assign(candidate.levels[0].spaces[0].volume,{roofForm,roofAxis,roofRise});
+   const before=structuredClone(candidate);
+   assert.equal(validateArchitecturePlan(candidate),true);
+   const result=compileArchitecturePlan(candidate);
+   assert.deepEqual(candidate,before);
+   assert.equal(verifyCompiled(result.design,result.compiled),true);
+   const skins=result.design.elements.filter(e=>e.id.startsWith('space-0-'+roofForm+'-skin-'));
+   assert.ok(skins.length);
+   assert.equal(Math.max(...skins.map(e=>e.origin[1])),8+roofRise);
+   assert.equal(Math.max(...result.compiled.primitives.map(v=>v[1])),8+roofRise);
+   assert.equal(result.worldWrites,0);
+   assert.deepEqual(result.compiled.BuildPlan.operations,[]);
+   hashes.add(result.geometrySha256);
+  }
+  assert.equal(hashes.size,2);
+ }
+ assert.equal(compileArchitecturePlan(plan).geometrySha256,old.geometrySha256);
+ for(const volume of [{roofRise:4},{roofForm:'hip',roofAxis:'x',roofRise:4},{roofForm:'gable',roofAxis:'x',width:6,roofRise:4},{roofForm:'shed',roofAxis:'x',roofRise:5}]){
+  const invalid=structuredClone(plan);
+  Object.assign(invalid.levels[0].spaces[0].volume,volume);
+  assert.throws(()=>validateArchitecturePlan(invalid),/SPATIAL_ROOM_VOLUME/);
+ }
 });
 test('owned Studio wire omits speculative observation but retains explicit work-view requests',async()=>{
  const wireFor=async prompt=>{
