@@ -13,6 +13,7 @@ import {randomBytes,createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory} from './r125-local-architecture-plan-run.mjs';
 import {createR125ArchitecturePlanLocalAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
+import {generateGenericReview,prepareGenericReviewRequest} from '../source/ai/v46-generic-review.mjs';
 import {checkExactHeadCi} from './r125-v4j-safe-ci-gate.mjs';
 import {createStudioBoundedPolicy} from './r125-studio-bounded-policy.mjs';
 
@@ -329,8 +330,8 @@ export async function createWindowsOwnedOllamaController({
  }
 }
 
-const calibratedClearance=(sample,service,now,architectureRequestSha256=ARCHPLAN_REQUEST_SHA256,studio=false)=>
- (!studio||(sample?.calibrationResponseFormat==='json_schema'&&
+const calibratedClearance=(sample,service,now,architectureRequestSha256=ARCHPLAN_REQUEST_SHA256,studio=false,responseFormat='json_schema')=>
+ (!studio||(sample?.calibrationResponseFormat===responseFormat&&
   SHA256_RE.test(service.ollamaExecutableSha256??'')&&
   sample?.calibrationOllamaExecutableSha256===service.ollamaExecutableSha256))&&
  sample?.status==='SAFE_FOR_ONE_REQUEST'&&
@@ -800,6 +801,33 @@ export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {on
   briefSha256:shaText(prompt),requestSha256:shaText(exact),endpoint:OWNED_ENDPOINT,
   maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
 }
+/** Offline generic request using the same owned endpoint/model/settings. */
+export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit}={}, {onWireBody=null}={}){
+ if(model!==MODEL||!HEAD_RE.test(headSha??''))throw Error('GENERIC_OWNED_REQUEST_INVALID');
+ const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS},{onWireBody});
+ return {...request,headSha,briefSha256:shaText(prompt)};
+}
+/** One generic review artifact set, saved only in a new external directory.
+ * The monitored transport owns authorization and POST accounting.
+ */
+async function runOwnedGenericReview(args,{fetcher,timeoutMs}){
+ const outDir=path.resolve(args.outDir);
+ ensurePrivateNewDirectory(outDir);
+ fs.mkdirSync(outDir,{mode:0o700});
+ const write=(name,value)=>fs.writeFileSync(path.join(outDir,name),value,{encoding:'utf8',flag:'wx',mode:0o600});
+ write('REQUEST_ORIGINAL.txt',args.prompt);
+ const proposal=await generateGenericReview({model:args.model,prompt:args.prompt,
+  boundsLimit:args.boundsLimit,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher,
+  onRawModelResponse:raw=>write('MODEL_RESPONSE_ORIGINAL.txt',raw)});
+ write('B143_SOURCE_REVIEW_ONLY.json',JSON.stringify(proposal.design,null,2));
+ const report={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',
+  sourceVerified:true,model:args.model,requestSha256:shaText(args.prompt),
+  sourceSha256:proposal.scene.sourceSha256,geometrySha256:proposal.scene.geometrySha256,
+  voxels:proposal.scene.stats.voxels,worldContacts:0,worldWrites:0,constructionApproved:false,
+  executionAllowed:false,artStatus:'NOT_REVIEWED',BuildPlan:{operations:[]}};
+ write('RUN_REPORT.json',JSON.stringify(report,null,2));
+ return {report,outputDirectory:outDir};
+}
 /** Receipt is emitted only after the existing owned lifecycle has settled.
  * A runner SOURCE report alone must not trigger Studio import. */
 export function summarizeR125StudioRun(request,result,runPath,lockReleased){
@@ -838,21 +866,24 @@ export async function runR125ArchitecturePlanOwned(args,{
   return hold('OWNED_SERVICE_CONTROLLER_REQUIRED');
  const service=controller;
  const studio=studioRequest!==null;
+ const generic=studioRequest?.schema==='mab-generic-review-request-v1';
+ const responseFormat=generic?'json_object':'json_schema';
  const expectedRequest=studio?studioRequest.requestSha256:ARCHPLAN_REQUEST_SHA256;
  let studioWireBody=null;
  let boundedPolicy=null;
  const bounded=boundedStudio!==null;
- if(bounded&&!studio){
+ if(bounded&&(!studio||generic)){
   const stopped=await service.stop('BOUNDED_STUDIO_NEW_ONLY');
   return hold('BOUNDED_STUDIO_NEW_ONLY',{ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
  }
  if(studio){
   let valid=false;
   try{
-   const prepared=await prepareR125StudioNewRequest({model:args.model,prompt:args.prompt,headSha:service.headSha},
+   const prepare=generic?prepareOwnedGenericReviewRequest:prepareR125StudioNewRequest;
+   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,...(generic?{boundsLimit:args.boundsLimit}:{})},
     {onWireBody:body=>{studioWireBody=body;}});
    valid=JSON.stringify(prepared)===JSON.stringify(studioRequest)&&
-    Object.keys(args).every(k=>['model','prompt','outDir'].includes(k))&&
+    Object.keys(args).every(k=>(generic?['model','prompt','outDir','boundsLimit']:['model','prompt','outDir']).includes(k))&&
     typeof projectLease?.assertHeld==='function'&&await projectLease.assertHeld()===true;
   }catch{}
   if(!valid){
@@ -879,7 +910,7 @@ export async function runR125ArchitecturePlanOwned(args,{
  const clearance=(sample,phase='PRE_POST')=>bounded
   ?ownedSamplePass(sample,service,phase,now())&&
    (phase!=='PRE_POST'||boundedPolicy.evaluate(sample.observedResourcesMiB).status==='ESTIMATE_ONLY')
-  :calibratedClearance(sample,service,now(),expectedRequest,studio);
+  :calibratedClearance(sample,service,now(),expectedRequest,studio,responseFormat);
  const boundedSampleReason=(sample,phase='PRE_POST')=>{
   const known=['OWNED_PROCESS_NOT_ALIVE','RESOURCE_FLOOR_BELOW_REQUIRED','INDEPENDENT_MONITOR_SAMPLE_INVALID','OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED','MONITOR_SEQUENCE_NOT_ADVANCED','MONITOR_SAMPLE_READ_BUSY','MONITOR_HEARTBEAT_OUT_OF_RANGE'];
   if(!ownedSamplePass(sample,service,phase,now())){
@@ -923,8 +954,8 @@ export async function runR125ArchitecturePlanOwned(args,{
   if(bounded||!calibratedResourceProbe)return sensor;
   const calibrated=await calibratedResourceProbe({sensor,service,phase,model:MODEL,
    headSha:service.headSha,...(studio?{architectureRequestSha256:expectedRequest,
-    wireBody:studioWireBody,mode:'new'}: {})});
-  if(!calibratedClearance(calibrated,service,now(),expectedRequest,studio))return sensor;
+    wireBody:studioWireBody,mode:generic?'creation':'new',...(generic?{purpose:'GENERIC_B143_REVIEW',responseFormat}: {})}: {})});
+  if(!calibratedClearance(calibrated,service,now(),expectedRequest,studio,responseFormat))return sensor;
   return calibrated;
  };
  let pre,preError=null;
@@ -1026,8 +1057,8 @@ export async function runR125ArchitecturePlanOwned(args,{
       outgoing?.model!==MODEL||outgoing?.max_tokens!==MAX_OUTPUT_TOKENS||
      await verifier({requestSha256,model:MODEL,
        headSha:service.headSha,endpoint:url,maxPosts:1,automaticRetries:0,
-       purpose:bounded?'ARCHITECTURE_PLAN_BOUNDED_TRIAL':'ARCHITECTURE_PLAN',...(studio?{briefSha256:studioRequest.briefSha256,outDir:args.outDir,
-        mode:'new',wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat:'json_schema',
+       purpose:generic?'GENERIC_B143_REVIEW':bounded?'ARCHITECTURE_PLAN_BOUNDED_TRIAL':'ARCHITECTURE_PLAN',...(studio?{briefSha256:studioRequest.briefSha256,outDir:args.outDir,
+        mode:generic?'creation':'new',wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat,...(generic?{effectiveBoundsLimit:studioRequest.effectiveBoundsLimit}:{}),
          ollamaExecutableSha256:service.ollamaExecutableSha256}:{}),contextLength:CONTEXT_LENGTH,
        maxOutputTokens:MAX_OUTPUT_TOKENS,
        ...(bounded?{resourceEvidenceSha256:boundedPolicy.evidenceSha256,
@@ -1182,7 +1213,8 @@ export async function runR125ArchitecturePlanOwned(args,{
  };
  let result;
  try{
-  const run=await runner({...args,model:MODEL,endpoint:'http://127.0.0.1:11435/v1/chat/completions',
+  const run=generic?await runOwnedGenericReview(args,{fetcher:monitoredFetch,timeoutMs}):
+   await runner({...args,model:MODEL,endpoint:'http://127.0.0.1:11435/v1/chat/completions',
    repairOnce:false,...(studio?{ownedSchema:true}:{})},{fetcher:monitoredFetch,timeoutMs});
   // The existing runner returns {report, outputDirectory}, not report itself.
   result=run?.report??run;
