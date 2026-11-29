@@ -62,7 +62,7 @@ export const hasExited=child=>child!==null&&
  (child.exitCode!==null||child.signalCode!==null);
 
 export function verifyOwnedArchitectureSample({session,sample,owner,headSha,
- previousSequence=0,now=Date.now()}={}){
+ previousSequence=0,now=Date.now(),detailed=false}={}){
  const d=sample?.data;
  if(!HEAD_RE.test(headSha??'')||!NONCE_RE.test(session?.nonce??'')||
     !Number.isSafeInteger(session?.monitorPid)||session.monitorPid<=0||
@@ -70,12 +70,13 @@ export function verifyOwnedArchitectureSample({session,sample,owner,headSha,
     sample?.state!=='ALIVE'||!Number.isSafeInteger(sample?.seq)||
     sample.seq<=previousSequence||!d||!SAMPLE_KEYS.every(k=>int(d[k]))||
     d.gpuTotalMiB<=0||d.gpuFreeMiB>d.gpuTotalMiB||
-    now<d.sampleMs||now-d.sampleMs>3000||
     owner?.port!==PORT||!Number.isSafeInteger(owner?.servicePid)||owner.servicePid<=0||
     owner?.killOnCloseJob!==true||!Number.isSafeInteger(owner?.supervisorPid)||
     owner.supervisorPid<=0)
   return {status:'HOLD',reason:'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED',
    resourceSafetyCertified:false};
+ if(now<d.sampleMs||now-d.sampleMs>3000)
+  return {status:'HOLD',reason:detailed?'MONITOR_HEARTBEAT_OUT_OF_RANGE':'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED',resourceSafetyCertified:false};
  return {status:'HOLD',reason:'QWEN_PEAK_CALIBRATION_REQUIRED',
   resourceSafetyCertified:false,independentMonitorActive:true,
   monitorId:session.nonce,monitorPid:session.monitorPid,
@@ -290,7 +291,7 @@ export async function createWindowsOwnedOllamaController({
     try{
      const sample=readJson(sampleFile);
      const result=verifyOwnedArchitectureSample({session:{nonce,monitorPid:monitor.pid},
-      sample,owner:service,headSha:head,previousSequence:0,now:now()});
+      sample,owner:service,headSha:head,previousSequence:0,now:now(),detailed:true});
      if(result.independentMonitorActive!==true)return {...result,phase};
      if(sample.seq<=sequence){
       const d=sample.data,floor=phase==='PRE_POST'?RESOURCE_FLOORS.pre:RESOURCE_FLOORS.during;
@@ -880,7 +881,7 @@ export async function runR125ArchitecturePlanOwned(args,{
    (phase!=='PRE_POST'||boundedPolicy.evaluate(sample.observedResourcesMiB).status==='ESTIMATE_ONLY')
   :calibratedClearance(sample,service,now(),expectedRequest,studio);
  const boundedSampleReason=(sample,phase='PRE_POST')=>{
-  const known=['OWNED_PROCESS_NOT_ALIVE','RESOURCE_FLOOR_BELOW_REQUIRED','INDEPENDENT_MONITOR_SAMPLE_INVALID','OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED','MONITOR_SEQUENCE_NOT_ADVANCED','MONITOR_SAMPLE_READ_BUSY'];
+  const known=['OWNED_PROCESS_NOT_ALIVE','RESOURCE_FLOOR_BELOW_REQUIRED','INDEPENDENT_MONITOR_SAMPLE_INVALID','OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED','MONITOR_SEQUENCE_NOT_ADVANCED','MONITOR_SAMPLE_READ_BUSY','MONITOR_HEARTBEAT_OUT_OF_RANGE'];
   if(!ownedSamplePass(sample,service,phase,now())){
    if(known.includes(sample?.reason))return sample.reason;
    if(sample?.independentMonitorActive===true){
@@ -1056,6 +1057,7 @@ export async function runR125ArchitecturePlanOwned(args,{
      assertFreshBounded(renewed,fresh);
      previous=renewed;
     }else previous=fresh;
+    if(init.signal?.aborted)throw Error('MODEL_REQUEST_ABORTED');
    }else if(!clearance(previous))throw Error('PRE_POST_CLEARANCE_EXPIRED');
   }
   posts++;

@@ -62,6 +62,20 @@ test('a fresh independent sensor sample remains HOLD without model peak calibrat
  assert.equal(result.reason,'QWEN_PEAK_CALIBRATION_REQUIRED');
 });
 
+test('actual sensor verifier distinguishes heartbeat age from identity without accepting either',()=>{
+ const now=2000000;
+ const args={session:{nonce:'b'.repeat(32),monitorPid:8002},
+  sample:{nonce:'b'.repeat(32),pid:8002,seq:3,state:'ALIVE',data:{
+   ramFreeMiB:9000,commitHeadroomMiB:20000,gpuTotalMiB:16303,
+   gpuFreeMiB:15000,sampleMs:now-3001}},
+  owner:{port:11435,servicePid:8003,supervisorPid:8001,killOnCloseJob:true},
+  headSha:'c'.repeat(40),previousSequence:2,now,detailed:true};
+ assert.equal(verifyOwnedArchitectureSample(args).reason,'MONITOR_HEARTBEAT_OUT_OF_RANGE');
+ assert.equal(verifyOwnedArchitectureSample({...args,sample:{...args.sample,pid:9}}).reason,'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED');
+ assert.equal(verifyOwnedArchitectureSample({...args,detailed:false}).reason,'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED');
+ assert.notEqual(verifyOwnedArchitectureSample(args).independentMonitorActive,true);
+});
+
 const calibrationBody=()=>({model:'qwen3:14b',stream:false,temperature:0.55,
  response_format:r125CalibrationResponseFormat(),max_tokens:4096,messages:[
   {role:'system',content:'R125 RESOURCE CALIBRATION ONLY. Return a long JSON payload.'},
