@@ -39,7 +39,7 @@ function transportFailureCode(error){
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const OWNER=path.join(ROOT,'scripts/r125-windows-owned-process.py');
 const SENSOR=path.join(ROOT,'scripts/research/r125-gatec-v3-1-stale-only.py');
-const BRANCH='research/r125-v44-studio-revision-20261129';
+const BRANCH='research/r125-studio-revision-v412-20261128';
 const HEAD_RE=/^[a-f0-9]{40}$/;
 const NONCE_RE=/^[a-f0-9]{32}$/;
 const MODEL='qwen3:14b';
