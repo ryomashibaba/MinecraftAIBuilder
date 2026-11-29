@@ -141,3 +141,35 @@ test('existing owned transport requires exact request approval and live project 
   verifyExactRequestApproval:async()=>false,fetcher}),/APPROVAL_REQUIRED/);
  assert.equal(posts,1);
 });
+
+
+test('owned generic preparation binds exact model, head, prompt, endpoint and dimensions',async()=>{
+ const {prepareOwnedGenericReviewRequest}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const {createHash}=await import('node:crypto');
+ const headSha='a'.repeat(40);
+ let wire;
+ const request=await prepareOwnedGenericReviewRequest({model:'qwen3:14b',prompt,headSha,boundsLimit:{width:40,height:20,depth:50}},{onWireBody:value=>{wire=value;}});
+ assert.equal(request.headSha,headSha);
+ assert.equal(request.modelPostCount,0);
+ assert.equal(request.endpoint,'http://127.0.0.1:11435/v1/chat/completions');
+ assert.equal(request.requestSha256,createHash('sha256').update(wire).digest('hex'));
+ assert.equal(request.briefSha256,createHash('sha256').update(prompt).digest('hex'));
+ assert.equal(JSON.parse(wire).response_format.type,'json_object');
+ assert.equal(JSON.parse(wire).max_tokens,4096);
+});
+test('owned generic runner stops before transport for mismatched request or lease',async()=>{
+ const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const headSha='a'.repeat(40);
+ const args={model:'qwen3:14b',prompt,outDir:'not-used',boundsLimit:{width:40,height:20,depth:50}};
+ const request=await prepareOwnedGenericReviewRequest({...args,headSha});
+ let stops=0,calls=0;
+ const controller={headSha,servicePid:123,checkResourceSafety:async()=>{throw Error('must not reach resource probe');},stop:async()=>{stops++;return {ownerStopConfirmed:true,monitorStopConfirmed:true};}};
+ for(const [studioRequest,held] of [[{...request,requestSha256:'b'.repeat(64)},true],[request,false]]){
+  const result=await runR125ArchitecturePlanOwned(args,{controller,studioRequest,projectLease:{assertHeld:async()=>held},fetcher:async()=>{calls++;throw Error('unexpected network');}});
+  assert.equal(result.status,'HOLD');
+  assert.equal(result.modelPostCount,0);
+  assert.equal(result.ownedServiceStopConfirmed,true);
+ }
+ assert.equal(calls,0);
+ assert.equal(stops,2);
+});
