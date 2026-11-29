@@ -23,6 +23,8 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
    assert.equal(waitForNewSequence,true);
    return {status:'HOLD',reason:'MONITOR_SEQUENCE_NOT_ADVANCED'};
   }
+  // A real new sensor sequence carries a later timestamp; model that in the fake.
+  if(phase==='DURING_INFERENCE')await new Promise(resolve=>setTimeout(resolve,3));
   const now=Date.now(),resources={...start};
   if(scenario==='low-budget'||(scenario==='post-approval-budget'&&approvals))resources.gpuFree=15000;
   if(phase==='DURING_INFERENCE'&&scenario==='during-floor')resources.gpuFree=1000;
