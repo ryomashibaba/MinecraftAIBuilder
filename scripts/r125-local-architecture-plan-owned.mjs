@@ -11,7 +11,7 @@ import {spawn,execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {randomBytes,createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory} from './r125-local-architecture-plan-run.mjs';
+import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory,readR125RevisionInputs} from './r125-local-architecture-plan-run.mjs';
 import {createR125ArchitecturePlanLocalAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
 import {checkExactHeadCi} from './r125-v4j-safe-ci-gate.mjs';
 import {createStudioBoundedPolicy} from './r125-studio-bounded-policy.mjs';
@@ -39,7 +39,7 @@ function transportFailureCode(error){
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const OWNER=path.join(ROOT,'scripts/r125-windows-owned-process.py');
 const SENSOR=path.join(ROOT,'scripts/research/r125-gatec-v3-1-stale-only.py');
-const BRANCH='research/r125-v6-readonly-facade-diagnostic-20261111';
+const BRANCH='research/r125-v44-studio-revision-20261129';
 const HEAD_RE=/^[a-f0-9]{40}$/;
 const NONCE_RE=/^[a-f0-9]{32}$/;
 const MODEL='qwen3:14b';
@@ -783,6 +783,14 @@ const shaText=text=>createHash('sha256').update(text).digest('hex');
 export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {onWireBody=null}={}){
  if(model!==MODEL||typeof prompt!=='string'||prompt.length<8||prompt.length>8000||
     !HEAD_RE.test(headSha??''))throw Error('STUDIO_NEW_REQUEST_INVALID');
+ const exact=await captureR125StudioWire({model,prompt});
+ if(onWireBody!==null)await onWireBody(exact);
+ return {schema:'r125-studio-new-request-v1',mode:'new',headSha,model,
+  briefSha256:shaText(prompt),requestSha256:shaText(exact),endpoint:OWNED_ENDPOINT,
+  maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
+}
+
+async function captureR125StudioWire({model,prompt,revisionContext=null}){
  let exact=null;
  const author=createR125ArchitecturePlanLocalAdapter({model,endpoint:OWNED_ENDPOINT,
   maxOutputTokens:MAX_OUTPUT_TOKENS,ownedSchema:true,onRawModelResponse:()=>{},
@@ -791,14 +799,26 @@ export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {on
     throw Error('STUDIO_PREPARE_BOUNDARY');
    exact=String(init.body);return {ok:false,status:418};
   }});
- try{await author({prompt});throw Error('STUDIO_PREPARE_UNEXPECTED_SUCCESS');}
+ try{await author({prompt,...(revisionContext?{revisionContext}:{})});throw Error('STUDIO_PREPARE_UNEXPECTED_SUCCESS');}
  catch(error){if(exact===null||!String(error?.message).includes('LOCAL_HTTP_418'))throw error;}
- // Only the in-process PRIVATE verifier needs the exact payload to determine
- // calibrated input scope. Never expose it in CLI stdout or the public receipt.
+ return exact;
+}
+
+/** POST-free exact-wire preparation bound to the original authored plan. */
+export async function prepareR125StudioRevisionRequest({model,prompt,headSha,
+ revisionPlanPath,revisionDiagnosisPath=null}={}, {onWireBody=null}={}){
+ if(model!==MODEL||typeof prompt!=='string'||prompt.length<8||prompt.length>8000||
+    !HEAD_RE.test(headSha??'')||typeof revisionPlanPath!=='string'||!revisionPlanPath.trim())
+  throw Error('STUDIO_REVISION_REQUEST_INVALID');
+ const input=readR125RevisionInputs({revisionPlanPath,revisionDiagnosisPath});
+ const exact=await captureR125StudioWire({model,prompt,revisionContext:{
+  previousArchitecturePlan:input.revisionBase,revisionRequest:prompt,
+  ...(input.revisionDiagnosis?{sourceDiagnosis:input.revisionDiagnosis}:{})}});
  if(onWireBody!==null)await onWireBody(exact);
- return {schema:'r125-studio-new-request-v1',mode:'new',headSha,model,
-  briefSha256:shaText(prompt),requestSha256:shaText(exact),endpoint:OWNED_ENDPOINT,
-  maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
+ return {schema:'r125-studio-revision-request-v1',mode:'revision',headSha,model,
+  briefSha256:shaText(prompt),requestSha256:shaText(exact),
+  basePlanSha256:input.revisionBaseSha256,sourceDiagnosisSha256:input.revisionDiagnosisSha256,
+  endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
 }
 /** Receipt is emitted only after the existing owned lifecycle has settled.
  * A runner SOURCE report alone must not trigger Studio import. */
@@ -806,10 +826,14 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  const settled=result?.modelPostCount===1&&result.unloadConfirmed===true&&
   result.ownedServiceStopConfirmed===true&&result.monitorStopConfirmed===true&&
   result.loadedModelObserved===true&&lockReleased===true;
- const ready=settled&&result.sourceVerified===true&&
+ const revision=request.mode==='revision';
+ const revisionMatches=!revision||(result?.revisionBasePlanSha256===request.basePlanSha256&&
+  result?.revisionDiagnosisSha256===request.sourceDiagnosisSha256);
+ const ready=settled&&revisionMatches&&result.sourceVerified===true&&
   result.requestSha256===request.briefSha256&&result.model===request.model&&
   SHA256_RE.test(result.sourceSha256??'')&&SHA256_RE.test(result.geometrySha256??'');
- return {schema:'r125-studio-owned-result-v1',mode:'new',
+ return {schema:'r125-studio-owned-result-v1',mode:request.mode,
+  ...(revision?{basePlanSha256:request.basePlanSha256,sourceDiagnosisSha256:request.sourceDiagnosisSha256}:{}),
   status:ready?'SOURCE_READY_REVIEW_ONLY':result?.reason==='MONITOR_INTERRUPTED'?'INTERRUPTED':'HOLD',
   reason:ready?null:result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
   headSha:request.headSha,model:request.model,modelDigest:MODEL_DIGEST,
@@ -838,21 +862,24 @@ export async function runR125ArchitecturePlanOwned(args,{
   return hold('OWNED_SERVICE_CONTROLLER_REQUIRED');
  const service=controller;
  const studio=studioRequest!==null;
+ const revision=studio&&studioRequest.mode==='revision';
  const expectedRequest=studio?studioRequest.requestSha256:ARCHPLAN_REQUEST_SHA256;
  let studioWireBody=null;
  let boundedPolicy=null;
  const bounded=boundedStudio!==null;
  if(bounded&&!studio){
-  const stopped=await service.stop('BOUNDED_STUDIO_NEW_ONLY');
-  return hold('BOUNDED_STUDIO_NEW_ONLY',{ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
+  const stopped=await service.stop('BOUNDED_STUDIO_REQUEST_REQUIRED');
+  return hold('BOUNDED_STUDIO_REQUEST_REQUIRED',{ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
  }
  if(studio){
   let valid=false;
   try{
-   const prepared=await prepareR125StudioNewRequest({model:args.model,prompt:args.prompt,headSha:service.headSha},
+   const prepare=revision?prepareR125StudioRevisionRequest:prepareR125StudioNewRequest;
+   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,
+    ...(revision?{revisionPlanPath:args.revisionPlanPath,revisionDiagnosisPath:args.revisionDiagnosisPath??null}:{})},
     {onWireBody:body=>{studioWireBody=body;}});
    valid=JSON.stringify(prepared)===JSON.stringify(studioRequest)&&
-    Object.keys(args).every(k=>['model','prompt','outDir'].includes(k))&&
+    Object.keys(args).every(k=>['model','prompt','outDir',...(revision?['revisionPlanPath','revisionDiagnosisPath']:[])].includes(k))&&
     typeof projectLease?.assertHeld==='function'&&await projectLease.assertHeld()===true;
   }catch{}
   if(!valid){
@@ -923,8 +950,9 @@ export async function runR125ArchitecturePlanOwned(args,{
   if(bounded||!calibratedResourceProbe)return sensor;
   const calibrated=await calibratedResourceProbe({sensor,service,phase,model:MODEL,
    headSha:service.headSha,...(studio?{architectureRequestSha256:expectedRequest,
-    wireBody:studioWireBody,mode:'new'}: {})});
-  if(!calibratedClearance(calibrated,service,now(),expectedRequest,studio))return sensor;
+    wireBody:studioWireBody,mode:studioRequest.mode,
+    ...(revision?{basePlanSha256:studioRequest.basePlanSha256,sourceDiagnosisSha256:studioRequest.sourceDiagnosisSha256}:{})}: {})});
+  if(!calibratedClearance(calibrated,service,now(),expectedRequest))return sensor;
   return calibrated;
  };
  let pre,preError=null;
@@ -1027,7 +1055,8 @@ export async function runR125ArchitecturePlanOwned(args,{
      await verifier({requestSha256,model:MODEL,
        headSha:service.headSha,endpoint:url,maxPosts:1,automaticRetries:0,
        purpose:bounded?'ARCHITECTURE_PLAN_BOUNDED_TRIAL':'ARCHITECTURE_PLAN',...(studio?{briefSha256:studioRequest.briefSha256,outDir:args.outDir,
-        mode:'new',wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat:'json_schema',
+        mode:studioRequest.mode,wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat:'json_schema',
+        ...(revision?{basePlanSha256:studioRequest.basePlanSha256,sourceDiagnosisSha256:studioRequest.sourceDiagnosisSha256}:{}),
          ollamaExecutableSha256:service.ollamaExecutableSha256}:{}),contextLength:CONTEXT_LENGTH,
        maxOutputTokens:MAX_OUTPUT_TOKENS,
        ...(bounded?{resourceEvidenceSha256:boundedPolicy.evidenceSha256,
@@ -1039,6 +1068,11 @@ export async function runR125ArchitecturePlanOwned(args,{
    throw Error('EXACT_ARCHPLAN_REQUEST_APPROVAL_REQUIRED');
   }
   if(studio){
+   if(revision){
+    const latest=readR125RevisionInputs({revisionPlanPath:args.revisionPlanPath,revisionDiagnosisPath:args.revisionDiagnosisPath??null});
+    if(latest.revisionBaseSha256!==studioRequest.basePlanSha256||latest.revisionDiagnosisSha256!==studioRequest.sourceDiagnosisSha256)
+     throw Error('STUDIO_REVISION_INPUT_CHANGED');
+   }
    if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
    if(init.signal?.aborted)throw Error('MODEL_REQUEST_ABORTED');
    if(bounded){
@@ -1188,6 +1222,9 @@ export async function runR125ArchitecturePlanOwned(args,{
   result=run?.report??run;
   if(studio&&(!run?.report||path.resolve(run.outputDirectory??'')!==path.resolve(args.outDir)))
    result=hold('OWNED_RUNNER_OUTPUT_DIRECTORY_MISMATCH');
+  if(revision&&(result?.revisionBasePlanSha256!==studioRequest.basePlanSha256||
+      result?.revisionDiagnosisSha256!==studioRequest.sourceDiagnosisSha256))
+   result=hold('OWNED_REVISION_PROVENANCE_MISMATCH');
  }catch(error){
   result=hold('ARCHITECTURE_PLAN_RUN_FAILED',{reasonDetail:String(error?.message??error).slice(0,160)});
  }
@@ -1235,24 +1272,30 @@ export async function runR125ArchitecturePlanOwned(args,{
   ownedServiceStopConfirmed:true};
 }
 
-export function parseOwnedArgs(argv){
+export function parseOwnedArgs(argv,{revision=false}={}){
  const values={};
- if(argv.length!==6)throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR');
+ if(revision?![8,10].includes(argv.length):argv.length!==6)throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
+ const allowed=['--model','--prompt','--out',...(revision?['--revise-plan','--revise-diagnosis']:[])];
  for(let i=0;i<argv.length;i+=2){
-  if(!['--model','--prompt','--out'].includes(argv[i])||values[argv[i]]||!argv[i+1])
+  if(!allowed.includes(argv[i])||Object.hasOwn(values,argv[i])||typeof argv[i+1]!=='string'||!argv[i+1].trim())
    throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
   values[argv[i]]=argv[i+1];
  }
+ if(!['--model','--prompt','--out',...(revision?['--revise-plan']:[])].every(k=>Object.hasOwn(values,k)))
+  throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
  if(values['--model']!==MODEL)throw Error('OWNED_ARCHPLAN_MODEL_NOT_APPROVED');
- return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out']};
+ return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out'],
+  ...(revision?{revisionPlanPath:path.resolve(values['--revise-plan']),
+   ...(values['--revise-diagnosis']?{revisionDiagnosisPath:path.resolve(values['--revise-diagnosis'])}:{})}:{})};
 }
 
 async function runOwnedCli(argv){
- const bounded=argv[0]==='--studio-new-bounded';
- const studio=argv[0]==='--studio-new'||bounded;
+ const revision=argv[0]==='--studio-revision'||argv[0]==='--studio-revision-bounded';
+ const bounded=argv[0]==='--studio-new-bounded'||argv[0]==='--studio-revision-bounded';
+ const studio=argv[0]==='--studio-new'||argv[0]==='--studio-new-bounded'||revision;
  const requestSha256=studio?argv[1]:null;
  if(studio&&!SHA256_RE.test(requestSha256??''))throw Error('STUDIO_EXACT_REQUEST_SHA_REQUIRED');
- const args=parseOwnedArgs(studio?argv.slice(2):argv);
+ const args=parseOwnedArgs(studio?argv.slice(2):argv,{revision});
  const privateModule=process.env.MAB_V7_PRIVATE_HOST_MODULE;
  const expectedHead=process.env.MAB_HEAD;
  const pythonExe=process.env.MAB_PYTHON_EXE;
@@ -1279,7 +1322,8 @@ async function runOwnedCli(argv){
     typeof bindings.verifyExactRequestApproval!=='function'))
   throw Error('PRIVATE_CALIBRATION_AND_REQUEST_APPROVAL_REQUIRED');
  if(studio){
-  const request=await prepareR125StudioNewRequest({...args,headSha:expectedHead});
+  const prepare=revision?prepareR125StudioRevisionRequest:prepareR125StudioNewRequest;
+  const request=await prepare({...args,headSha:expectedHead});
   if(request.requestSha256!==requestSha256)throw Error('STUDIO_REQUEST_SHA_MISMATCH');
   args.outDir=path.resolve(args.outDir);ensurePrivateNewDirectory(args.outDir);
   // Thin binding to the ALREADY EXISTING cross-project operator lock.
@@ -1318,6 +1362,13 @@ async function runOwnedCli(argv){
       shaText(fs.readFileSync(path.join(args.outDir,'REQUEST_ORIGINAL.txt'),'utf8'))!==request.briefSha256||
       !fs.statSync(path.join(args.outDir,'B143_SOURCE_REVIEW_ONLY.json')).isFile())
     throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
+   if(revision){
+    const base=readR125RevisionInputs({revisionPlanPath:path.join(args.outDir,'REVISION_BASE_PLAN.json'),
+     revisionDiagnosisPath:request.sourceDiagnosisSha256===null?null:path.join(args.outDir,'REVISION_BASE_SOURCE_DIAGNOSIS.json')});
+    if(base.revisionBaseSha256!==request.basePlanSha256||base.revisionDiagnosisSha256!==request.sourceDiagnosisSha256||
+       saved.revisionBasePlanSha256!==request.basePlanSha256||saved.revisionDiagnosisSha256!==request.sourceDiagnosisSha256)
+     throw Error('STUDIO_REVISION_ARTIFACT_MISMATCH');
+   }
   }catch{result={...result,sourceVerified:false,reason:'STUDIO_RUN_ARTIFACT_MISMATCH'};}
   const receipt={...summarizeR125StudioRun(request,result,args.outDir,released),...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,resourceEvidenceSha256:result.resourceEvidenceSha256??null,responseFormatScope:result.responseFormatScope??null,boundedUsageStatus:result.boundedUsageStatus??null,actualTokenUsageVerified:result.actualTokenUsageVerified===true}:{})};
   // The GUI consumes stdout and shows only the HOLD reason. Preserve the
@@ -1432,14 +1483,16 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
  try{
   const argv=process.argv.slice(2);
   if(argv[0]==='--calibrate')await runOwnedCalibrationCli(argv.slice(1));
-  else if(argv[0]==='--prepare-studio-new'){
-   const args=parseOwnedArgs(argv.slice(1));
-   console.log(JSON.stringify(await prepareR125StudioNewRequest({...args,headSha:process.env.MAB_HEAD})));
+  else if(['--prepare-studio-new','--prepare-studio-revision'].includes(argv[0])){
+   const revision=argv[0]==='--prepare-studio-revision';
+   const args=parseOwnedArgs(argv.slice(1),{revision});
+   const prepare=revision?prepareR125StudioRevisionRequest:prepareR125StudioNewRequest;
+   console.log(JSON.stringify(await prepare({...args,headSha:process.env.MAB_HEAD})));
   }else await runOwnedCli(argv);
  }
  catch(error){
-  if(['--studio-new','--studio-new-bounded','--prepare-studio-new'].includes(process.argv[2]))
-   console.log(JSON.stringify({schema:'r125-studio-owned-result-v1',mode:'new',status:'HOLD',
+  if(['--studio-new','--studio-new-bounded','--prepare-studio-new','--studio-revision','--studio-revision-bounded','--prepare-studio-revision'].includes(process.argv[2]))
+   console.log(JSON.stringify({schema:'r125-studio-owned-result-v1',mode:process.argv[2].includes('revision')?'revision':'new',status:'HOLD',
     reason:String(error?.message??'R125_OWNED_ARCHPLAN_HOLD').slice(0,160),runPath:null,sourceVerified:false,
     modelPostCount:0,automaticRetries:0,worldContacts:0,worldWrites:0}));
   else console.error('R125_OWNED_ARCHPLAN_HOLD');

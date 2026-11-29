@@ -2,7 +2,7 @@ name: R125 V4D Local Author Bridge — INJECTED TEST ONLY
 on:
   push:
     # Existing feature branch plus the isolated R125 source-study HEAD.
-    branches: [feature/b198zr1-protected-architectural-revision, research/r125-entry-nearest-safe-source-20261109, research/r125-v6-readonly-facade-diagnostic-20261111]
+    branches: [feature/b198zr1-protected-architectural-revision, research/r125-entry-nearest-safe-source-20261109, research/r125-v6-readonly-facade-diagnostic-20261111, research/r125-v44-studio-revision-20261129]
     paths:
       - 'source/ai/r125-v4d-relative-author-ir.mjs'
       - 'source/ai/r125-v4d-compact-model-ir.mjs'
@@ -17,6 +17,7 @@ on:
       - 'scripts/r125-local-architecture-plan-owned.mjs'
       - 'scripts/r125-local-architecture-plan-owned.test.mjs'
       - 'scripts/r125-studio-owned.test.mjs'
+      - 'scripts/r125-studio-revision.test.mjs'
       - 'scripts/r125-studio-resource-budget.mjs'
       - 'scripts/r125-studio-resource-budget.test.mjs'
       - 'scripts/r125-studio-bounded-policy.mjs'
@@ -157,6 +158,7 @@ jobs:
           node --test scripts/r125-v7-private-once.test.mjs
           node --test scripts/r125-local-architecture-plan-owned.test.mjs
           node --test scripts/r125-studio-owned.test.mjs
+          node --test scripts/r125-studio-revision.test.mjs
           node --test scripts/r125-studio-resource-budget.test.mjs
           node --test scripts/r125-studio-bounded.test.mjs
           node --test scripts/r125-local-architecture-plan-run.test.mjs
