@@ -11,7 +11,9 @@ rem Normal user launch remains pinned to the legacy feature branch.
 set "CI_V6_EXACT_HEAD="
 if "%GITHUB_ACTIONS%"=="true" if "%CI%"=="true" if "%GITHUB_REF_NAME%"=="research/r125-v6-readonly-facade-diagnostic-20261111" if not "%GITHUB_SHA%"=="" if /i "%~1"=="--prepare-only" set "CI_V6_EXACT_HEAD=1"
 if "%GITHUB_ACTIONS%"=="true" if "%CI%"=="true" if "%GITHUB_REF_NAME%"=="research/r125-v6-readonly-facade-diagnostic-20261111" if not "%GITHUB_SHA%"=="" if /i "%~1"=="--run-once" if "%MAB_V4D_TEST_DOUBLE_MODE%"=="1" if defined MAB_V4D_FAKE_READY_FILE if defined MAB_V4D_FAKE_POST_LOG if exist "%MAB_V4D_FAKE_READY_FILE%" set "CI_V6_EXACT_HEAD=1"
-if defined CI_V6_EXACT_HEAD set "RESEARCH_BRANCH=research/r125-v6-readonly-facade-diagnostic-20261111"
+if "%GITHUB_ACTIONS%"=="true" if "%CI%"=="true" if "%GITHUB_REF_NAME%"=="research/r125-studio-revision-v412-20261128" if not "%GITHUB_SHA%"=="" if /i "%~1"=="--run-once" if "%MAB_V4D_TEST_DOUBLE_MODE%"=="1" if defined MAB_V4D_FAKE_READY_FILE if defined MAB_V4D_FAKE_POST_LOG if exist "%MAB_V4D_FAKE_READY_FILE%" set "CI_V6_EXACT_HEAD=1"
+if defined CI_V6_EXACT_HEAD if "%GITHUB_REF_NAME%"=="research/r125-studio-revision-v412-20261128" set "RESEARCH_BRANCH=research/r125-studio-revision-v412-20261128"
+if defined CI_V6_EXACT_HEAD if "%GITHUB_REF_NAME%"=="research/r125-v6-readonly-facade-diagnostic-20261111" set "RESEARCH_BRANCH=research/r125-v6-readonly-facade-diagnostic-20261111"
 set "MODEL_ID=qwen3:14b"
 if not defined LOCALAPPDATA goto MISSING_LOCALAPPDATA
 where git.exe >nul 2>nul

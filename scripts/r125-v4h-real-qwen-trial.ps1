@@ -59,6 +59,8 @@ if (-not $fakeOnlyCI) {
 # checked after clone, and real user launches never reach this block.
 if ($env:GITHUB_REF_NAME -ceq 'research/r125-entry-nearest-safe-source-20261109' -or
     ($env:GITHUB_REF_NAME -ceq 'research/r125-v6-readonly-facade-diagnostic-20261111' -and
+     $ExpectedCommit -ceq $env:GITHUB_SHA) -or
+    ($env:GITHUB_REF_NAME -ceq 'research/r125-studio-revision-v412-20261128' -and
      $ExpectedCommit -ceq $env:GITHUB_SHA)) {
     $Branch = $env:GITHUB_REF_NAME
 }
