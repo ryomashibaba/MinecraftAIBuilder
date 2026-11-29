@@ -20,6 +20,7 @@ jobs:
           node-version: '22'
       - name: Bounded policy and unchanged owned lifecycle
         run: |
+          python3 scripts/research/r125-gatec-v3-1-stale-only.py --offline-tests
           node --check scripts/r125-local-architecture-plan-owned.mjs
           node --check scripts/r125-studio-bounded-policy.mjs
           node --test scripts/r125-studio-resource-budget.test.mjs scripts/r125-studio-bounded.test.mjs scripts/r125-studio-owned.test.mjs scripts/r125-local-architecture-plan-owned.test.mjs

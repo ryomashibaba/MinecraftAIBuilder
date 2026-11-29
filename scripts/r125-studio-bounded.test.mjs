@@ -29,7 +29,7 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
   if(scenario==='low-budget'||(scenario==='post-approval-budget'&&approvals))resources.gpuFree=15000;
   if(phase==='DURING_INFERENCE'&&scenario==='during-floor')resources.gpuFree=1000;
   return {independentMonitorActive:true,ownedServiceInKillOnCloseJob:true,ownedServicePort:11435,ownedServicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),monitorHeartbeatEpochMs:now,monitorSequence:++seq,observedResourcesMiB:resources};
- },async stop(){stops++;loaded=false;observed();return {ownerStopConfirmed:true,monitorStopConfirmed:true,...(scenario==='transport-failure'?{providerDiagnostics:{classes:['MODEL_RUNNER_EXIT','MEMORY_ALLOCATION'],chunks:6,complete:true,raw:'PRIVATE'},providerStopReason:'OWNED_OLLAMA_EXITED_UNEXPECTEDLY'}:{})}}};
+ },async stop(){stops++;loaded=false;observed();return {ownerStopConfirmed:true,monitorStopConfirmed:true,...(scenario==='transport-failure'?{providerDiagnostics:{classes:['MODEL_RUNNER_EXIT','MEMORY_ALLOCATION'],chunks:6,complete:true,raw:'PRIVATE'},providerStopReason:'OWNED_OLLAMA_EXITED_UNEXPECTEDLY',monitorFaultClass:'GPU_QUERY_TIMEOUT',monitorExitCode:0}:{})}}};
  const evidence={schema:'r125-studio-bounded-private-evidence-v1',provenanceVerified:scenario!=='missing-evidence',headSha,requestSha256:request.requestSha256,
   tokenObservation:{requestSha256:request.requestSha256,modelDigest:digest,runtimeSha256:runtime,inputUpperBound:8000},
   history:{runtimeSha256:runtime,modelDigest:digest,contextLength:16384,maxOutputTokens:4096,responseFormat:scenario==='cross-format-success'?'json_object':'json_schema',kvCacheType:'f16',flashAttention:false,parallel:1,maxLoadedModels:1,evidenceSha256:'b'.repeat(64),start,minimum:{ramFree:11000,commitHeadroom:22000,gpuFree:3650,gpuTotal:16384},placement:{sizeBytes:12949368339,sizeVramBytes:12949368339}}};
@@ -83,6 +83,7 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
    assert.equal(receipt.reason,'MODEL_UNLOAD_UNCONFIRMED');
    assert.equal(receipt.transportFailureCode,'UND_ERR_SOCKET');assert.equal(receipt.transportFailurePhase,'HEADERS');
    assert.equal(receipt.ownedProviderStopReason,'OWNED_OLLAMA_EXITED_UNEXPECTEDLY');
+   assert.equal(receipt.monitorFaultClass,'GPU_QUERY_TIMEOUT');assert.equal(receipt.monitorExitCode,0);
    assert.deepEqual(receipt.ownedProviderDiagnostics,{classes:['MEMORY_ALLOCATION','MODEL_RUNNER_EXIT'],chunks:6,complete:true});
    assert.equal(receipt.unloadConfirmed,false);assert.equal(receipt.sourceVerified,false);
    assert.equal(JSON.stringify(receipt).includes('PRIVATE'),false);

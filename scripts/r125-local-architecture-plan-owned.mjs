@@ -29,6 +29,8 @@ const STOP_REASONS=new Set(['REQUESTED_STOP','OWNED_PORT_IDENTITY_MISMATCH','IND
  'SENSOR_SENSOR_SAMPLE_INVALID_OR_STALE','SENSOR_SENSOR_HEARTBEAT_NOT_ADVANCING','SENSOR_SENSOR_SEQUENCE_ROLLBACK',
  'CONTROLLER_DISCONNECTED','COMMAND_REJECTED','OWNED_OLLAMA_EXITED_UNEXPECTEDLY','OWNED_SUPERVISOR_EXCEPTION']);
 const safeStopReason=value=>STOP_REASONS.has(value)?value:null;
+const MONITOR_FAULT_CLASSES=new Set(['SAMPLE_PUBLICATION_SHARING','SAMPLE_PUBLICATION_FAILED','GPU_QUERY_TIMEOUT','WINDOWS_REQUIRED','RAM_API_FAILED','GPU_TOOL_MISSING','GPU_SAMPLE_UNKNOWN','GPU_SAMPLE_INVALID','SENSOR_VALUES_INVALID','SENSOR_QUERY_FAILED']);
+const safeMonitorFault=value=>MONITOR_FAULT_CLASSES.has(value)?value:null;
 const TRANSPORT_CODES=new Set(['ECONNRESET','ECONNREFUSED','EPIPE','ETIMEDOUT','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','ABORT_ERR']);
 function transportFailureCode(error){
  for(let e=error,i=0;e&&i<4;e=e.cause,i++)if(TRANSPORT_CODES.has(e.code))return e.code;
@@ -141,7 +143,17 @@ export async function createWindowsOwnedOllamaController({
   ownedCalibration:true}),{flag:'wx'});
  let monitor=null,owner=null,lines=null,ownerQueue=[],ownerWaiters=[];
   let service=null,stopped=false,sequence=0,ownerStopAck=false,providerDiagnostics=null,providerStopReason=null;
- let ownerLaunchAttempted=false,monitorSpawnError=false;
+ let ownerLaunchAttempted=false,monitorSpawnError=false,monitorFaultClass=null,monitorLines=null;
+ const monitorDetails=()=>({monitorFaultClass,
+  monitorExitCode:Number.isSafeInteger(monitor?.exitCode)?monitor.exitCode:null});
+ const collectMonitorFault=()=>{
+  // Read the authenticated terminal sample before removing the temporary directory.
+  try{
+   const sample=readJson(sampleFile);
+   if(sample?.nonce===nonce&&sample?.pid===monitor?.pid&&sample?.state==='FAULT')
+    monitorFaultClass=monitorFaultClass??safeMonitorFault(sample.faultClass);
+  }catch{}
+ };
  const pushLine=value=>{
   try{
    const message=JSON.parse(value);
@@ -164,7 +176,7 @@ export async function createWindowsOwnedOllamaController({
  const stop=async reason=>{
   if(stopped)return {stopped:true,ownerStopConfirmed:ownerStopAck,
    monitorStopConfirmed:monitor===null||hasExited(monitor),
-   reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason};
+   reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason,...monitorDetails()};
   stopped=true;
   let ownerStopConfirmed=ownerStopAck;
   if(owner&&!hasExited(owner)){
@@ -198,16 +210,24 @@ export async function createWindowsOwnedOllamaController({
    }
    monitorStopConfirmed=hasExited(monitor);
   }
+  collectMonitorFault();
   if(monitorStopConfirmed&&(owner===null||hasExited(owner)))try{removeOwnedTempDir(dir);}catch{}
   return {stopped:true,ownerStopConfirmed:ownerStopAck,monitorStopConfirmed,
-   reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason};
+   reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason,...monitorDetails()};
  };
  try{
   monitor=spawnProcess(pythonExe,[SENSOR,'--role','monitor','--folder',dir,
    '--nonce',nonce,'--max-lifetime-seconds','240'],
    {env:{...process.env,MAB_V31_PROBE_NONCE:nonce},windowsHide:true,
-    stdio:'ignore'});
+    stdio:['ignore','pipe','ignore']});
   monitor.on('error',()=>{monitorSpawnError=true;});
+  monitorLines=createInterface({input:monitor.stdout,crlfDelay:Infinity});
+  monitorLines.on('line',line=>{
+   if(line.length>512)return;
+   try{const event=JSON.parse(line);
+    if(event.status==='INDEPENDENT_MONITOR_FAULT')monitorFaultClass=safeMonitorFault(event.reason);
+   }catch{}
+  });
   if(!Number.isSafeInteger(monitor.pid)||monitor.pid<=0)
    throw Error('INDEPENDENT_MONITOR_PID_REQUIRED');
   // The sensor authenticates against session.json twice on startup. Do not
@@ -794,7 +814,7 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   loadedModelObserved:result?.loadedModelObserved===true,
   unloadConfirmed:result?.unloadConfirmed===true,ownedServiceStopConfirmed:result?.ownedServiceStopConfirmed===true,
   monitorStopConfirmed:result?.monitorStopConfirmed===true,projectLockReleased:lockReleased===true,
-  ...(result?.ownedProviderDiagnostics!==undefined?{ownedProviderDiagnostics:result.ownedProviderDiagnostics,ownedProviderStopReason:result.ownedProviderStopReason,transportFailureCode:result.transportFailureCode,transportFailurePhase:result.transportFailurePhase,monitorStopReason:result.monitorStopReason,monitorFailureDetail:result.monitorFailureDetail}:{}),
+  ...(result?.ownedProviderDiagnostics!==undefined?{ownedProviderDiagnostics:result.ownedProviderDiagnostics,ownedProviderStopReason:result.ownedProviderStopReason,transportFailureCode:result.transportFailureCode,transportFailurePhase:result.transportFailurePhase,monitorStopReason:result.monitorStopReason,monitorFailureDetail:result.monitorFailureDetail,monitorFaultClass:result.monitorFaultClass,monitorExitCode:result.monitorExitCode}:{}),
   artStatus:'NOT_REVIEWED',worldContacts:0,worldWrites:0,constructionApproved:false,
   executionAllowed:false,BuildPlan:{operations:[]},gates:Array(9).fill('BLOCKED')};
 }
@@ -1150,7 +1170,7 @@ export async function runR125ArchitecturePlanOwned(args,{
  let stop;
  try{stop=await service.stop(unloadConfirmed?'POST_COMPLETE_UNLOADED':'UNLOAD_UNCONFIRMED');}
  catch{stop=null;}
- const failureDetails=bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stop?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stop?.providerStopReason),transportFailureCode:transportCode,transportFailurePhase:transportPhase,monitorStopReason,monitorFailureDetail,loadedModelObserved:loadedSeen}:{};
+ const failureDetails=bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stop?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stop?.providerStopReason),transportFailureCode:transportCode,transportFailurePhase:transportPhase,monitorStopReason,monitorFailureDetail,monitorFaultClass:safeMonitorFault(stop?.monitorFaultClass),monitorExitCode:Number.isSafeInteger(stop?.monitorExitCode)?stop.monitorExitCode:null,loadedModelObserved:loadedSeen}:{};
  if(studio&&posts===0)
   return hold(result?.reason??'NO_MODEL_POST',{
    modelPostCount:0,unloadConfirmed:false,ownedServiceStopConfirmed:stop?.ownerStopConfirmed===true,
