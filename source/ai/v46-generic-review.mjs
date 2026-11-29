@@ -98,7 +98,8 @@ export async function runGenericReviewUnderOwner(options={}, {
   if(signal?.aborted||await projectLease.assertHeld()!==true)
    throw Error('V46_GENERIC_OWNER_CANCELLED_OR_LEASE_LOST');
   dispatched=true;
-  return fetcher(url,{...init,signal});
+  const combined=signal?AbortSignal.any([signal,init.signal]):init.signal;
+  return fetcher(url,{...init,signal:combined});
  };
  const result=await generateGenericReview({...options,fetcher:checkedFetch,signal,
   onRawModelResponse});

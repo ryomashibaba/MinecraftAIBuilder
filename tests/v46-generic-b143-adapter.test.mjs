@@ -133,4 +133,11 @@ test('existing owned transport requires exact request approval and live project 
  held=false;
  await assert.rejects(runGenericReviewUnderOwner(options,{request,projectLease,verifyExactRequestApproval,fetcher}),/LEASE_LOST/);
  assert.equal(posts,1);
+ held=true;
+ await assert.rejects(runGenericReviewUnderOwner({...options,prompt:prompt+' changed'},
+  {request,projectLease,verifyExactRequestApproval,fetcher}),/EXACT_REQUEST_MISMATCH/);
+ assert.equal(posts,1);
+ await assert.rejects(runGenericReviewUnderOwner(options,{request,projectLease,
+  verifyExactRequestApproval:async()=>false,fetcher}),/APPROVAL_REQUIRED/);
+ assert.equal(posts,1);
 });
