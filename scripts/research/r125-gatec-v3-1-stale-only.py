@@ -35,11 +35,21 @@ DEFAULT_MONITOR_LIFETIME_S = 45
 OWNED_CALIBRATION_MONITOR_LIFETIME_S = 240
 
 
-def put(path, value):
+def put(path, value, *, retry_sharing=False):
     tmp = path.with_name(path.name + '.' + uuid.uuid4().hex + '.writing')
     try:
         tmp.write_text(json.dumps(value, separators=(',', ':')), encoding='utf-8')
-        os.replace(tmp, path)
+        # Windows readers may briefly prevent atomic replacement of sample.json.
+        # Retry publication only, without inventing a new measurement.
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                break
+            except OSError as exc:
+                if (not retry_sharing or attempt == 5 or
+                        getattr(exc, 'winerror', None) not in (5, 32, 33)):
+                    raise
+                time.sleep(.04)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -138,6 +148,19 @@ def monitor_lifetime(requested, session):
     raise RuntimeError('MONITOR_LIFETIME_NOT_AUTHORIZED')
 
 
+def monitor_fault_class(exc, phase):
+    if phase == 'PUBLISH':
+        if getattr(exc, 'winerror', None) in (5, 32, 33):
+            return 'SAMPLE_PUBLICATION_SHARING'
+        return 'SAMPLE_PUBLICATION_FAILED'
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return 'GPU_QUERY_TIMEOUT'
+    if str(exc) in ('WINDOWS_REQUIRED', 'RAM_API_FAILED', 'GPU_TOOL_MISSING',
+                    'GPU_SAMPLE_UNKNOWN', 'GPU_SAMPLE_INVALID', 'SENSOR_VALUES_INVALID'):
+        return str(exc)
+    return 'SENSOR_QUERY_FAILED'
+
+
 def monitor(folder, nonce, lifetime_s=DEFAULT_MONITOR_LIFETIME_S):
     authenticated(folder, nonce)
     lifetime_s = monitor_lifetime(lifetime_s, get(folder / 'session.json'))
@@ -148,17 +171,27 @@ def monitor(folder, nonce, lifetime_s=DEFAULT_MONITOR_LIFETIME_S):
             # Intentionally stop publishing, but leave monitor process alive.
             time.sleep(.12)
             continue
+        phase = 'SENSOR'
         try:
             values = sensor()
+            phase = 'PUBLISH'
             seq += 1
             put(folder / 'sample.json',
                 {'nonce': nonce, 'pid': os.getpid(), 'seq': seq,
-                 'state': 'ALIVE', 'data': values})
+                 'state': 'ALIVE', 'data': values}, retry_sharing=True)
         except (OSError, RuntimeError, ValueError,
-                subprocess.SubprocessError):
-            put(folder / 'sample.json',
-                {'nonce': nonce, 'pid': os.getpid(), 'seq': seq + 1,
-                 'state': 'FAULT', 'reason': 'SENSOR_UNAVAILABLE'})
+                subprocess.SubprocessError) as exc:
+            reason = monitor_fault_class(exc, phase)
+            # The terminal classification survives even a failed file publication.
+            print(json.dumps({'status': 'INDEPENDENT_MONITOR_FAULT',
+                              'reason': reason}), flush=True)
+            try:
+                put(folder / 'sample.json',
+                    {'nonce': nonce, 'pid': os.getpid(), 'seq': seq + 1,
+                     'state': 'FAULT', 'reason': 'SENSOR_UNAVAILABLE',
+                     'faultClass': reason}, retry_sharing=True)
+            except OSError:
+                pass
             return
         time.sleep(.25)
 
@@ -398,7 +431,42 @@ def offline_tests():
              'data': {**base['data'], 'sampleMs': base['data']['sampleMs'] + 1}}
     assert valid_new(newer, base, base['nonce'], 11)
     assert receipt()['gateCP1'] == 'HOLD'
-    print(json.dumps({'offlineAssertions': 10,
+    # Simulate Windows sharing errors without a GPU or model.
+    from unittest.mock import patch
+    from contextlib import redirect_stdout
+    import io
+    sharing = PermissionError('private path')
+    sharing.winerror = 32
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sample = root / 'sample.json'
+        real_replace = os.replace
+        attempts = []
+        def transient_replace(src, dst):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise sharing
+            return real_replace(src, dst)
+        with patch.object(os, 'replace', side_effect=transient_replace):
+            put(sample, {'state': 'ALIVE'}, retry_sharing=True)
+        assert len(attempts) == 3 and get(sample) == {'state': 'ALIVE'}
+        with patch.object(os, 'replace', side_effect=sharing) as replace:
+            try:
+                put(sample, {'state': 'ALIVE'}, retry_sharing=True)
+                raise AssertionError('persistent publication failure accepted')
+            except PermissionError:
+                assert replace.call_count == 6
+        put(root / 'session.json', {'ownedCalibration': True})
+        captured = io.StringIO()
+        with patch(__name__ + '.authenticated'), patch(__name__ + '.sensor',
+                side_effect=subprocess.TimeoutExpired('private command', 5)), redirect_stdout(captured):
+            monitor(root, 'a' * 32, OWNED_CALIBRATION_MONITOR_LIFETIME_S)
+        assert json.loads(captured.getvalue()) == {
+            'status': 'INDEPENDENT_MONITOR_FAULT', 'reason': 'GPU_QUERY_TIMEOUT'}
+        assert get(sample)['state'] == 'FAULT'
+        assert get(sample)['faultClass'] == 'GPU_QUERY_TIMEOUT'
+        assert monitor_fault_class(sharing, 'PUBLISH') == 'SAMPLE_PUBLICATION_SHARING'
+    print(json.dumps({'offlineAssertions': 16,
                       'status': 'PASS_OFFLINE_NOT_WINDOWS'}))
 
 

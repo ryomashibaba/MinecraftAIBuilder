@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {runR125ArchitecturePlanOwned,verifyOwnedArchitectureSample,
- hasExited}
+ hasExited,OwnedStartupFailure,ownedStartupSettlement}
  from './r125-local-architecture-plan-owned.mjs';
-import {runR125ResourceCalibrationOwned,validateCalibrationRequest}
+import {runR125ResourceCalibrationOwned,validateCalibrationRequest,r125CalibrationResponseFormat}
  from './r125-local-architecture-plan-owned.mjs';
 import {createHash} from 'node:crypto';
 import {runR125LocalArchitecturePlan} from './r125-local-architecture-plan-run.mjs';
@@ -62,8 +62,22 @@ test('a fresh independent sensor sample remains HOLD without model peak calibrat
  assert.equal(result.reason,'QWEN_PEAK_CALIBRATION_REQUIRED');
 });
 
+test('actual sensor verifier distinguishes heartbeat age from identity without accepting either',()=>{
+ const now=2000000;
+ const args={session:{nonce:'b'.repeat(32),monitorPid:8002},
+  sample:{nonce:'b'.repeat(32),pid:8002,seq:3,state:'ALIVE',data:{
+   ramFreeMiB:9000,commitHeadroomMiB:20000,gpuTotalMiB:16303,
+   gpuFreeMiB:15000,sampleMs:now-3001}},
+  owner:{port:11435,servicePid:8003,supervisorPid:8001,killOnCloseJob:true},
+  headSha:'c'.repeat(40),previousSequence:2,now,detailed:true};
+ assert.equal(verifyOwnedArchitectureSample(args).reason,'MONITOR_HEARTBEAT_OUT_OF_RANGE');
+ assert.equal(verifyOwnedArchitectureSample({...args,sample:{...args.sample,pid:9}}).reason,'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED');
+ assert.equal(verifyOwnedArchitectureSample({...args,detailed:false}).reason,'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED');
+ assert.notEqual(verifyOwnedArchitectureSample(args).independentMonitorActive,true);
+});
+
 const calibrationBody=()=>({model:'qwen3:14b',stream:false,temperature:0.55,
- response_format:{type:'json_object'},max_tokens:4096,messages:[
+ response_format:r125CalibrationResponseFormat(),max_tokens:4096,messages:[
   {role:'system',content:'R125 RESOURCE CALIBRATION ONLY. Return a long JSON payload.'},
   {role:'user',content:'Calibration input padding with no semantic meaning.'}]});
 const sensor=(sequence,alive=true)=>({status:'HOLD',independentMonitorActive:alive,
@@ -130,6 +144,7 @@ test('calibration POST HTTP failure records status without response content or r
  assert.equal(result.status,'HOLD');
  assert.equal(result.reason,'CALIBRATION_POST_HTTP_FAILED');
  assert.equal(result.calibrationHttpStatus,503);
+ assert.equal(result.calibrationHttpErrorClass,'ERROR_BODY_UNAVAILABLE');
  assert.equal(result.modelPostCount,1);
  assert.equal(result.automaticRetries,0);
  assert.equal(posts,1);
@@ -405,12 +420,14 @@ test('the calibration PASS shape requires observed context, full output cap, and
  assert.equal(approval.contextLength,16384);
  assert.equal(approval.maxOutputTokens,4096);
  assert.equal(approval.maxPosts,1);
+ assert.equal(approval.responseFormat,'json_schema');
+ assert.equal(approval.ollamaExecutableSha256,controller.ollamaExecutableSha256);
  assert.equal(approval.automaticRetries,0);
 });
 
-// Real CLI passes a project lease. Only OWNED_TAGS timeout is eligible for
+// Real CLI passes a project lease. OWNED_TAGS timeout/reset is eligible for
 // one read-only retry, and only after a new valid resource sample.
-test('owned tags startup timeout permits one guarded GET retry, never a model retry',async()=>{
+for(const kind of ['TIMEOUT','CONNECTION_RESET','CONNECTION_REFUSED'])test('owned tags startup '+kind+' permits only eligible guarded GET retry, never a model retry',async()=>{
  const body=calibrationBody(),sha=createHash('sha256').update(JSON.stringify(body)).digest('hex');
  for(const scenario of ['recover','timeout','lost','low-resource']){
   let tags=0,posts=0,checks=0;
@@ -425,16 +442,81 @@ test('owned tags startup timeout permits one guarded GET retry, never a model re
    approvalVerifier:async()=>false,fetcher:async(url,init={})=>{
     if(init.method==='POST'){posts++;throw Error('TEST_MUST_NOT_POST');}
     if(url.endsWith('/api/tags')&&(++tags===1||scenario==='timeout')){
-     const error=Error('startup timeout');error.name='TimeoutError';throw error;
+     const error=Error('startup transport');
+      if(kind==='TIMEOUT')error.name='TimeoutError';
+      else error.cause={code:kind==='CONNECTION_RESET'?'ECONNRESET':'ECONNREFUSED'};
+      throw error;
     }
     return calibrationPreflightFetcher(url,init);
    }});
   assert.equal(result.status,'HOLD');assert.equal(result.modelPostCount,0);assert.equal(posts,0);
-  assert.equal(tags,['recover','timeout'].includes(scenario)?2:1);
-  assert.equal(result.reason,({recover:'INDIVIDUAL_CALIBRATION_APPROVAL_REQUIRED',
-   timeout:'PREFLIGHT_OWNED_TAGS_TIMEOUT',lost:'PROJECT_LEASE_LOST',
+  assert.equal(tags,kind!=='CONNECTION_REFUSED'&&['recover','timeout'].includes(scenario)?2:1);
+  assert.equal(result.reason,kind==='CONNECTION_REFUSED'?'PREFLIGHT_OWNED_TAGS_CONNECTION_REFUSED':({recover:'INDIVIDUAL_CALIBRATION_APPROVAL_REQUIRED',
+   timeout:'PREFLIGHT_OWNED_TAGS_'+kind,lost:'PROJECT_LEASE_LOST',
    'low-resource':'PRE_POST_RESOURCE_FLOOR_HOLD'})[scenario]);
-  assert.equal(result.ownedTagsInitialTimeout,true);
-  assert.equal(result.ownedTagsReadOnlyRetrySucceeded===true,scenario==='recover');
+  assert.equal(result.ownedTagsInitialTimeout===true,kind==='TIMEOUT');
+   assert.equal(result.ownedTagsInitialFailure??null,kind==='CONNECTION_REFUSED'?null:'PREFLIGHT_OWNED_TAGS_'+kind);
+  assert.equal(result.ownedTagsReadOnlyRetrySucceeded===true,kind!=='CONNECTION_REFUSED'&&scenario==='recover');
  }
+});
+
+
+test('calibration HTTP 500 classifies bounded error stream without retaining raw text or retrying',async()=>{
+ const body=calibrationBody(),sha=createHash('sha256').update(JSON.stringify(body)).digest('hex');
+ for(const [error,expected] of [['CUDA out of memory SECRET_PRIVATE_PATH','MEMORY_ALLOCATION'],['model runner process exited SECRET_PRIVATE_PATH','MODEL_RUNNER_EXIT'],['unknown SECRET_PRIVATE_PATH','OTHER_PROVIDER_ERROR'],[{message:'CUDA out of memory SECRET_PRIVATE_PATH'},'MEMORY_ALLOCATION'],[{message:'model runner process exited SECRET_PRIVATE_PATH'},'MODEL_RUNNER_EXIT'],[{code:'opaque'},'ERROR_MESSAGE_UNAVAILABLE'],['x'.repeat(9000),'ERROR_BODY_TOO_LARGE']]){
+  let posts=0,checks=0;
+  const result=await runR125ResourceCalibrationOwned({calibrationRequest:body,calibrationRequestSha256:sha},{
+   controller:calibrationController(async()=>sensor(++checks)),approvalVerifier:async()=>true,
+   fetcher:async(url,init={})=>{
+    if(init.method!=='POST')return calibrationPreflightFetcher(url,init);
+    posts++;return new Response(JSON.stringify({error}),{status:500});
+   },pollMs:250,timeoutMs:5000});
+  assert.equal(result.reason,'CALIBRATION_POST_HTTP_FAILED');assert.equal(result.status,'HOLD');
+  assert.equal(result.calibrationHttpStatus,500);assert.equal(result.calibrationHttpErrorClass,expected);
+  assert.ok(Number.isFinite(result.calibrationHttpElapsedMs));
+  assert.equal(posts,1);assert.equal(result.modelPostCount,1);assert.equal(result.automaticRetries,0);
+  assert.equal(JSON.stringify(result).includes('SECRET_PRIVATE_PATH'),false);
+  assert.equal(result.ownedServiceStopConfirmed,true);assert.equal(result.monitorStopConfirmed,true);
+ }
+});
+
+test('calibration keeps only allowlisted owner diagnostic summary',async()=>{
+ const body=calibrationBody(),sha=createHash('sha256').update(JSON.stringify(body)).digest('hex');
+ for(const valid of [true,false]){
+  let checks=0,posts=0;
+  const controller=calibrationController(async()=>sensor(++checks));
+  controller.stop=async()=>({ownerStopConfirmed:true,monitorStopConfirmed:true,
+   providerDiagnostics:{classes:valid?['MODEL_RUNNER_EXIT']:['SECRET_PRIVATE_PATH'],
+    chunks:12,complete:true,raw:'SECRET_PRIVATE_PATH'}});
+  const result=await runR125ResourceCalibrationOwned({calibrationRequest:body,
+   calibrationRequestSha256:sha},{controller,approvalVerifier:async()=>true,
+   fetcher:async(url,init={})=>{
+    if(init.method!=='POST')return calibrationPreflightFetcher(url,init);
+    posts++;return new Response(JSON.stringify({error:{message:'runner exited'}}),{status:500});
+   },pollMs:250,timeoutMs:5000});
+  assert.equal(result.reason,'CALIBRATION_POST_HTTP_FAILED');
+  assert.equal(posts,1);assert.equal(result.automaticRetries,0);
+  assert.deepEqual(result.ownedProviderDiagnostics,valid?{classes:['MODEL_RUNNER_EXIT'],chunks:12,complete:true}:undefined);
+  assert.equal(JSON.stringify(result).includes('SECRET_PRIVATE_PATH'),false);
+  assert.equal(result.unloadedConfirmed,true);
+ }
+});
+
+test('old generic JSON calibration and altered schema are not approved by the structured profile',()=>{
+ const body=calibrationBody();
+ for(const response_format of [{type:'json_object'},{...r125CalibrationResponseFormat(),json_schema:{name:'wrong'}}]){
+  const changed={...body,response_format};
+  const sha=createHash('sha256').update(JSON.stringify(changed)).digest('hex');
+  assert.equal(validateCalibrationRequest({body:changed,expectedSha256:sha}).valid,false);
+ }
+});
+
+
+test('pre-service startup failure carries only verified no-launch and stopped-monitor settlement',()=>{
+ const proof=ownedStartupSettlement(new OwnedStartupFailure('INDEPENDENT_MONITOR_HEARTBEAT_UNAVAILABLE',{ownerLaunchAttempted:false,monitorStopConfirmed:true}));
+ assert.deepEqual(proof,{unloadedConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true});
+ for(const options of [{ownerLaunchAttempted:true,monitorStopConfirmed:true},{ownerLaunchAttempted:false,monitorStopConfirmed:false},{}]){
+  assert.deepEqual(ownedStartupSettlement(new OwnedStartupFailure('START_FAILED',options)),{});
+ }
+ assert.deepEqual(ownedStartupSettlement(Object.assign(new Error('START_FAILED'),{preServiceSettlement:proof})),{});
 });

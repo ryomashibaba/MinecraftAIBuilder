@@ -605,10 +605,37 @@ export function r125RevisionResponseFormat(format,previous,{observationRequired=
  if(allowed.includes('roofSurface'))constrainR125RoofSurfaceChoices(result.json_schema.schema);
  return result;
 }
-export function r125ResponseFormatForEndpoint(endpoint,{observationRequired=false,spatialTreeOnly=false,revisionBase=null}={}){
- if(endpoint==='http://127.0.0.1:11434/v1/chat/completions'){
+export function r125ResponseFormatForEndpoint(endpoint,{observationRequired=false,spatialTreeOnly=false,revisionBase=null,ownedSchema=false}={}){
+ if(endpoint==='http://127.0.0.1:11434/v1/chat/completions'||
+    ownedSchema===true&&endpoint==='http://127.0.0.1:11435/v1/chat/completions'){
   const schema=structuredClone(R125_ARCHITECTURE_RESPONSE_SCHEMA);
   if(spatialTreeOnly)schema.anyOf=[schema.anyOf[0]];
+  // The optional conventional recessed court needs six clear room cells
+  // across, plus three recessed and two approach cells behind the wall.
+  // A conservative, non-template authoring envelope leaves those spans
+  // even at the extreme allowed split ratios. Ordinary entrances and
+  // independently attached spatial-tree volumes keep their full grammar.
+  if(ownedSchema&&revisionBase===null){
+   for(const variant of schema.anyOf){
+    if(!variant.required.includes('entry')||!variant.required.includes('expression'))continue;
+    variant.properties.footprint=r125obj({width:r125int(20,32),depth:r125int(20,32)},['width','depth']);
+    const level=variant.properties.levels.items;
+    const balanced=[40,45,50,55,60];
+    level.properties.splitPercent={type:'integer',enum:balanced};
+    level.properties.spaces.maxItems=3;
+    level.anyOf=level.anyOf.filter(v=>v.properties.spaces.maxItems<=3);
+    for(const shape of level.anyOf){
+     shape.properties.splitPercent={type:'integer',enum:balanced};
+     if(shape.properties.secondarySplitPercent)
+      shape.properties.secondarySplitPercent.enum=[45,50,55];
+    }
+   }
+  }
+  // Ordinary Studio briefs do not need a speculative internal staff-view
+  // relation. Constrain the authoring grammar, not the returned geometry.
+  // Explicit work-view briefs and existing revision relations retain it.
+  if(ownedSchema&&!observationRequired&&revisionBase===null)
+   for(const variant of schema.anyOf)delete variant.properties.observationLink;
   if(observationRequired){
    for(const variant of schema.anyOf){
     if(!variant.required.includes('observationLink'))
@@ -634,7 +661,7 @@ export function r125ResponseFormatForEndpoint(endpoint,{observationRequired=fals
 export function createR125ArchitecturePlanLocalAdapter({
  model,endpoint=DEFAULT_LOCAL_ENDPOINT,fetcher=fetch,timeoutMs=180000,
 reasoningEffort=undefined,maxOutputTokens=4096,spatialTreeOnly=false,onRawModelResponse,
-onNormalizedModelPlan=null,signal,allowDelegatedDimensions=false
+onNormalizedModelPlan=null,signal,allowDelegatedDimensions=false,ownedSchema=false
 }={}){
  if(typeof model!=='string'||!MODEL_RE.test(model))
   refuse('EXPLICIT_MODEL_ID_REQUIRED');
@@ -681,7 +708,7 @@ onNormalizedModelPlan=null,signal,allowDelegatedDimensions=false
   revisionContext=null}={}){
   if(typeof prompt!=='string'||prompt.length<8||prompt.length>8000)
    refuse('INVALID_MODEL_REQUEST');
-  const revisionSystem=system+(spatialTreeOnly?'\nHOST-SELECTED EXPERIMENTAL RESPONSE FORM: This one trial is constrained to the existing spatial-tree JSON variant. This selects only the representation; it does not prescribe room count beyond the brief, room dimensions, attachment directions/shifts, roof heights/forms, or fixture choices. The author must choose those. The conventional variants are unavailable in this explicitly constrained experiment.':'')+(revisionContext?.sourceDiagnosis?'\nSOURCE DIAGNOSTIC REVISION: The supplied previousSourceDiagnosis is deterministic R125 compiler evidence, not a HOST proposal. Correct the named failure in your own complete R125 plan, preserve useful authored geometry and equipment when possible, and never report a diagnostic-only or HOST-adjusted result as your source.':'')+(revisionContext===null?'':'\n'+[
+  const revisionSystem=system+(ownedSchema&&revisionContext===null?'\nCONVENTIONAL RECESSED ENTRY: choose entry.shelterDepth:3 only when a six-wide three-deep recess genuinely improves arrival. This optional variant needs a 20..32 by 20..32 footprint, two or three rooms, primary split 40..60%, secondary split 45..55%. For x-split choose an explicit public/shared entryZone; for z-split enter the public/shared first room. Reserve six contiguous clear cells across the entry room and five cells behind its facade (three recessed plus two interior approach); furniture must remain outside the recess and circulation. If that does not suit the brief, choose a normal entrance or another compatible author-selected form. Do not add an optional recess just to appear elaborate. Spatial-tree projecting shelters have their own geometry rules.':'')+(spatialTreeOnly?'\nHOST-SELECTED EXPERIMENTAL RESPONSE FORM: This one trial is constrained to the existing spatial-tree JSON variant. This selects only the representation; it does not prescribe room count beyond the brief, room dimensions, attachment directions/shifts, roof heights/forms, or fixture choices. The author must choose those. The conventional variants are unavailable in this explicitly constrained experiment.':'')+(revisionContext?.sourceDiagnosis?'\nSOURCE DIAGNOSTIC REVISION: The supplied previousSourceDiagnosis is deterministic R125 compiler evidence, not a HOST proposal. Correct the named failure in your own complete R125 plan, preserve useful authored geometry and equipment when possible, and never report a diagnostic-only or HOST-adjusted result as your source.':'')+(revisionContext===null?'':'\n'+[
   'REVISION MODE — HIGHEST PRIORITY: read previousArchitecturePlan and revisionRequest. The requested scope controls the revision. When asked for a partial improvement, preserve all unaffected authored fields exactly, including footprint, room topology, exterior roof, entry and daylight unless the request requires changing them. Do not enlarge the building just to make placement easier. When a whole-building redesign is requested, freely reconsider the relevant geometry. When revisionRequest calls for independent activities or rooms, represent them with independently authored spaces and purposes; do not combine them in a way the request rejects. A response that changes only unrelated fields while leaving the requested deficiency unresolved is a failed revision.',
   'When revisionRequest asks for richer function, choose fixtures for actual activities in their own rooms, use existing space efficiently, and keep clear two-wide routes. Do not add equipment merely to increase the fixture count; each added role must serve the original purpose or requested change. Only resize rooms when necessary and permitted by the request. When it asks for a less box-like building or a new spatial composition, choose and declare a supported R125 massing/topology feature that changes the actual authored volumes or plan shape; decorative fins or a roof profile alone do not change a rectangular shell. Select any supported geometry that fits—spatial-tree is optional, never mandatory—and do not claim geometry that is absent from your JSON.',
   'Before answering, compare the complete proposed JSON to previousArchitecturePlan and every requirement in revisionRequest. Check that the requested improvement is represented, unchanged fields stay unchanged, and every new fixture has a functional reason. Preserve an already suitable opening or roof rather than choosing a new one gratuitously. Return only one complete R125 ArchitecturePlan JSON; do not claim it passed source, walking, or art review.'
@@ -729,7 +756,7 @@ onNormalizedModelPlan=null,signal,allowDelegatedDimensions=false
     headers:{'Content-Type':'application/json'},
     body:JSON.stringify({model,stream:false,temperature:0.55,
      response_format:r125ResponseFormatForEndpoint(endpoint,{
-      observationRequired:r125RequiresWorkObservation(prompt),spatialTreeOnly,
+      observationRequired:r125RequiresWorkObservation(prompt),spatialTreeOnly,ownedSchema,
       revisionBase:revisionContext?.previousArchitecturePlan??null}),max_tokens:maxOutputTokens,
      ...(reasoningEffort===undefined?{}:{reasoning_effort:reasoningEffort}),
      messages:[{role:'system',content:revisionSystem},
@@ -744,6 +771,7 @@ onNormalizedModelPlan=null,signal,allowDelegatedDimensions=false
         revisionContext&&Object.hasOwn(revisionContext.previousArchitecturePlan,'observationLink')?
         'Preserve the useful previously authored work-view relation when still required by the project; update its room IDs if needed. Do not invent unrelated viewing relations.':
         revisionContext?'Omit observationLink: no explicit work-view request or previous work-view relation is present.':
+        ownedSchema?'Omit observationLink: this ordinary brief has no explicit internal staff-work observation requirement. Exterior scenery, daylight, lighthouse views and living spaces do not imply an internal observation link. Use actual daylight fields and preserve staff-only access.':
         allowDelegatedDimensions?'Omit observationLink unless the original request explicitly calls for visitors to watch actual staff work through an internal boundary. Ordinary shared/public rooms, bookshelves, displays, kitchens, natural light and views do not imply this relation. If explicitly requested, use adjacent same-floor public/shared viewer and staff/shared work room with a real work fixture. Otherwise use ordinary daylight and access fields.':
         'If visitors must watch actual staff WORK, not just view an exhibit, choose optional observationLink:{viewerSpaceId,workSpaceId}. Choose adjacent same-floor public/shared and staff/shared rooms, the latter with a work fixture. HOST cuts a real 2x2 internal glass panel and proves visitor standing access and a clear ray to work equipment; impossible choices HOLD. No automatic doors or false visibility claims. Omit for display-only requests.',
        architecturalRequest:prompt,

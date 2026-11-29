@@ -235,14 +235,36 @@ export function r125FixtureRevisionEvidence(diagnosis,raw){
   sourceIssueCodes:[diagnosis.status,...(authoredFixtureError?[issue]:[])],
   missingRequiredFixtureRoles};
 }
-/** Read and validate the same immutable revision input for offline preparation
- * and the actual R125 runner. A successful base has no HOLD diagnosis. */
-export function readR125RevisionInputs({revisionPlanPath=null,revisionDiagnosisPath=null}={}){
- if(revisionPlanPath!==null&&(typeof revisionPlanPath!=='string'||!revisionPlanPath.trim()))
-  fail('INVALID_REVISION_PLAN_OPTION');
+export async function runR125LocalArchitecturePlan({
+ model,prompt,outDir,endpoint=DEFAULT_LOCAL_ENDPOINT,
+reasoningEffort=undefined,maxOutputTokens=4096,repairOnce=false,trialMode=false,
+revisionPlanPath=null,revisionDiagnosisPath=null,spatialTreeOnly=false,materialsTrial=false,compactDesign=false,ownedSchema=false
+},{fetcher=fetch,timeoutMs=180000,signal}={}){
+ if(typeof outDir!=='string'||outDir.length===0)
+  fail('OUT_DIRECTORY_REQUIRED');
+ if(typeof repairOnce!=='boolean'||typeof trialMode!=='boolean'||typeof spatialTreeOnly!=='boolean')
+  fail('INVALID_RUN_MODE');
+ if(trialMode&&repairOnce)fail('TRIAL_MODE_SINGLE_REQUEST_ONLY');
+ if(typeof ownedSchema!=='boolean'||ownedSchema&&(endpoint!=='http://127.0.0.1:11435/v1/chat/completions'||trialMode||repairOnce))
+  fail('OWNED_SCHEMA_REQUIRES_SINGLE_OWNED_REQUEST');
+ if(revisionPlanPath!==null&&(typeof revisionPlanPath!=='string'||
+   !revisionPlanPath.trim()||repairOnce))fail('INVALID_REVISION_PLAN_OPTION');
  if(revisionDiagnosisPath!==null&&(typeof revisionDiagnosisPath!=='string'||
-  !revisionDiagnosisPath.trim()||revisionPlanPath===null))
+    !revisionDiagnosisPath.trim()||revisionPlanPath===null||repairOnce))
   fail('INVALID_REVISION_DIAGNOSIS_OPTION');
+ if(typeof compactDesign!=='boolean'||compactDesign&&(!materialsTrial||!spatialTreeOnly))fail('COMPACT_DESIGN_REQUIRES_SPATIAL_MATERIALS_TRIAL');
+ if(typeof materialsTrial!=='boolean'||materialsTrial&&(!trialMode||repairOnce||revisionPlanPath!==null||revisionDiagnosisPath!==null||endpoint!==DEFAULT_LOCAL_ENDPOINT))
+  fail('MATERIALS_TRIAL_REQUIRES_FRESH_STRICT_SINGLE_TRIAL');
+ if(trialMode&&fetcher!==fetch)fail('TRIAL_MODE_REQUIRES_REAL_LOCAL_TRANSPORT');
+ // All real requests must enter through the owned lifecycle adapter. The
+ // default CLI transport remains available only to explicit injected tests;
+ // it may never post to the shared daemon directly.
+ const fakeOnlyTestTransport=process.env.MAB_ARCHPLAN_FAKE_TEST_TRANSPORT==='1'&&
+  model==='fake-local-author';
+ if(fetcher===fetch&&!fakeOnlyTestTransport&&!trialMode)
+  fail('OWNED_WINDOWS_ONE_SHOT_REQUIRED');
+ const dest=path.resolve(outDir);
+ ensurePrivateNewDirectory(dest);
  let revisionBase=null,revisionBaseJson=null,revisionBaseSha256=null;
  let revisionDiagnosis=null,revisionDiagnosisJson=null,revisionDiagnosisSha256=null;
  if(revisionPlanPath!==null){
@@ -269,41 +291,6 @@ export function readR125RevisionInputs({revisionPlanPath=null,revisionDiagnosisP
    fail('INVALID_REVISION_SOURCE_DIAGNOSIS_'+String(error?.message??error).slice(0,100));
   }
  }
- return {revisionBase,revisionBaseJson,revisionBaseSha256,
-  revisionDiagnosis,revisionDiagnosisJson,revisionDiagnosisSha256};
-}
-
-export async function runR125LocalArchitecturePlan({
- model,prompt,outDir,endpoint=DEFAULT_LOCAL_ENDPOINT,
-reasoningEffort=undefined,maxOutputTokens=4096,repairOnce=false,trialMode=false,
-revisionPlanPath=null,revisionDiagnosisPath=null,spatialTreeOnly=false,materialsTrial=false,compactDesign=false
-},{fetcher=fetch,timeoutMs=180000,signal}={}){
- if(typeof outDir!=='string'||outDir.length===0)
-  fail('OUT_DIRECTORY_REQUIRED');
- if(typeof repairOnce!=='boolean'||typeof trialMode!=='boolean'||typeof spatialTreeOnly!=='boolean')
-  fail('INVALID_RUN_MODE');
- if(trialMode&&repairOnce)fail('TRIAL_MODE_SINGLE_REQUEST_ONLY');
- if(revisionPlanPath!==null&&(typeof revisionPlanPath!=='string'||
-   !revisionPlanPath.trim()||repairOnce))fail('INVALID_REVISION_PLAN_OPTION');
- if(revisionDiagnosisPath!==null&&(typeof revisionDiagnosisPath!=='string'||
-    !revisionDiagnosisPath.trim()||revisionPlanPath===null||repairOnce))
-  fail('INVALID_REVISION_DIAGNOSIS_OPTION');
- if(typeof compactDesign!=='boolean'||compactDesign&&(!materialsTrial||!spatialTreeOnly))fail('COMPACT_DESIGN_REQUIRES_SPATIAL_MATERIALS_TRIAL');
- if(typeof materialsTrial!=='boolean'||materialsTrial&&(!trialMode||repairOnce||revisionPlanPath!==null||revisionDiagnosisPath!==null||endpoint!==DEFAULT_LOCAL_ENDPOINT))
-  fail('MATERIALS_TRIAL_REQUIRES_FRESH_STRICT_SINGLE_TRIAL');
- if(trialMode&&fetcher!==fetch)fail('TRIAL_MODE_REQUIRES_REAL_LOCAL_TRANSPORT');
- // All real requests must enter through the owned lifecycle adapter. The
- // default CLI transport remains available only to explicit injected tests;
- // it may never post to the shared daemon directly.
- const fakeOnlyTestTransport=process.env.MAB_ARCHPLAN_FAKE_TEST_TRANSPORT==='1'&&
-  model==='fake-local-author';
- if(fetcher===fetch&&!fakeOnlyTestTransport&&!trialMode)
-  fail('OWNED_WINDOWS_ONE_SHOT_REQUIRED');
- const dest=path.resolve(outDir);
- ensurePrivateNewDirectory(dest);
- const {revisionBase,revisionBaseJson,revisionBaseSha256,
-  revisionDiagnosis,revisionDiagnosisJson,revisionDiagnosisSha256}=
-  readR125RevisionInputs({revisionPlanPath,revisionDiagnosisPath});
  let captured=null,normalizedCapture=null,modelStartMs=null,modelElapsedMs=null,actualRequestSha256=null,preparedTransportAttempts=0;
  const transport=trialMode?fetchR125LongLocalCompletion:fetcher;
  const selectedTransport=materialsTrial?createR125MaterialsTrialTransport(transport,body=>{
@@ -312,7 +299,7 @@ revisionPlanPath=null,revisionDiagnosisPath=null,spatialTreeOnly=false,materials
  // Validate endpoint, model, prompt and other options BEFORE allocating dir.
  const author=createR125ArchitecturePlanLocalAdapter({
   model,endpoint,fetcher:selectedTransport,allowDelegatedDimensions:materialsTrial,
-  timeoutMs,reasoningEffort,maxOutputTokens,spatialTreeOnly,signal,
+  timeoutMs,reasoningEffort,maxOutputTokens,spatialTreeOnly,signal,ownedSchema,
   onRawModelResponse(raw,{finishReason,usage,captureKind='model-message-content'}){
    captured={sha256:sha(raw),finishReason,usage,captureKind};
    if(captureKind==='provider-envelope-invalid-content')
@@ -351,7 +338,7 @@ revisionPlanPath=null,revisionDiagnosisPath=null,spatialTreeOnly=false,materials
   ...(materialsTrial?{materialsTrial:true,extendedContract:'V38.5',designPromptProfile:compactDesign?'compact-spatial-v1':'full',partialShapeConstruction:'NOT_ATTESTED'}:{}),
   executionMode:trialMode?'WINDOWS_LOCAL_TRIAL_SINGLE_REQUEST':'OWNED_WINDOWS_ONE_SHOT',
   requestedGenerationSettings:{temperature:0.55,
-   responseFormat:r125ResponseFormatForEndpoint(endpoint,{spatialTreeOnly}).type,
+   responseFormat:r125ResponseFormatForEndpoint(endpoint,{spatialTreeOnly,ownedSchema}).type,
    ...(spatialTreeOnly?{spatialTreeOnlyHostConstrained:true}:{}),maxOutputTokens,
    reasoningEffort:reasoningEffort??null,timeoutMs},
   attemptLimit:repairOnce?2:1,automaticRetries:0,

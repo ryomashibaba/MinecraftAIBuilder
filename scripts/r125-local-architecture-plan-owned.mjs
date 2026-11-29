@@ -11,10 +11,31 @@ import {spawn,execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {randomBytes,createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory,readR125RevisionInputs} from './r125-local-architecture-plan-run.mjs';
+import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory} from './r125-local-architecture-plan-run.mjs';
 import {createR125ArchitecturePlanLocalAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
 import {checkExactHeadCi} from './r125-v4j-safe-ci-gate.mjs';
+import {createStudioBoundedPolicy} from './r125-studio-bounded-policy.mjs';
 
+const PROVIDER_DIAGNOSTIC_CLASSES=new Set(['MEMORY_ALLOCATION','GPU_RUNTIME','MODEL_RUNNER_EXIT',
+ 'MODEL_FILE_OR_FORMAT','REQUEST_OR_CONTEXT','MODEL_LOAD','PROVIDER_TIMEOUT']);
+function safeProviderDiagnostics(value){
+ if(!value||!Array.isArray(value.classes)||value.classes.length>PROVIDER_DIAGNOSTIC_CLASSES.size||
+    !value.classes.every(x=>PROVIDER_DIAGNOSTIC_CLASSES.has(x))||
+    !Number.isSafeInteger(value.chunks)||value.chunks<0||value.chunks>1000000||
+    typeof value.complete!=='boolean')return null;
+ return {classes:[...new Set(value.classes)].sort(),chunks:value.chunks,complete:value.complete};
+}
+const STOP_REASONS=new Set(['REQUESTED_STOP','OWNED_PORT_IDENTITY_MISMATCH','INDEPENDENT_MONITOR_EXITED',
+ 'SENSOR_SENSOR_SAMPLE_INVALID_OR_STALE','SENSOR_SENSOR_HEARTBEAT_NOT_ADVANCING','SENSOR_SENSOR_SEQUENCE_ROLLBACK',
+ 'CONTROLLER_DISCONNECTED','COMMAND_REJECTED','OWNED_OLLAMA_EXITED_UNEXPECTEDLY','OWNED_SUPERVISOR_EXCEPTION']);
+const safeStopReason=value=>STOP_REASONS.has(value)?value:null;
+const MONITOR_FAULT_CLASSES=new Set(['SAMPLE_PUBLICATION_SHARING','SAMPLE_PUBLICATION_FAILED','GPU_QUERY_TIMEOUT','WINDOWS_REQUIRED','RAM_API_FAILED','GPU_TOOL_MISSING','GPU_SAMPLE_UNKNOWN','GPU_SAMPLE_INVALID','SENSOR_VALUES_INVALID','SENSOR_QUERY_FAILED']);
+const safeMonitorFault=value=>MONITOR_FAULT_CLASSES.has(value)?value:null;
+const TRANSPORT_CODES=new Set(['ECONNRESET','ECONNREFUSED','EPIPE','ETIMEDOUT','UND_ERR_SOCKET','UND_ERR_CONNECT_TIMEOUT','UND_ERR_HEADERS_TIMEOUT','UND_ERR_BODY_TIMEOUT','ABORT_ERR']);
+function transportFailureCode(error){
+ for(let e=error,i=0;e&&i<4;e=e.cause,i++)if(TRANSPORT_CODES.has(e.code))return e.code;
+ return error?.name==='AbortError'?'ABORT_ERR':null;
+}
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const OWNER=path.join(ROOT,'scripts/r125-windows-owned-process.py');
 const SENSOR=path.join(ROOT,'scripts/research/r125-gatec-v3-1-stale-only.py');
@@ -41,7 +62,7 @@ export const hasExited=child=>child!==null&&
  (child.exitCode!==null||child.signalCode!==null);
 
 export function verifyOwnedArchitectureSample({session,sample,owner,headSha,
- previousSequence=0,now=Date.now()}={}){
+ previousSequence=0,now=Date.now(),detailed=false}={}){
  const d=sample?.data;
  if(!HEAD_RE.test(headSha??'')||!NONCE_RE.test(session?.nonce??'')||
     !Number.isSafeInteger(session?.monitorPid)||session.monitorPid<=0||
@@ -49,12 +70,13 @@ export function verifyOwnedArchitectureSample({session,sample,owner,headSha,
     sample?.state!=='ALIVE'||!Number.isSafeInteger(sample?.seq)||
     sample.seq<=previousSequence||!d||!SAMPLE_KEYS.every(k=>int(d[k]))||
     d.gpuTotalMiB<=0||d.gpuFreeMiB>d.gpuTotalMiB||
-    now<d.sampleMs||now-d.sampleMs>3000||
     owner?.port!==PORT||!Number.isSafeInteger(owner?.servicePid)||owner.servicePid<=0||
     owner?.killOnCloseJob!==true||!Number.isSafeInteger(owner?.supervisorPid)||
     owner.supervisorPid<=0)
   return {status:'HOLD',reason:'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED',
    resourceSafetyCertified:false};
+ if(now<d.sampleMs||now-d.sampleMs>3000)
+  return {status:'HOLD',reason:detailed?'MONITOR_HEARTBEAT_OUT_OF_RANGE':'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED',resourceSafetyCertified:false};
  return {status:'HOLD',reason:'QWEN_PEAK_CALIBRATION_REQUIRED',
   resourceSafetyCertified:false,independentMonitorActive:true,
   monitorId:session.nonce,monitorPid:session.monitorPid,
@@ -82,6 +104,20 @@ function removeOwnedTempDir(dir){
 }
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
+// Only the controller's own pre-service cleanup can certify that no model
+// could have loaded. An arbitrary exception must never imply safe release.
+export class OwnedStartupFailure extends Error {
+ constructor(reason,{ownerLaunchAttempted,monitorStopConfirmed}={}){
+  super(reason);
+  this.preServiceSettlement=ownerLaunchAttempted===false&&monitorStopConfirmed===true
+   ?Object.freeze({unloadedConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true})
+   :Object.freeze({});
+ }
+}
+export function ownedStartupSettlement(error){
+ return error instanceof OwnedStartupFailure?error.preServiceSettlement:{};
+}
+
 /** Start only a fresh owned server on 127.0.0.1:11435 and a separate sensor. */
 export async function createWindowsOwnedOllamaController({
  pythonExe,ollamaExe,expectedHead,repoRoot=ROOT,now=()=>Date.now(),
@@ -107,12 +143,24 @@ export async function createWindowsOwnedOllamaController({
  fs.writeFileSync(sessionFile,JSON.stringify({nonce,headSha:head,
   ownedCalibration:true}),{flag:'wx'});
  let monitor=null,owner=null,lines=null,ownerQueue=[],ownerWaiters=[];
-  let service=null,stopped=false,sequence=0,ownerStopAck=false;
+  let service=null,stopped=false,sequence=0,ownerStopAck=false,providerDiagnostics=null,providerStopReason=null;
+ let ownerLaunchAttempted=false,monitorSpawnError=false,monitorFaultClass=null,monitorLines=null;
+ const monitorDetails=()=>({monitorFaultClass,
+  monitorExitCode:Number.isSafeInteger(monitor?.exitCode)?monitor.exitCode:null});
+ const collectMonitorFault=()=>{
+  // Read the authenticated terminal sample before removing the temporary directory.
+  try{
+   const sample=readJson(sampleFile);
+   if(sample?.nonce===nonce&&sample?.pid===monitor?.pid&&sample?.state==='FAULT')
+    monitorFaultClass=monitorFaultClass??safeMonitorFault(sample.faultClass);
+  }catch{}
+ };
  const pushLine=value=>{
   try{
    const message=JSON.parse(value);
    if(message.status==='OWNED_OLLAMA_STOPPED'&&message.jobClosed===true&&
-      message.pid===service?.servicePid)ownerStopAck=true;
+      message.pid===service?.servicePid){ownerStopAck=true;
+    providerDiagnostics=safeProviderDiagnostics(message.providerDiagnostics);providerStopReason=safeStopReason(message.stopReason);}
   }catch{}
   const waiter=ownerWaiters.shift();
   if(waiter)waiter.resolve(value);else ownerQueue.push(value);
@@ -129,7 +177,7 @@ export async function createWindowsOwnedOllamaController({
  const stop=async reason=>{
   if(stopped)return {stopped:true,ownerStopConfirmed:ownerStopAck,
    monitorStopConfirmed:monitor===null||hasExited(monitor),
-   reason,servicePid:service?.servicePid};
+   reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason,...monitorDetails()};
   stopped=true;
   let ownerStopConfirmed=ownerStopAck;
   if(owner&&!hasExited(owner)){
@@ -163,37 +211,52 @@ export async function createWindowsOwnedOllamaController({
    }
    monitorStopConfirmed=hasExited(monitor);
   }
-  try{removeOwnedTempDir(dir);}catch{}
+  collectMonitorFault();
+  if(monitorStopConfirmed&&(owner===null||hasExited(owner)))try{removeOwnedTempDir(dir);}catch{}
   return {stopped:true,ownerStopConfirmed:ownerStopAck,monitorStopConfirmed,
-   reason,servicePid:service?.servicePid};
+   reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason,...monitorDetails()};
  };
  try{
   monitor=spawnProcess(pythonExe,[SENSOR,'--role','monitor','--folder',dir,
    '--nonce',nonce,'--max-lifetime-seconds','240'],
    {env:{...process.env,MAB_V31_PROBE_NONCE:nonce},windowsHide:true,
-    stdio:'ignore'});
+    stdio:['ignore','pipe','ignore']});
+  monitor.on('error',()=>{monitorSpawnError=true;});
+  monitorLines=createInterface({input:monitor.stdout,crlfDelay:Infinity});
+  monitorLines.on('line',line=>{
+   if(line.length>512)return;
+   try{const event=JSON.parse(line);
+    if(event.status==='INDEPENDENT_MONITOR_FAULT')monitorFaultClass=safeMonitorFault(event.reason);
+   }catch{}
+  });
   if(!Number.isSafeInteger(monitor.pid)||monitor.pid<=0)
    throw Error('INDEPENDENT_MONITOR_PID_REQUIRED');
-  fs.writeFileSync(sessionFile,JSON.stringify({nonce,headSha:head,
-   ownedCalibration:true,monitorPid:monitor.pid}),{flag:'w'});
+  // The sensor authenticates against session.json twice on startup. Do not
+  // truncate or replace it until an authenticated heartbeat has arrived.
   let previous=0,ready=false;
   const monitorDeadline=Date.now()+15000;
   while(Date.now()<monitorDeadline&&!ready){
-   if(hasExited(monitor))throw Error('INDEPENDENT_MONITOR_EXITED');
+   if(monitorSpawnError||hasExited(monitor))throw Error('INDEPENDENT_MONITOR_EXITED');
    try{
     const sample=readJson(sampleFile);
+    if(sample?.nonce===nonce&&sample?.pid===monitor.pid&&sample?.state==='FAULT')
+     throw Error('INDEPENDENT_MONITOR_SENSOR_FAULT');
     const checked=verifyOwnedArchitectureSample({session:{nonce,monitorPid:monitor.pid},
      sample,owner:{port:PORT,servicePid:1,supervisorPid:1,killOnCloseJob:true},
      headSha:head,previousSequence:0,now:now()});
     if(checked.independentMonitorActive===true&&sample.seq>previous){previous=sample.seq;
      if(previous>=2)ready=true;}
-   }catch{}
+   }catch(error){if(error?.message==='INDEPENDENT_MONITOR_SENSOR_FAULT')throw error;}
    if(!ready)await delay(150);
   }
   if(!ready)throw Error('INDEPENDENT_MONITOR_HEARTBEAT_UNAVAILABLE');
+  fs.writeFileSync(sessionFile,JSON.stringify({nonce,headSha:head,
+   ownedCalibration:true,monitorPid:monitor.pid}),{flag:'w'});
+  ownerLaunchAttempted=true;
   owner=spawnProcess(pythonExe,[OWNER,'--serve-ollama',ollamaExe,dir,nonce,
    String(monitor.pid)],
    {cwd:ROOT,windowsHide:true,stdio:['pipe','pipe','ignore']});
+  owner.on('error',()=>{/* no verified start; existing bounded handshake fails closed */});
   lines=createInterface({input:owner.stdout,crlfDelay:Infinity});
   lines.on('line',pushLine);
   const first=JSON.parse(await nextLine(15000));
@@ -228,7 +291,7 @@ export async function createWindowsOwnedOllamaController({
     try{
      const sample=readJson(sampleFile);
      const result=verifyOwnedArchitectureSample({session:{nonce,monitorPid:monitor.pid},
-      sample,owner:service,headSha:head,previousSequence:0,now:now()});
+      sample,owner:service,headSha:head,previousSequence:0,now:now(),detailed:true});
      if(result.independentMonitorActive!==true)return {...result,phase};
      if(sample.seq<=sequence){
       const d=sample.data,floor=phase==='PRE_POST'?RESOURCE_FLOORS.pre:RESOURCE_FLOORS.during;
@@ -239,7 +302,7 @@ export async function createWindowsOwnedOllamaController({
         monitorSequence:sample.seq,observedResourcesMiB:{ramFree:d.ramFreeMiB,
          commitHeadroom:d.commitHeadroomMiB,gpuFree:d.gpuFreeMiB,
          gpuTotal:d.gpuTotalMiB},phase};
-      if(waitForNewSequence===true)
+      if(waitForNewSequence===true&&sample.seq===sequence)
        return {status:'HOLD',reason:'MONITOR_SEQUENCE_NOT_ADVANCED',
         resourceSafetyCertified:false,independentMonitorActive:false,
         monitorSequence:sample.seq,phase};
@@ -248,18 +311,28 @@ export async function createWindowsOwnedOllamaController({
      }
      sequence=sample.seq;
      return {...result,phase};
-    }catch{return {status:'HOLD',reason:'INDEPENDENT_MONITOR_SAMPLE_INVALID',
-     resourceSafetyCertified:false};}
+    }catch(error){
+     // A Windows file sharing conflict is not a valid sample. Let the
+     // bounded caller re-read, within its existing freshness deadline.
+     const transient=waitForNewSequence===true&&['EACCES','EPERM','EBUSY'].includes(error?.code);
+     return {status:'HOLD',reason:transient?'MONITOR_SAMPLE_READ_BUSY':'INDEPENDENT_MONITOR_SAMPLE_INVALID',
+      resourceSafetyCertified:false};
+    }
    },
    async stop(reason='RUN_FINISHED'){return stop(reason);}
   };
  }catch(error){
-  await stop('START_FAILED');
-  throw error;
+  let settlement=null;
+  try{settlement=await stop('START_FAILED');}catch{}
+  throw new OwnedStartupFailure(String(error?.message??'OWNED_START_FAILED').slice(0,160),{
+   ownerLaunchAttempted,monitorStopConfirmed:settlement?.monitorStopConfirmed===true});
  }
 }
 
-const calibratedClearance=(sample,service,now,architectureRequestSha256=ARCHPLAN_REQUEST_SHA256)=>
+const calibratedClearance=(sample,service,now,architectureRequestSha256=ARCHPLAN_REQUEST_SHA256,studio=false)=>
+ (!studio||(sample?.calibrationResponseFormat==='json_schema'&&
+  SHA256_RE.test(service.ollamaExecutableSha256??'')&&
+  sample?.calibrationOllamaExecutableSha256===service.ollamaExecutableSha256))&&
  sample?.status==='SAFE_FOR_ONE_REQUEST'&&
  sample?.resourceSafetyCertified===true&&
  sample?.inferenceMemoryPeakCalibrated===true&&
@@ -325,13 +398,57 @@ const preflightJsonObject=async(fetcher,url,endpoint,timeoutMs=5000)=>{
  }
 };
 
+// Read a bounded error envelope in memory, retaining ONLY fixed diagnostic
+// categories. Never persist or print raw provider error text, prompt or paths.
+async function classifyCalibrationHttpFailure(response){
+ let reader,timer;
+ try{
+  if(typeof response?.body?.getReader!=='function')return 'ERROR_BODY_UNAVAILABLE';
+  reader=response.body.getReader();
+  const read=async()=>{
+   const chunks=[];let size=0;
+   for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    if(!(value instanceof Uint8Array))return 'ERROR_BODY_UNAVAILABLE';
+    size+=value.byteLength;
+    if(size>8192)return 'ERROR_BODY_TOO_LARGE';
+    chunks.push(Buffer.from(value));
+   }
+   let error;
+   try{const envelope=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    error=typeof envelope?.error==='string'?envelope.error:envelope?.error?.message;
+   }catch{return 'ERROR_BODY_NOT_JSON';}
+   if(typeof error!=='string')return 'ERROR_MESSAGE_UNAVAILABLE';
+   if(/out of memory|not enough memory|insufficient (?:gpu |system )?memory|failed to allocate|cuda_error_out_of_memory/i.test(error))return 'MEMORY_ALLOCATION';
+   if(/(?:cuda|cublas|gpu|vulkan|rocm).*(?:error|failed|unavailable|not found)|(?:error|failed).*\b(?:cuda|cublas|gpu|vulkan|rocm)\b/i.test(error))return 'GPU_RUNTIME';
+   if(/runner.*(?:terminated|exited|crashed|died|stopped|failed to start)|(?:exit status|process terminated)/i.test(error))return 'MODEL_RUNNER_EXIT';
+   if(/(?:model|manifest|blob|gguf).*(?:not found|no such file|invalid|corrupt|failed to open)/i.test(error))return 'MODEL_FILE_OR_FORMAT';
+   if(/(?:context length|context window|token limit|response.format|json schema|invalid request|unsupported)/i.test(error))return 'REQUEST_OR_CONTEXT';
+   if(/(?:failed to load|error loading|unable to load).*model|model.*(?:failed to load|loading failed)/i.test(error))return 'MODEL_LOAD';
+   return 'OTHER_PROVIDER_ERROR';
+  };
+  return await Promise.race([read(),new Promise(resolve=>{timer=setTimeout(()=>resolve('ERROR_BODY_TIMEOUT'),1500);})]);
+ }catch{return 'ERROR_BODY_UNAVAILABLE';}
+ finally{clearTimeout(timer);if(reader)try{void reader.cancel().catch(()=>{});}catch{}}
+}
+
+// Synthetic stress response, not a building or a SOURCE candidate. Keep
+// the same input/output/context envelope while using the structured-output
+// protocol of the previously successful author path.
+export function r125CalibrationResponseFormat(){
+ return {type:'json_schema',json_schema:{name:'r125_resource_calibration_v2',strict:true,
+  schema:{type:'object',properties:{payload:{type:'string'}},required:['payload'],
+   additionalProperties:false}}};
+}
 export function validateCalibrationRequest({body,expectedSha256}={}){
  let raw;
  try{raw=JSON.stringify(body);}catch{return {valid:false,reason:'REQUEST_NOT_JSON'};}
  const requestSha256=createHash('sha256').update(raw).digest('hex');
  const messages=body?.messages;
  const valid=body?.model===MODEL&&body?.stream===false&&
-  body?.temperature===0.55&&body?.response_format?.type==='json_object'&&
+  body?.temperature===0.55&&
+  JSON.stringify(body?.response_format)===JSON.stringify(r125CalibrationResponseFormat())&&
   body?.max_tokens===MAX_OUTPUT_TOKENS&&Array.isArray(messages)&&
   messages.length===2&&messages[0]?.role==='system'&&
   messages[1]?.role==='user'&&
@@ -388,6 +505,8 @@ export async function runR125ResourceCalibrationOwned({
    const result=await service?.stop?.(reason);
    report.ownedServiceStopConfirmed=result?.ownerStopConfirmed===true;
    report.monitorStopConfirmed=result?.monitorStopConfirmed===true;
+   const diagnostics=safeProviderDiagnostics(result?.providerDiagnostics);
+   if(diagnostics)report.ownedProviderDiagnostics=diagnostics;
    if(report.ownedServiceStopConfirmed&&report.monitorStopConfirmed){
     report.unloadedConfirmed=true;
     report.unloadProof='OWNED_KILL_ON_CLOSE_JOB_TERMINATED';
@@ -472,12 +591,13 @@ export async function runR125ResourceCalibrationOwned({
     preflightJsonObject(fetcher,sharedUrl,'SHARED_PS')]);
   }else{
    // LISTENING establishes ownership, not readiness. A single bounded
-   // GET-only retry is allowed solely for the observed startup timeout.
+   // GET-only retry is allowed for observed startup timeout/reset.
    // No calibration POST, resource floor, identity check or lease is relaxed.
    try{tags=await preflightJsonObject(fetcher,tagsUrl,'OWNED_TAGS');}
    catch(error){
-    if(error?.message!=='PREFLIGHT_OWNED_TAGS_TIMEOUT')throw error;
-    report.ownedTagsInitialTimeout=true;
+    if(!['PREFLIGHT_OWNED_TAGS_TIMEOUT','PREFLIGHT_OWNED_TAGS_CONNECTION_RESET'].includes(error?.message))throw error;
+    report.ownedTagsInitialTimeout=error.message==='PREFLIGHT_OWNED_TAGS_TIMEOUT';
+     report.ownedTagsInitialFailure=error.message;
     try{await sample('PRE_POST',{waitForNewSequence:true});}
     catch(guard){return fail(guard?.message??'PRE_POST_MONITOR_SAMPLE_HOLD');}
     if(!await leaseHeld())return fail('PROJECT_LEASE_LOST');
@@ -516,7 +636,8 @@ export async function runR125ResourceCalibrationOwned({
   purpose:'RESOURCE_CALIBRATION',requestSha256:request.requestSha256,
   model:MODEL,modelDigest:MODEL_DIGEST,headSha:service.headSha,
   endpoint:url,maxPosts:1,automaticRetries:0,contextLength:CONTEXT_LENGTH,
-  maxOutputTokens:MAX_OUTPUT_TOKENS})===true;}catch{}
+  maxOutputTokens:MAX_OUTPUT_TOKENS,responseFormat:'json_schema',
+   ollamaExecutableSha256:service.ollamaExecutableSha256})===true;}catch{}
  if(!approved)
   return fail('INDIVIDUAL_CALIBRATION_APPROVAL_REQUIRED');
  if(projectLease!==null){
@@ -530,7 +651,7 @@ export async function runR125ResourceCalibrationOwned({
  report.calibrationRequestSha256=request.requestSha256;
  report.minimumInputTokens=minimumInputTokens;
  report.runtimeSettings={ollamaHost:'127.0.0.1:11435',contextLength:CONTEXT_LENGTH,
-  maxOutputTokens:MAX_OUTPUT_TOKENS,temperature:0.55,responseFormat:'json_object',
+  maxOutputTokens:MAX_OUTPUT_TOKENS,temperature:0.55,responseFormat:'json_schema',
   requestEndpoint:url,timeoutMs,automaticRetries:0,
   parallelRequests:service.configuredParallelRequests,
   maxLoadedModels:service.configuredMaxLoadedModels,
@@ -560,10 +681,12 @@ export async function runR125ResourceCalibrationOwned({
   headers:{'Content-Type':'application/json'},signal:abort.signal,
   body:JSON.stringify(request.body)})).then(async response=>{
    if(!response?.ok){
-    // Preserve the numeric HTTP status in the PRIVATE failure receipt.
-    // Never persist the response body (it may include private model data).
+    // Preserve only numeric status, timing and a bounded fixed category.
+    // Raw provider error content is never written to receipts or stdout.
     report.calibrationHttpStatus=Number.isInteger(response?.status)&&
      response.status>=100&&response.status<=599?response.status:null;
+    report.calibrationHttpElapsedMs=Math.max(0,now()-started);
+    report.calibrationHttpErrorClass=await classifyCalibrationHttpFailure(response);
     throw Error('CALIBRATION_POST_HTTP_FAILED');
    }
    const raw=await response.text();
@@ -660,44 +783,22 @@ const shaText=text=>createHash('sha256').update(text).digest('hex');
 export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {onWireBody=null}={}){
  if(model!==MODEL||typeof prompt!=='string'||prompt.length<8||prompt.length>8000||
     !HEAD_RE.test(headSha??''))throw Error('STUDIO_NEW_REQUEST_INVALID');
- const exact=await captureR125StudioWire({model,prompt});
- if(onWireBody!==null)await onWireBody(exact);
- return {schema:'r125-studio-new-request-v1',mode:'new',headSha,model,
-  briefSha256:shaText(prompt),requestSha256:shaText(exact),endpoint:OWNED_ENDPOINT,
-  maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
-}
-
-async function captureR125StudioWire({model,prompt,revisionContext=null}){
  let exact=null;
  const author=createR125ArchitecturePlanLocalAdapter({model,endpoint:OWNED_ENDPOINT,
-  maxOutputTokens:MAX_OUTPUT_TOKENS,onRawModelResponse:()=>{},
+  maxOutputTokens:MAX_OUTPUT_TOKENS,ownedSchema:true,onRawModelResponse:()=>{},
   fetcher:async(url,init)=>{
    if(exact!==null||url!==OWNED_ENDPOINT||init.method!=='POST'||init.redirect!=='error')
     throw Error('STUDIO_PREPARE_BOUNDARY');
    exact=String(init.body);return {ok:false,status:418};
   }});
- try{await author({prompt,...(revisionContext?{revisionContext}:{})});throw Error('STUDIO_PREPARE_UNEXPECTED_SUCCESS');}
+ try{await author({prompt});throw Error('STUDIO_PREPARE_UNEXPECTED_SUCCESS');}
  catch(error){if(exact===null||!String(error?.message).includes('LOCAL_HTTP_418'))throw error;}
- return exact;
-}
-
-/** Offline-only revision preparation; uses the actual adapter and the existing
- * runner's input validation. No execution entry, HTTP, artifact writes or approval. */
-export async function prepareR125StudioRevisionRequest({model,prompt,headSha,
- revisionPlanPath,revisionDiagnosisPath=null}={}, {onWireBody=null}={}){
- if(model!==MODEL||typeof prompt!=='string'||prompt.length<8||prompt.length>8000||
-    !HEAD_RE.test(headSha??'')||typeof revisionPlanPath!=='string'||!revisionPlanPath.trim())
-  throw Error('STUDIO_REVISION_REQUEST_INVALID');
- const {revisionBase,revisionBaseSha256,revisionDiagnosis,revisionDiagnosisSha256}=
-  readR125RevisionInputs({revisionPlanPath,revisionDiagnosisPath});
- const exact=await captureR125StudioWire({model,prompt,revisionContext:{
-  previousArchitecturePlan:revisionBase,revisionRequest:prompt,
-  ...(revisionDiagnosis?{sourceDiagnosis:revisionDiagnosis}:{})}});
+ // Only the in-process PRIVATE verifier needs the exact payload to determine
+ // calibrated input scope. Never expose it in CLI stdout or the public receipt.
  if(onWireBody!==null)await onWireBody(exact);
- return {schema:'r125-studio-revision-request-v1',mode:'revision',headSha,model,
-  briefSha256:shaText(prompt),requestSha256:shaText(exact),
-  basePlanSha256:revisionBaseSha256,sourceDiagnosisSha256:revisionDiagnosisSha256,
-  endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
+ return {schema:'r125-studio-new-request-v1',mode:'new',headSha,model,
+  briefSha256:shaText(prompt),requestSha256:shaText(exact),endpoint:OWNED_ENDPOINT,
+  maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
 }
 /** Receipt is emitted only after the existing owned lifecycle has settled.
  * A runner SOURCE report alone must not trigger Studio import. */
@@ -705,14 +806,10 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  const settled=result?.modelPostCount===1&&result.unloadConfirmed===true&&
   result.ownedServiceStopConfirmed===true&&result.monitorStopConfirmed===true&&
   result.loadedModelObserved===true&&lockReleased===true;
- const revision=request.mode==='revision';
- const revisionMatches=!revision||result?.revisionBasePlanSha256===request.basePlanSha256&&
-  result?.revisionDiagnosisSha256===request.sourceDiagnosisSha256;
- const ready=settled&&revisionMatches&&result.sourceVerified===true&&
+ const ready=settled&&result.sourceVerified===true&&
   result.requestSha256===request.briefSha256&&result.model===request.model&&
   SHA256_RE.test(result.sourceSha256??'')&&SHA256_RE.test(result.geometrySha256??'');
- return {schema:'r125-studio-owned-result-v1',mode:request.mode,
-  ...(revision?{basePlanSha256:request.basePlanSha256,sourceDiagnosisSha256:request.sourceDiagnosisSha256}:{}),
+ return {schema:'r125-studio-owned-result-v1',mode:'new',
   status:ready?'SOURCE_READY_REVIEW_ONLY':result?.reason==='MONITOR_INTERRUPTED'?'INTERRUPTED':'HOLD',
   reason:ready?null:result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
   headSha:request.headSha,model:request.model,modelDigest:MODEL_DIGEST,
@@ -723,6 +820,7 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   loadedModelObserved:result?.loadedModelObserved===true,
   unloadConfirmed:result?.unloadConfirmed===true,ownedServiceStopConfirmed:result?.ownedServiceStopConfirmed===true,
   monitorStopConfirmed:result?.monitorStopConfirmed===true,projectLockReleased:lockReleased===true,
+  ...(result?.ownedProviderDiagnostics!==undefined?{ownedProviderDiagnostics:result.ownedProviderDiagnostics,ownedProviderStopReason:result.ownedProviderStopReason,transportFailureCode:result.transportFailureCode,transportFailurePhase:result.transportFailurePhase,monitorStopReason:result.monitorStopReason,monitorFailureDetail:result.monitorFailureDetail,monitorFaultClass:result.monitorFaultClass,monitorExitCode:result.monitorExitCode}:{}),
   artStatus:'NOT_REVIEWED',worldContacts:0,worldWrites:0,constructionApproved:false,
   executionAllowed:false,BuildPlan:{operations:[]},gates:Array(9).fill('BLOCKED')};
 }
@@ -730,7 +828,7 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
 export async function runR125ArchitecturePlanOwned(args,{
  controller,calibratedResourceProbe=null,runner=runR125LocalArchitecturePlan,
  fetcher=fetch,exactRequestApprovalVerifier=null,now=()=>Date.now(),timeoutMs=180000,
- studioRequest=null,projectLease=null
+ studioRequest=null,projectLease=null,boundedStudio=null
 }={}){
  if(args?.repairOnce===true)return hold('OWNED_RUNNER_RETRY_FORBIDDEN');
  if(studioRequest===null&&(typeof args?.prompt!=='string'||!/(?:entry\s*[.:]\s*shelterDepth\s*[:=：]\s*3|entry\.shelterDepth\s*[:=：]\s*3)/i.test(args.prompt)))
@@ -740,18 +838,21 @@ export async function runR125ArchitecturePlanOwned(args,{
   return hold('OWNED_SERVICE_CONTROLLER_REQUIRED');
  const service=controller;
  const studio=studioRequest!==null;
- const revision=studio&&studioRequest.mode==='revision';
  const expectedRequest=studio?studioRequest.requestSha256:ARCHPLAN_REQUEST_SHA256;
  let studioWireBody=null;
+ let boundedPolicy=null;
+ const bounded=boundedStudio!==null;
+ if(bounded&&!studio){
+  const stopped=await service.stop('BOUNDED_STUDIO_NEW_ONLY');
+  return hold('BOUNDED_STUDIO_NEW_ONLY',{ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
+ }
  if(studio){
   let valid=false;
   try{
-   const prepare=revision?prepareR125StudioRevisionRequest:prepareR125StudioNewRequest;
-   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,
-    ...(revision?{revisionPlanPath:args.revisionPlanPath,revisionDiagnosisPath:args.revisionDiagnosisPath??null}:{})},
+   const prepared=await prepareR125StudioNewRequest({model:args.model,prompt:args.prompt,headSha:service.headSha},
     {onWireBody:body=>{studioWireBody=body;}});
    valid=JSON.stringify(prepared)===JSON.stringify(studioRequest)&&
-    Object.keys(args).every(k=>['model','prompt','outDir',...(revision?['revisionPlanPath','revisionDiagnosisPath']:[])].includes(k))&&
+    Object.keys(args).every(k=>['model','prompt','outDir'].includes(k))&&
     typeof projectLease?.assertHeld==='function'&&await projectLease.assertHeld()===true;
   }catch{}
   if(!valid){
@@ -761,44 +862,103 @@ export async function runR125ArchitecturePlanOwned(args,{
     monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
   }
  }
+ if(bounded){
+  try{
+   if(typeof boundedStudio.loadEvidence!=='function'||typeof boundedStudio.verifyApproval!=='function')
+    throw Error('BOUNDED_PRIVATE_BINDING_REQUIRED');
+   const evidence=await boundedStudio.loadEvidence({request:studioRequest,wireBody:studioWireBody,
+    modelDigest:MODEL_DIGEST,runtimeSha256:service.ollamaExecutableSha256,contextLength:CONTEXT_LENGTH,
+    maxOutputTokens:MAX_OUTPUT_TOKENS,responseFormat:'json_schema'});
+   if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
+   boundedPolicy=createStudioBoundedPolicy({request:studioRequest,wireBody:studioWireBody,service,evidence});
+  }catch{
+   const stopped=await service.stop('BOUNDED_PRIVATE_EVIDENCE_HOLD');
+   return hold('BOUNDED_PRIVATE_EVIDENCE_HOLD',{ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
+  }
+ }
+ const clearance=(sample,phase='PRE_POST')=>bounded
+  ?ownedSamplePass(sample,service,phase,now())&&
+   (phase!=='PRE_POST'||boundedPolicy.evaluate(sample.observedResourcesMiB).status==='ESTIMATE_ONLY')
+  :calibratedClearance(sample,service,now(),expectedRequest,studio);
+ const boundedSampleReason=(sample,phase='PRE_POST')=>{
+  const known=['OWNED_PROCESS_NOT_ALIVE','RESOURCE_FLOOR_BELOW_REQUIRED','INDEPENDENT_MONITOR_SAMPLE_INVALID','OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED','MONITOR_SEQUENCE_NOT_ADVANCED','MONITOR_SAMPLE_READ_BUSY','MONITOR_HEARTBEAT_OUT_OF_RANGE'];
+  if(!ownedSamplePass(sample,service,phase,now())){
+   if(known.includes(sample?.reason))return sample.reason;
+   if(sample?.independentMonitorActive===true){
+    const stamp=sample.monitorHeartbeatEpochMs;
+    if(Number.isSafeInteger(stamp)&&(stamp>now()||now()-stamp>3000))return 'MONITOR_HEARTBEAT_OUT_OF_RANGE';
+    const r=sample.observedResourcesMiB,f=phase==='PRE_POST'?RESOURCE_FLOORS.pre:RESOURCE_FLOORS.during;
+    if(r&&[r.ramFree,r.commitHeadroom,r.gpuFree].every(int)&&
+       (r.ramFree<f.ram||r.commitHeadroom<f.commit||r.gpuFree<f.gpu))return 'RESOURCE_FLOOR_BELOW_REQUIRED';
+    return 'OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED';
+   }
+   return 'RESOURCE_OR_HEARTBEAT_HOLD';
+  }
+  if(phase==='PRE_POST'&&boundedPolicy.evaluate(sample.observedResourcesMiB).status!=='ESTIMATE_ONLY'){
+   const reason=boundedPolicy.evaluate(sample.observedResourcesMiB).reason;
+   return ['ESTIMATED_BUDGET_INSUFFICIENT','HISTORICAL_RESOURCE_OBSERVATION_INVALID','INPUT_TOKEN_BOUND_UNKNOWN_OR_TOO_LARGE','HISTORICAL_RUNTIME_SCOPE_UNKNOWN','REQUEST_SCOPE_MISMATCH','REQUEST_BINDING_INVALID'].includes(reason)?reason:'BOUNDED_BUDGET_UNVERIFIED';
+  }
+  return null;
+ };
+ const assertFreshBounded=(sample,prior)=>{
+  const reason=boundedSampleReason(sample);
+  if(reason)throw Error(reason);
+  if(prior&&sample.monitorSequence<=prior.monitorSequence)throw Error('MONITOR_SEQUENCE_NOT_ADVANCED');
+ };
  const attest=async (phase,{waitForNewSequence=false}={})=>{
   let sensor;
   const deadline=Date.now()+3000;
   for(;;){
    if(studio&&await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
    sensor=await service.checkResourceSafety({phase,model:MODEL,headSha:service.headSha,waitForNewSequence});
-   if(!waitForNewSequence||sensor?.reason!=='MONITOR_SEQUENCE_NOT_ADVANCED')break;
+   if(!waitForNewSequence||!(sensor?.reason==='MONITOR_SEQUENCE_NOT_ADVANCED'||
+     bounded&&sensor?.reason==='MONITOR_SAMPLE_READ_BUSY'))break;
    if(Date.now()>=deadline)throw Error('PRE_POST_MONITOR_SEQUENCE_TIMEOUT');
    await delay(50);
   }
-  if(studio&&!ownedSamplePass(sensor,service,phase,now()))return hold('RESOURCE_OR_HEARTBEAT_HOLD');
-  if(!calibratedResourceProbe)return sensor;
+  if(studio&&!ownedSamplePass(sensor,service,phase,now())){
+   if(bounded)return sensor;
+   return hold('RESOURCE_OR_HEARTBEAT_HOLD');
+  }
+  if(bounded||!calibratedResourceProbe)return sensor;
   const calibrated=await calibratedResourceProbe({sensor,service,phase,model:MODEL,
    headSha:service.headSha,...(studio?{architectureRequestSha256:expectedRequest,
-    wireBody:studioWireBody,mode:studioRequest.mode,
-    ...(revision?{basePlanSha256:studioRequest.basePlanSha256,sourceDiagnosisSha256:studioRequest.sourceDiagnosisSha256}:{})}: {})});
-  if(!calibratedClearance(calibrated,service,now(),expectedRequest))return sensor;
+    wireBody:studioWireBody,mode:'new'}: {})});
+  if(!calibratedClearance(calibrated,service,now(),expectedRequest,studio))return sensor;
   return calibrated;
  };
- let pre;
- try{pre=await attest('PRE_POST');}catch{pre=null;}
- if(!calibratedClearance(pre,service,now(),expectedRequest)){
+ let pre,preError=null;
+ try{pre=await attest('PRE_POST',{waitForNewSequence:bounded});}catch(error){pre=null;preError=error;}
+ if(!clearance(pre)){
   const stopped=await service.stop('UNCALIBRATED_PRE_POST_HOLD');
-  return hold(pre?.reason??'QWEN_PEAK_CALIBRATION_REQUIRED',{
+  return hold(bounded?(['PROJECT_LEASE_LOST','PRE_POST_MONITOR_SEQUENCE_TIMEOUT'].includes(preError?.message)?preError.message:boundedSampleReason(pre)??'BOUNDED_PRE_POST_BUDGET_OR_MONITOR_HOLD'):pre?.reason??'QWEN_PEAK_CALIBRATION_REQUIRED',{
    observedResourcesMiB:pre?.observedResourcesMiB??null,
    ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,
    monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
  }
   // Identity and idle checks are GET-only. Shared 11434 is queried read-only
   // for an idle check; this path never posts to or stops that service.
+ // Bounded startup retries GET only; refresh independent clearance.
+ const boundedStartupGet=async(url,label)=>{
+  try{return await preflightJsonObject(fetcher,url,label);}
+  catch(error){
+   if(!new RegExp('^PREFLIGHT_'+label+'_(TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED)$').test(error?.message??''))throw error;
+   const fresh=await attest('PRE_POST',{waitForNewSequence:true});
+   assertFreshBounded(fresh,pre);
+   pre=fresh;
+   if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
+   return preflightJsonObject(fetcher,url,label,10000);
+  }
+ };
  try{
   let tags;
-  if(studio){
+  if(bounded)tags=await boundedStartupGet('http://127.0.0.1:11435/api/tags','OWNED_TAGS');
+  else if(studio){
    try{tags=await preflightJsonObject(fetcher,'http://127.0.0.1:11435/api/tags','OWNED_TAGS');}
    catch(error){
-    if(error?.message!=='PREFLIGHT_OWNED_TAGS_TIMEOUT')throw error;
+    if(!['PREFLIGHT_OWNED_TAGS_TIMEOUT','PREFLIGHT_OWNED_TAGS_CONNECTION_RESET'].includes(error?.message))throw error;
     const fresh=await attest('PRE_POST',{waitForNewSequence:true});
-    if(!calibratedClearance(fresh,service,now(),expectedRequest)||
+    if(!clearance(fresh)||
        fresh.monitorSequence<=pre.monitorSequence)throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
     pre=fresh;
     if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
@@ -810,12 +970,18 @@ export async function runR125ArchitecturePlanOwned(args,{
    tags=tagsResponse?.ok?await tagsResponse.json():null;
   }
   const matches=tags?.models?.filter(entry=>entry?.name===MODEL)??[];
+  let ps,shared;
+  if(bounded){
+   ps=await boundedStartupGet('http://127.0.0.1:11435/api/ps','OWNED_PS');
+   shared=await boundedStartupGet('http://127.0.0.1:11434/api/ps','SHARED_PS');
+  }else{
   const psResponse=await fetcher('http://127.0.0.1:11435/api/ps',
    {method:'GET',redirect:'error',signal:AbortSignal.timeout(5000)});
-  const ps=psResponse?.ok?await psResponse.json():null;
+  ps=psResponse?.ok?await psResponse.json():null;
   const sharedResponse=await fetcher('http://127.0.0.1:11434/api/ps',
    {method:'GET',redirect:'error',signal:AbortSignal.timeout(5000)});
-  const shared=sharedResponse?.ok?await sharedResponse.json():null;
+  shared=sharedResponse?.ok?await sharedResponse.json():null;
+  }
   if(matches.length!==1||matches[0].digest!==MODEL_DIGEST||
      matches[0].size!==MODEL_SIZE||matches[0].details?.quantization_level!=='Q4_K_M'||
      !Array.isArray(ps?.models)||ps.models.length!==0||
@@ -830,48 +996,69 @@ export async function runR125ArchitecturePlanOwned(args,{
   // independently measured clearance; never extend the old one.
   if(studio){
    const fresh=await attest('PRE_POST',{waitForNewSequence:true});
-   if(!calibratedClearance(fresh,service,now(),expectedRequest)||
-      fresh.monitorSequence<=pre.monitorSequence)throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
+   if(bounded)assertFreshBounded(fresh,pre);
+   else if(!clearance(fresh)||fresh.monitorSequence<=pre.monitorSequence)throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
    pre=fresh;
   }
- }catch{
+ }catch(error){
   const stopped=await service.stop('OWNED_MODEL_PREFLIGHT_FAILED');
-  return hold('OWNED_MODEL_PREFLIGHT_UNAVAILABLE',{
+  const message=String(error?.message??'');
+  const detail=/^(?:PREFLIGHT_(?:OWNED_TAGS|OWNED_PS|SHARED_PS)_(?:TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|COMMUNICATION_ERROR|INVALID_JSON|HTTP_(?:[1-5][0-9]{2}|UNKNOWN))|RESOURCE_OR_HEARTBEAT_HOLD|PROJECT_LEASE_LOST|PRE_POST_MONITOR_SEQUENCE_TIMEOUT|OWNED_PROCESS_NOT_ALIVE|RESOURCE_FLOOR_BELOW_REQUIRED|INDEPENDENT_MONITOR_SAMPLE_INVALID|OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED|MONITOR_SEQUENCE_NOT_ADVANCED|MONITOR_SAMPLE_READ_BUSY|MONITOR_HEARTBEAT_OUT_OF_RANGE|ESTIMATED_BUDGET_INSUFFICIENT|HISTORICAL_RESOURCE_OBSERVATION_INVALID|INPUT_TOKEN_BOUND_UNKNOWN_OR_TOO_LARGE|HISTORICAL_RUNTIME_SCOPE_UNKNOWN|REQUEST_SCOPE_MISMATCH|REQUEST_BINDING_INVALID|BOUNDED_BUDGET_UNVERIFIED)$/.test(message)?message:'PREFLIGHT_UNCLASSIFIED';
+  return hold(bounded?detail:'OWNED_MODEL_PREFLIGHT_UNAVAILABLE',{
    ownedServiceStopConfirmed:stopped?.ownerStopConfirmed===true,
-   monitorStopConfirmed:stopped?.monitorStopConfirmed===true});
+   monitorStopConfirmed:stopped?.monitorStopConfirmed===true,
+   ...(bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stopped?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stopped?.providerStopReason)}:{})});
  }
- let posts=0,monitorFault=false,previous=pre,loadedSeen=false,faultStop=null;
+ let posts=0,monitorFault=false,previous=pre,loadedSeen=false,faultStop=null,attempted=false,boundedUsage=null,transportCode=null,transportPhase=null,monitorStopReason=null,monitorFailureDetail=null;
  const monitoredFetch=async(url,init={})=>{
   if(url!=='http://127.0.0.1:11435/v1/chat/completions'||
-     init.method!=='POST'||posts!==0){
+     init.method!=='POST'||posts!==0||(bounded&&attempted)){
    monitorFault=true;await service.stop('REQUEST_BOUNDARY_VIOLATION');
    throw Error('OWNED_ARCHPLAN_ONE_POST_BOUNDARY');
   }
+  if(bounded)attempted=true;
   const requestSha256=createHash('sha256').update(String(init.body??'')).digest('hex');
    let outgoing;
    try{outgoing=JSON.parse(String(init.body??''));}catch{outgoing=null;}
-   if(typeof exactRequestApprovalVerifier!=='function'||
+   const verifier=bounded?boundedStudio.verifyApproval:exactRequestApprovalVerifier;
+   if(typeof verifier!=='function'||
       requestSha256!==expectedRequest||
       outgoing?.model!==MODEL||outgoing?.max_tokens!==MAX_OUTPUT_TOKENS||
-     await exactRequestApprovalVerifier({requestSha256,model:MODEL,
+     await verifier({requestSha256,model:MODEL,
        headSha:service.headSha,endpoint:url,maxPosts:1,automaticRetries:0,
-       purpose:'ARCHITECTURE_PLAN',...(studio?{briefSha256:studioRequest.briefSha256,outDir:args.outDir,
-        mode:studioRequest.mode,wireBody:studioWireBody,modelDigest:MODEL_DIGEST,
-        ...(revision?{basePlanSha256:studioRequest.basePlanSha256,sourceDiagnosisSha256:studioRequest.sourceDiagnosisSha256}:{})}:{}),contextLength:CONTEXT_LENGTH,
+       purpose:bounded?'ARCHITECTURE_PLAN_BOUNDED_TRIAL':'ARCHITECTURE_PLAN',...(studio?{briefSha256:studioRequest.briefSha256,outDir:args.outDir,
+        mode:'new',wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat:'json_schema',
+         ollamaExecutableSha256:service.ollamaExecutableSha256}:{}),contextLength:CONTEXT_LENGTH,
        maxOutputTokens:MAX_OUTPUT_TOKENS,
-       calibrationProofSha256:pre.calibrationProofSha256})!==true){
+       ...(bounded?{resourceEvidenceSha256:boundedPolicy.evidenceSha256,
+        resourceBudgetMiB:boundedPolicy.evaluate(pre.observedResourcesMiB).requiredMiB,
+        responseFormatScope:boundedPolicy.evaluate(pre.observedResourcesMiB).responseFormatScope,
+        resourceReserveMiB:boundedPolicy.evaluate(pre.observedResourcesMiB).reserveMiB,
+        inferenceMemoryPeakCalibrated:false}:{calibrationProofSha256:pre.calibrationProofSha256})})!==true){
    await service.stop('EXACT_REQUEST_APPROVAL_REQUIRED');
    throw Error('EXACT_ARCHPLAN_REQUEST_APPROVAL_REQUIRED');
   }
   if(studio){
-   if(revision){
-    const latest=readR125RevisionInputs({revisionPlanPath:args.revisionPlanPath,revisionDiagnosisPath:args.revisionDiagnosisPath??null});
-    if(latest.revisionBaseSha256!==studioRequest.basePlanSha256||latest.revisionDiagnosisSha256!==studioRequest.sourceDiagnosisSha256)
-     throw Error('STUDIO_REVISION_INPUT_CHANGED');
-   }
    if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
    if(init.signal?.aborted)throw Error('MODEL_REQUEST_ABORTED');
-   if(!calibratedClearance(previous,service,now(),expectedRequest))throw Error('PRE_POST_CLEARANCE_EXPIRED');
+   if(bounded){
+    // Approval may take time; recheck both services before the final fresh sample.
+    const [ownedIdle,sharedIdle]=await Promise.all([
+     jsonObject(fetcher,'http://127.0.0.1:11435/api/ps'),
+     jsonObject(fetcher,'http://127.0.0.1:11434/api/ps')]);
+    if(!Array.isArray(ownedIdle?.models)||ownedIdle.models.length!==0||!Array.isArray(sharedIdle?.models)||sharedIdle.models.length!==0)throw Error('BOUNDED_COMPETING_MODEL_HOLD');
+    const fresh=await attest('PRE_POST',{waitForNewSequence:true});
+    assertFreshBounded(fresh,previous);
+    if(monitorFault||await projectLease.assertHeld()!==true||init.signal?.aborted)throw Error('BOUNDED_FINAL_PRE_POST_HOLD');
+    // An asynchronous PRIVATE lease check can take longer than the sample
+    // lifetime. Re-acquire a fresh sample rather than accepting stale data.
+    if(!clearance(fresh)){
+     const renewed=await attest('PRE_POST',{waitForNewSequence:true});
+     assertFreshBounded(renewed,fresh);
+     previous=renewed;
+    }else previous=fresh;
+    if(init.signal?.aborted)throw Error('MODEL_REQUEST_ABORTED');
+   }else if(!clearance(previous))throw Error('PRE_POST_CLEARANCE_EXPIRED');
   }
   posts++;
   const stopController=new AbortController();
@@ -879,7 +1066,7 @@ export async function runR125ArchitecturePlanOwned(args,{
   let pending=null,closed=false;
   const fault=reason=>{
    if(closed||monitorFault)return;
-   monitorFault=true;stopController.abort();
+   monitorFault=true;monitorStopReason=reason;stopController.abort();
    faultStop=Promise.resolve(service.stop(reason)).catch(()=>null);
   };
   const abortFromCaller=()=>fault('MODEL_REQUEST_ABORTED');
@@ -887,18 +1074,68 @@ export async function runR125ArchitecturePlanOwned(args,{
    if(init.signal.aborted)abortFromCaller();
    else init.signal.addEventListener('abort',abortFromCaller,{once:true});
   }
+  // The independent owner continues enforcing its sensor checks while a
+  // read-only provider status call is pending. Never reuse a stale sample.
+  const duringSample=async(after)=>{
+   const s=await attest('DURING_INFERENCE',{waitForNewSequence:true});
+   if(!clearance(s,'DURING_INFERENCE'))throw Error(boundedSampleReason(s,'DURING_INFERENCE')??'RESOURCE_OR_HEARTBEAT_HOLD');
+   if(s.monitorSequence<=after.monitorSequence||
+      s.monitorHeartbeatEpochMs<=after.monitorHeartbeatEpochMs)
+    throw Error('RESOURCE_OR_HEARTBEAT_HOLD');
+   return s;
+  };
+  const boundedPulse=async()=>{
+   let sample=await duringSample(previous);
+   for(let attempt=0;attempt<2;attempt++){
+    const [active,shared]=await Promise.allSettled([
+     preflightJsonObject(fetcher,'http://127.0.0.1:11435/api/ps','OWNED_PS',2000),
+     preflightJsonObject(fetcher,'http://127.0.0.1:11434/api/ps','SHARED_PS',2000)]);
+    // Never retry away a definite busy or wrong-placement observation.
+    if(shared.status==='fulfilled'&&(!Array.isArray(shared.value?.models)||shared.value.models.length!==0))
+     throw Error('SHARED_SERVICE_BECAME_BUSY');
+    if(active.status==='fulfilled'){
+     if(exactLoadedModel(active.value)){
+      if(!boundedPolicy.placementMatches(active.value.models[0]))throw Error('BOUNDED_MODEL_PLACEMENT_MISMATCH');
+      loadedSeen=true;
+     }else if(!Array.isArray(active.value?.models)||active.value.models.length!==0)
+      throw Error('LOADED_MODEL_IDENTITY_MISMATCH');
+    }
+    const errors=[active,shared].filter(x=>x.status==='rejected');
+    if(!errors.length){
+     if(!clearance(sample,'DURING_INFERENCE'))sample=await duringSample(sample);
+     if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
+     previous=sample;
+     return;
+    }
+    const transient=e=>/^PREFLIGHT_(?:OWNED_PS|SHARED_PS)_(?:TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED)$/.test(e.reason?.message??'');
+    if(attempt||!errors.every(transient))throw (errors.find(e=>!transient(e))??errors[0]).reason;
+    sample=await duringSample(sample);
+   }
+  };
   const pulse=setInterval(()=>{
    if(pending||closed)return;
+   if(bounded){
+    pending=Promise.resolve().then(boundedPulse).catch(error=>{
+     const msg=String(error?.message??'');
+     monitorFailureDetail=/^(?:PREFLIGHT_(?:OWNED_PS|SHARED_PS)_(?:TIMEOUT|CONNECTION_RESET|CONNECTION_REFUSED|COMMUNICATION_ERROR|INVALID_JSON|HTTP_(?:[1-5][0-9]{2}|UNKNOWN))|PROJECT_LEASE_LOST|PRE_POST_MONITOR_SEQUENCE_TIMEOUT|RESOURCE_OR_HEARTBEAT_HOLD|OWNED_PROCESS_NOT_ALIVE|RESOURCE_FLOOR_BELOW_REQUIRED|INDEPENDENT_MONITOR_SAMPLE_INVALID|OWNED_SENSOR_OR_PROCESS_IDENTITY_UNVERIFIED|MONITOR_SEQUENCE_NOT_ADVANCED|MONITOR_SAMPLE_READ_BUSY|MONITOR_HEARTBEAT_OUT_OF_RANGE|SHARED_SERVICE_BECAME_BUSY|BOUNDED_MODEL_PLACEMENT_MISMATCH|LOADED_MODEL_IDENTITY_MISMATCH)$/.test(msg)?msg:'MONITOR_UNCLASSIFIED';
+     fault('RESOURCE_MONITOR_FAILED');
+    }).finally(()=>{pending=null;});
+    return;
+   }
    pending=Promise.resolve().then(()=>attest('DURING_INFERENCE')).then(async sample=>{
+    if(bounded&&!clearance(sample,'DURING_INFERENCE'))throw Error('BOUNDED_RESOURCE_HOLD');
     if(studio){
      const [active,shared]=await Promise.all([
-      jsonObject(fetcher,'http://127.0.0.1:11435/api/ps'),
-      jsonObject(fetcher,'http://127.0.0.1:11434/api/ps')]);
+      jsonObject(fetcher,'http://127.0.0.1:11435/api/ps','GET',AbortSignal.timeout(bounded?1000:5000)),
+      jsonObject(fetcher,'http://127.0.0.1:11434/api/ps','GET',AbortSignal.timeout(bounded?1000:5000))]);
      if(!Array.isArray(shared?.models)||shared.models.length!==0)throw Error('SHARED_SERVICE_BECAME_BUSY');
-     if(exactLoadedModel(active))loadedSeen=true;
+     if(exactLoadedModel(active)){
+       if(bounded&&!boundedPolicy.placementMatches(active.models[0]))throw Error('BOUNDED_MODEL_PLACEMENT_MISMATCH');
+       loadedSeen=true;
+      }
      else if(!Array.isArray(active?.models)||active.models.length!==0)throw Error('LOADED_MODEL_IDENTITY_MISMATCH');
     }
-    if(!calibratedClearance(sample,service,now(),expectedRequest)||
+    if(!clearance(sample,'DURING_INFERENCE')||
        sample.monitorHeartbeatEpochMs<=previous.monitorHeartbeatEpochMs||
        sample.monitorSequence<=previous.monitorSequence)
      fault('RESOURCE_OR_HEARTBEAT_HOLD');
@@ -906,17 +1143,34 @@ export async function runR125ArchitecturePlanOwned(args,{
    }).catch(()=>fault('RESOURCE_MONITOR_FAILED')).finally(()=>{pending=null;});
   },1000);
   try{
-   const response=await fetcher(url,{...init,signal});
+   let response;try{response=await fetcher(url,{...init,signal});}catch(error){transportCode=transportFailureCode(error);transportPhase='HEADERS';throw error;}
    if(!studio)return response;
    // Fetch resolves at headers. Keep the EXISTING monitor alive until the
    // entire response body has arrived, not just until headers are returned.
-   const raw=await response.text();
+   let raw;try{raw=await response.text();}catch(error){transportCode=transportFailureCode(error);transportPhase='BODY';throw error;}
+   // Persist the received envelope before any post-response policy can reject it.
+   // It is private diagnostic evidence, not an accepted SOURCE or calibration.
+   if(bounded){
+    if(Buffer.byteLength(raw,'utf8')>4*1024*1024)throw Error('BOUNDED_RESPONSE_CAPTURE_TOO_LARGE');
+    const dest=path.resolve(args.outDir);
+    if(fs.lstatSync(dest).isSymbolicLink()||!fs.statSync(dest).isDirectory())throw Error('BOUNDED_RESPONSE_CAPTURE_DIR_INVALID');
+    fs.writeFileSync(path.join(dest,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'),raw,{encoding:'utf8',flag:'wx',mode:0o600});
+   }
    clearInterval(pulse);
    // A sample already in flight must settle before accepting the body.
    // Otherwise a late lease/resource failure can be ignored at completion.
    if(pending)await pending;
    if(await projectLease.assertHeld()!==true)fault('PROJECT_LEASE_LOST');
    if(monitorFault||signal.aborted)throw Error('OWNED_MODEL_RESPONSE_INTERRUPTED');
+   if(bounded&&response.ok){
+    let value;try{value=JSON.parse(raw);}catch{}
+    boundedUsage=value===undefined?{status:'HOLD',reason:'INVALID_PROVIDER_JSON',allow:false,usageVerified:false}:boundedPolicy.assessResponseUsage(value);
+    fs.writeFileSync(path.join(args.outDir,'BOUNDED_RESPONSE_USAGE.json'),JSON.stringify({
+     schema:'r125-bounded-response-usage-v1',requestSha256:expectedRequest,
+     responseSha256:createHash('sha256').update(raw).digest('hex'),...boundedUsage
+    },null,2),{encoding:'utf8',flag:'wx',mode:0o600});
+    if(!boundedUsage.allow)throw Error('BOUNDED_ACTUAL_TOKEN_USAGE_UNVERIFIED');
+   }
    return {ok:response.ok,status:response.status,json:async()=>JSON.parse(raw)};
   }finally{
    clearInterval(pulse);
@@ -929,14 +1183,11 @@ export async function runR125ArchitecturePlanOwned(args,{
  let result;
  try{
   const run=await runner({...args,model:MODEL,endpoint:'http://127.0.0.1:11435/v1/chat/completions',
-   repairOnce:false},{fetcher:monitoredFetch,timeoutMs});
+   repairOnce:false,...(studio?{ownedSchema:true}:{})},{fetcher:monitoredFetch,timeoutMs});
   // The existing runner returns {report, outputDirectory}, not report itself.
   result=run?.report??run;
   if(studio&&(!run?.report||path.resolve(run.outputDirectory??'')!==path.resolve(args.outDir)))
    result=hold('OWNED_RUNNER_OUTPUT_DIRECTORY_MISMATCH');
-  if(revision&&(result?.revisionBasePlanSha256!==studioRequest.basePlanSha256||
-      result?.revisionDiagnosisSha256!==studioRequest.sourceDiagnosisSha256))
-   result=hold('OWNED_REVISION_PROVENANCE_MISMATCH');
  }catch(error){
   result=hold('ARCHITECTURE_PLAN_RUN_FAILED',{reasonDetail:String(error?.message??error).slice(0,160)});
  }
@@ -948,12 +1199,13 @@ export async function runR125ArchitecturePlanOwned(args,{
     {method:'GET',redirect:'error',signal:AbortSignal.timeout(5000)});
    const body=response.ok?await response.json():null;
    unloadConfirmed=Array.isArray(body?.models)&&
-    !body.models.some(entry=>entry?.name===MODEL);
+    (bounded?body.models.length===0:!body.models.some(entry=>entry?.name===MODEL));
   }catch{}
  }
  let stop;
  try{stop=await service.stop(unloadConfirmed?'POST_COMPLETE_UNLOADED':'UNLOAD_UNCONFIRMED');}
  catch{stop=null;}
+ const failureDetails=bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stop?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stop?.providerStopReason),transportFailureCode:transportCode,transportFailurePhase:transportPhase,monitorStopReason,monitorFailureDetail,monitorFaultClass:safeMonitorFault(stop?.monitorFaultClass),monitorExitCode:Number.isSafeInteger(stop?.monitorExitCode)?stop.monitorExitCode:null,loadedModelObserved:loadedSeen}:{};
  if(studio&&posts===0)
   return hold(result?.reason??'NO_MODEL_POST',{
    modelPostCount:0,unloadConfirmed:false,ownedServiceStopConfirmed:stop?.ownerStopConfirmed===true,
@@ -964,11 +1216,11 @@ export async function runR125ArchitecturePlanOwned(args,{
    'MODEL_UNLOAD_UNCONFIRMED':'OWNED_SERVICE_STOP_UNCONFIRMED',{
     modelPostCount:posts,unloadConfirmed,ownedServiceStopConfirmed:stop?.ownerStopConfirmed===true,
     monitorStopConfirmed:stop?.monitorStopConfirmed===true,
-    sourceStatus:result?.status??null});
+    sourceStatus:result?.status??null,...failureDetails});
  }
  if(studio){
-  if(!loadedSeen)return hold('ACTUAL_LOADED_MODEL_NOT_OBSERVED',{modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,sourceStatus:result?.status??null});
-  return {...result,modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,loadedModelObserved:true};
+  if(!loadedSeen)return hold('ACTUAL_LOADED_MODEL_NOT_OBSERVED',{modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,sourceStatus:result?.status??null,...failureDetails});
+  return {...result,modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,loadedModelObserved:true,...failureDetails,...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceEvidenceSha256:boundedPolicy.evidenceSha256,responseFormatScope:boundedPolicy.evaluate(pre.observedResourcesMiB).responseFormatScope,boundedUsageStatus:boundedUsage?.status??null,actualTokenUsageVerified:boundedUsage?.usageVerified===true,resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false}:{})};
  }
  try{
   const raw=fs.readFileSync(path.join(args.outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8');
@@ -983,30 +1235,24 @@ export async function runR125ArchitecturePlanOwned(args,{
   ownedServiceStopConfirmed:true};
 }
 
-export function parseOwnedArgs(argv,{revision=false}={}){
+export function parseOwnedArgs(argv){
  const values={};
- if(revision?![8,10].includes(argv.length):argv.length!==6)
-  throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
- const allowed=['--model','--prompt','--out',...(revision?['--revise-plan','--revise-diagnosis']:[])];
+ if(argv.length!==6)throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR');
  for(let i=0;i<argv.length;i+=2){
-  if(!allowed.includes(argv[i])||Object.hasOwn(values,argv[i])||typeof argv[i+1]!=='string'||!argv[i+1].trim())
+  if(!['--model','--prompt','--out'].includes(argv[i])||values[argv[i]]||!argv[i+1])
    throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
   values[argv[i]]=argv[i+1];
  }
- if(!['--model','--prompt','--out',...(revision?['--revise-plan']:[])].every(k=>Object.hasOwn(values,k)))
-  throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
  if(values['--model']!==MODEL)throw Error('OWNED_ARCHPLAN_MODEL_NOT_APPROVED');
- return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out'],
-  ...(revision?{revisionPlanPath:path.resolve(values['--revise-plan']),
-   ...(values['--revise-diagnosis']?{revisionDiagnosisPath:path.resolve(values['--revise-diagnosis'])}:{})}:{})};
+ return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out']};
 }
 
 async function runOwnedCli(argv){
- const revision=argv[0]==='--studio-revision';
- const studio=argv[0]==='--studio-new'||revision;
+ const bounded=argv[0]==='--studio-new-bounded';
+ const studio=argv[0]==='--studio-new'||bounded;
  const requestSha256=studio?argv[1]:null;
  if(studio&&!SHA256_RE.test(requestSha256??''))throw Error('STUDIO_EXACT_REQUEST_SHA_REQUIRED');
- const args=parseOwnedArgs(studio?argv.slice(2):argv,{revision});
+ const args=parseOwnedArgs(studio?argv.slice(2):argv);
  const privateModule=process.env.MAB_V7_PRIVATE_HOST_MODULE;
  const expectedHead=process.env.MAB_HEAD;
  const pythonExe=process.env.MAB_PYTHON_EXE;
@@ -1027,12 +1273,13 @@ async function runOwnedCli(argv){
  if(actual===ROOT||actual.startsWith(ROOT+path.sep)||!fs.statSync(actual).isFile())
   throw Error('PRIVATE_MODULE_MUST_BE_EXTERNAL');
  const bindings=await import(pathToFileURL(actual).href);
- if(typeof bindings.calibratedResourceProbe!=='function'||
-    typeof bindings.verifyExactRequestApproval!=='function')
+ if(bounded&&(typeof bindings.loadStudioBoundedEvidence!=='function'||typeof bindings.verifyBoundedStudioRequestApproval!=='function'))
+  throw Error('BOUNDED_PRIVATE_BINDING_REQUIRED');
+ if(!bounded&&(typeof bindings.calibratedResourceProbe!=='function'||
+    typeof bindings.verifyExactRequestApproval!=='function'))
   throw Error('PRIVATE_CALIBRATION_AND_REQUEST_APPROVAL_REQUIRED');
  if(studio){
-  const prepare=revision?prepareR125StudioRevisionRequest:prepareR125StudioNewRequest;
-  const request=await prepare({...args,headSha:expectedHead});
+  const request=await prepareR125StudioNewRequest({...args,headSha:expectedHead});
   if(request.requestSha256!==requestSha256)throw Error('STUDIO_REQUEST_SHA_MISMATCH');
   args.outDir=path.resolve(args.outDir);ensurePrivateNewDirectory(args.outDir);
   // Thin binding to the ALREADY EXISTING cross-project operator lock.
@@ -1047,10 +1294,11 @@ async function runOwnedCli(argv){
     throw Error('PROJECT_MODEL_LOCK_NOT_ACQUIRED');
    controller=await createWindowsOwnedOllamaController({pythonExe,ollamaExe,expectedHead,repoRoot:ROOT});
    result=await runR125ArchitecturePlanOwned(args,{controller,studioRequest:request,projectLease:lease,
-    calibratedResourceProbe:bindings.calibratedResourceProbe,exactRequestApprovalVerifier:bindings.verifyExactRequestApproval});
+    calibratedResourceProbe:bindings.calibratedResourceProbe,exactRequestApprovalVerifier:bindings.verifyExactRequestApproval,
+    ...(bounded?{boundedStudio:{loadEvidence:bindings.loadStudioBoundedEvidence,verifyApproval:bindings.verifyBoundedStudioRequestApproval}}:{})});
   }catch(error){
    if(controller)try{await controller.stop('STUDIO_RUN_EXCEPTION');}catch{}
-   result=hold(String(error?.message??'STUDIO_RUN_EXCEPTION').slice(0,160));
+   result=hold(String(error?.message??'STUDIO_RUN_EXCEPTION').slice(0,160),ownedStartupSettlement(error));
   }finally{
    const localReleased=releaseLocal()===true;
    // The existing external operator must verify safe release. It must not
@@ -1070,15 +1318,14 @@ async function runOwnedCli(argv){
       shaText(fs.readFileSync(path.join(args.outDir,'REQUEST_ORIGINAL.txt'),'utf8'))!==request.briefSha256||
       !fs.statSync(path.join(args.outDir,'B143_SOURCE_REVIEW_ONLY.json')).isFile())
     throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
-   if(revision){
-    const base=readR125RevisionInputs({revisionPlanPath:path.join(args.outDir,'REVISION_BASE_PLAN.json'),
-     revisionDiagnosisPath:request.sourceDiagnosisSha256===null?null:path.join(args.outDir,'REVISION_BASE_SOURCE_DIAGNOSIS.json')});
-    if(base.revisionBaseSha256!==request.basePlanSha256||base.revisionDiagnosisSha256!==request.sourceDiagnosisSha256||
-       saved.revisionBasePlanSha256!==request.basePlanSha256||saved.revisionDiagnosisSha256!==request.sourceDiagnosisSha256)
-     throw Error('STUDIO_REVISION_ARTIFACT_MISMATCH');
-   }
   }catch{result={...result,sourceVerified:false,reason:'STUDIO_RUN_ARTIFACT_MISMATCH'};}
-  const receipt=summarizeR125StudioRun(request,result,args.outDir,released);
+  const receipt={...summarizeR125StudioRun(request,result,args.outDir,released),...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,resourceEvidenceSha256:result.resourceEvidenceSha256??null,responseFormatScope:result.responseFormatScope??null,boundedUsageStatus:result.boundedUsageStatus??null,actualTokenUsageVerified:result.actualTokenUsageVerified===true}:{})};
+  // The GUI consumes stdout and shows only the HOLD reason. Preserve the
+  // sanitized settlement receipt locally so the next attempt is informed.
+  if(bounded&&result.modelPostCount===1)try{
+   if(!fs.lstatSync(args.outDir).isSymbolicLink()&&fs.statSync(args.outDir).isDirectory())
+    fs.writeFileSync(path.join(args.outDir,'BOUNDED_OWNED_RESULT.json'),JSON.stringify(receipt,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
+  }catch{/* Never mask a completed SOURCE or its original failure. */}
   console.log(JSON.stringify(receipt));if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')process.exitCode=2;
   return;
  }
@@ -1142,7 +1389,7 @@ async function runOwnedCalibrationCli(argv){
    approvalVerifier:bindings.verifyCalibrationRequestApproval});
  }catch(error){
   result={...result,status:'HOLD',reason:String(error?.message??'CALIBRATION_EXCEPTION').slice(0,160),
-   resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false};
+   resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,...ownedStartupSettlement(error)};
   if(controller)try{await controller.stop('CALIBRATION_EXCEPTION');}catch{}
  }finally{
   const localReleased=releaseLocal()===true;
@@ -1172,7 +1419,12 @@ async function runOwnedCalibrationCli(argv){
   ownedServiceStopConfirmed:result.ownedServiceStopConfirmed,
   monitorStopConfirmed:result.monitorStopConfirmed,projectLockReleased:released,
   ownedTagsInitialTimeout:result.ownedTagsInitialTimeout===true,
-  ownedTagsReadOnlyRetrySucceeded:result.ownedTagsReadOnlyRetrySucceeded===true,worldWrites:0}));
+   ownedTagsInitialFailure:result.ownedTagsInitialFailure??null,
+  ownedTagsReadOnlyRetrySucceeded:result.ownedTagsReadOnlyRetrySucceeded===true,
+  calibrationHttpStatus:result.calibrationHttpStatus??null,
+  calibrationHttpElapsedMs:result.calibrationHttpElapsedMs??null,
+  calibrationHttpErrorClass:result.calibrationHttpErrorClass??null,
+  ownedProviderDiagnostics:result.ownedProviderDiagnostics??null,worldWrites:0}));
  if(result.status!=='CALIBRATION_PASS')process.exitCode=2;
 }
 
@@ -1180,16 +1432,14 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
  try{
   const argv=process.argv.slice(2);
   if(argv[0]==='--calibrate')await runOwnedCalibrationCli(argv.slice(1));
-  else if(['--prepare-studio-new','--prepare-studio-revision'].includes(argv[0])){
-   const revision=argv[0]==='--prepare-studio-revision';
-   const args=parseOwnedArgs(argv.slice(1),{revision});
-   const prepare=revision?prepareR125StudioRevisionRequest:prepareR125StudioNewRequest;
-   console.log(JSON.stringify(await prepare({...args,headSha:process.env.MAB_HEAD})));
+  else if(argv[0]==='--prepare-studio-new'){
+   const args=parseOwnedArgs(argv.slice(1));
+   console.log(JSON.stringify(await prepareR125StudioNewRequest({...args,headSha:process.env.MAB_HEAD})));
   }else await runOwnedCli(argv);
  }
  catch(error){
-  if(['--studio-new','--prepare-studio-new','--studio-revision','--prepare-studio-revision'].includes(process.argv[2]))
-   console.log(JSON.stringify({schema:'r125-studio-owned-result-v1',mode:process.argv[2].endsWith('-revision')?'revision':'new',status:'HOLD',
+  if(['--studio-new','--studio-new-bounded','--prepare-studio-new'].includes(process.argv[2]))
+   console.log(JSON.stringify({schema:'r125-studio-owned-result-v1',mode:'new',status:'HOLD',
     reason:String(error?.message??'R125_OWNED_ARCHPLAN_HOLD').slice(0,160),runPath:null,sourceVerified:false,
     modelPostCount:0,automaticRetries:0,worldContacts:0,worldWrites:0}));
   else console.error('R125_OWNED_ARCHPLAN_HOLD');
