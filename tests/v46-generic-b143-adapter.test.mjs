@@ -1,0 +1,58 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createB198GLocalModelAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
+import {compileDesign,verifyCompiled} from '../source/ai/b143-building-dsl.mjs';
+
+const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'orbital-ring',title:'Orbital ring',brief:'A freestanding orbital ring',bounds:{width:32,height:16,depth:32},elements:[{id:'ring',shape:'torus',mode:'add',material:'metal',center:[15,7,15],axis:'y',majorRadius:8,tubeRadius:2}],designOnly:true};
+const prompt='自立した未来的な環状構造物を設計してください';
+const request={mode:'creation',prompt};
+function setup(opts={}){
+ const calls=[];
+ const fetcher=async(url,init)=>{
+  calls.push({url,body:JSON.parse(init.body)});
+  return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({design,explanation:'A ring in space.',assumptions:[]})}}]})};
+ };
+ return {calls,generate:createB198GLocalModelAdapter({model:'test-local',fetcher,...opts})};
+}
+test('generic authoring sends category-neutral instructions and explicit per-axis caps; actual B143 compiles the fixture',async()=>{
+ const {calls,generate}=setup({designMode:'generic'});
+ const result=await generate({...request,boundsLimit:{width:40,height:20,depth:50}});
+ assert.equal(calls.length,1);
+ const messages=calls[0].body.messages;
+ const input=JSON.parse(messages[1].content);
+ assert.equal(input.creative_request,prompt);
+ assert.deepEqual(input.effectiveBoundsLimit,{width:40,height:20,depth:50});
+ assert.match(messages[0].content,/terrain, object, sculpture/);
+ assert.doesNotMatch(messages[0].content,/Original designs must be architectural/);
+ assert.deepEqual(result.design,design);
+ const scene=compileDesign(result.design);
+ assert.ok(scene.stats.voxels>0);
+ assert.ok(verifyCompiled(result.design,scene));
+ assert.equal(scene.worldContacts,0);
+});
+test('generic rejects model bounds exceeding user cap without retries',async()=>{
+ const {calls,generate}=setup({designMode:'generic'});
+ await assert.rejects(generate({...request,boundsLimit:{width:31,height:16,depth:32}}),/B143_BOUNDS_LIMIT_EXCEEDED/);
+ assert.equal(calls.length,1);
+});
+test('generic caps large requests to current compiler maxima',async()=>{
+ const {calls,generate}=setup({designMode:'generic'});
+ await generate({...request,boundsLimit:{width:200,height:100,depth:500}});
+ assert.deepEqual(JSON.parse(calls[0].body.messages[1].content).effectiveBoundsLimit,{width:128,height:96,depth:128});
+});
+test('invalid bounds stop before transport',async()=>{
+ const {calls,generate}=setup({designMode:'generic'});
+ for(const boundsLimit of [{width:7,height:16,depth:32},{width:32,height:16},{width:32,height:16,depth:32,other:8},{width:32,height:16,depth:32.5},null])
+  await assert.rejects(generate({...request,boundsLimit}),/INVALID_B143_BOUNDS_LIMIT/);
+ assert.equal(calls.length,0);
+});
+test('legacy architecture remains default and unchanged',async()=>{
+ const {calls,generate}=setup();
+ await generate(request);
+ assert.match(calls[0].body.messages[0].content,/Original designs must be architectural/);
+ assert.equal(JSON.parse(calls[0].body.messages[1].content).architectural_request,prompt);
+ assert.equal(Object.hasOwn(JSON.parse(calls[0].body.messages[1].content),'effectiveBoundsLimit'),false);
+});
+test('generic cannot be combined with legacy planned architecture source mode',()=>{
+ assert.throws(()=>setup({designMode:'generic',plannedSourceMode:true}),/INVALID_DESIGN_MODE/);
+});
