@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 import {createB198GLocalModelAdapter} from './b198g-local-model-adapter.mjs';
 import {compileDesign} from './b143-building-dsl.mjs';
 
@@ -35,4 +36,37 @@ export async function generateGenericReview({
   throw Error('V46_GENERIC_REVISION_ID_CHANGED');
  const scene=compileDesign(proposal.design);
  return {...proposal,scene};
+}
+
+
+/**
+ * Prepare exactly the same request as generateGenericReview, without model I/O.
+ * The owner can use the digest to bind a user action to the request it dispatches.
+ * This is not an approval or a reservation and never grants access to a model.
+ */
+export async function prepareGenericReviewRequest(options={}, {onWireBody=null}={}){
+ if(onWireBody!==null&&typeof onWireBody!=='function')
+  throw Error('V46_GENERIC_WIRE_CALLBACK_INVALID');
+ let captured=null;
+ const stop=new Error('V46_GENERIC_PREPARE_CAPTURED');
+ try{
+  await generateGenericReview({
+   ...options,fetcher:async(url,init)=>{
+    if(captured!==null||init.method!=='POST'||init.redirect!=='error'||
+       typeof init.body!=='string')throw Error('V46_GENERIC_PREPARE_BOUNDARY');
+    captured={endpoint:url,body:init.body};
+    throw stop;
+   }
+  });
+  throw Error('V46_GENERIC_PREPARE_UNEXPECTED_SUCCESS');
+ }catch(error){if(error!==stop||captured===null)throw error;}
+ const payload=JSON.parse(captured.body);
+ const input=JSON.parse(payload.messages[1].content);
+ if(onWireBody)await onWireBody(captured.body);
+ return {schema:'mab-generic-review-request-v1',mode:input.mode,
+  model:payload.model,endpoint:captured.endpoint,
+  effectiveBoundsLimit:input.effectiveBoundsLimit,
+  maxOutputTokens:payload.max_tokens??null,
+  requestSha256:createHash('sha256').update(captured.body).digest('hex'),
+  modelPostCount:0};
 }
