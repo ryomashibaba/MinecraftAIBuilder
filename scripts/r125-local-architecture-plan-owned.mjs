@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawn,execFileSync} from 'node:child_process';
+import {spawn,spawnSync,execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
 import {randomBytes,createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -121,7 +121,7 @@ export function ownedStartupSettlement(error){
 
 /** Start only a fresh owned server on 127.0.0.1:11435 and a separate sensor. */
 export async function createWindowsOwnedOllamaController({
- pythonExe,ollamaExe,expectedHead,expectedBranch=BRANCH,repoRoot=ROOT,now=()=>Date.now(),
+ pythonExe,ollamaExe,expectedHead,expectedBranch=BRANCH,repoRoot=ROOT,now=()=>Date.now(),providerDiagnosticPath=null,
  spawnProcess=spawn
 }={}){
  if(process.platform!=='win32'||!path.isAbsolute(pythonExe??'')||
@@ -136,6 +136,13 @@ export async function createWindowsOwnedOllamaController({
   throw Error('PINNED_CLEAN_RESEARCH_HEAD_REQUIRED');
  if(!fs.statSync(pythonExe).isFile()||!fs.statSync(ollamaExe).isFile())
   throw Error('DIRECT_EXECUTABLE_REQUIRED');
+ if(providerDiagnosticPath!==null){
+  const privateModule=process.env.MAB_V7_PRIVATE_HOST_MODULE;
+  if(!path.isAbsolute(privateModule??'')||!path.isAbsolute(providerDiagnosticPath)||
+     path.dirname(path.resolve(providerDiagnosticPath))!==path.dirname(fs.realpathSync(privateModule))||
+     !/^PROVIDER_DIAGNOSTIC_[a-f0-9]{64}\.json$/.test(path.basename(providerDiagnosticPath))||
+     fs.existsSync(providerDiagnosticPath))throw Error('PRIVATE_PROVIDER_DIAGNOSTIC_PATH_INVALID');
+ }
  const ollamaExecutableSha256=createHash('sha256').update(fs.readFileSync(ollamaExe)).digest('hex');
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mab-r125-owned-'));
  const nonce=randomBytes(16).toString('hex');
@@ -256,7 +263,9 @@ export async function createWindowsOwnedOllamaController({
   ownerLaunchAttempted=true;
   owner=spawnProcess(pythonExe,[OWNER,'--serve-ollama',ollamaExe,dir,nonce,
    String(monitor.pid)],
-   {cwd:ROOT,windowsHide:true,stdio:['pipe','pipe','ignore']});
+   {cwd:ROOT,windowsHide:true,stdio:['pipe','pipe','ignore'],
+    ...(providerDiagnosticPath?{env:{...process.env,
+     MAB_R125_PROVIDER_DIAGNOSTIC_PATH:path.resolve(providerDiagnosticPath)}}:{})});
   owner.on('error',()=>{/* no verified start; existing bounded handshake fails closed */});
   lines=createInterface({input:owner.stdout,crlfDelay:Infinity});
   lines.on('line',pushLine);
@@ -1296,6 +1305,62 @@ export function parseOwnedArgs(argv){
  return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out']};
 }
 
+const GENERIC_SHARED_LOCKS=['.strata-desktop-active.lock','.strata-pilot-active.lock','.strata-tps-ollama-active.lock'];
+function captureGenericLeaseRecord(request,privateModule){
+ const root=path.resolve(process.env.LOCALAPPDATA??'','StrataP','runs');
+ if(!path.isAbsolute(root)||fs.realpathSync(root)!==root)throw Error('GENERIC_RECOVERY_LOCK_ROOT_INVALID');
+ let records=[],expectedRaw=null,owner=null,runId=null;
+ for(const name of GENERIC_SHARED_LOCKS){
+  const file=path.join(root,name),st=fs.lstatSync(file),real=fs.realpathSync(file);
+  if(st.isSymbolicLink()||!st.isFile()||real!==file)throw Error('GENERIC_RECOVERY_LOCK_MARKER_INVALID');
+  const raw=fs.readFileSync(file),body=JSON.parse(raw.toString('utf8'));
+  if(Object.keys(body).sort().join(',')!=='kind,owner,run_id'||body.kind!=='strata-native'||
+     !Array.isArray(body.owner)||body.owner.length!==2||!Number.isSafeInteger(body.owner[0])||
+     typeof body.owner[1]!=='string'||!/^\d{8}T\d{6}Z-[a-f0-9]{8}$/.test(body.run_id))
+   throw Error('GENERIC_RECOVERY_LOCK_IDENTITY_INVALID');
+  if(owner===null){owner=body.owner;runId=body.run_id;expectedRaw=raw;}
+  if(body.owner[0]!==owner[0]||body.owner[1]!==owner[1]||body.run_id!==runId||!raw.equals(expectedRaw))
+   throw Error('GENERIC_RECOVERY_LOCK_SET_MISMATCH');
+  const stamp=Date.parse(`${runId.slice(0,4)}-${runId.slice(4,6)}-${runId.slice(6,8)}T${runId.slice(9,11)}:${runId.slice(11,13)}:${runId.slice(13,15)}Z`);
+  if(!Number.isFinite(stamp)||Math.abs(st.birthtimeMs-stamp)>1500||Math.abs(st.mtimeMs-st.birthtimeMs)>20)
+   throw Error('GENERIC_RECOVERY_LOCK_CREATION_MISMATCH');
+  const big=fs.statSync(file,{bigint:true});
+  records.push({name,device:big.dev.toString(),fileId:big.ino.toString(),rawBase64:raw.toString('base64'),
+   sha256:shaText(raw),createdAtEpochMs:Math.round(st.birthtimeMs)});
+ }
+ const recordPath=path.join(path.dirname(fs.realpathSync(privateModule)),`GENERIC_B143_RECOVERY_${request.requestSha256}.json`);
+ const ownerPath=path.join(path.dirname(fs.realpathSync(privateModule)),`GENERIC_B143_OWNER_${request.requestSha256}.json`);
+ if(fs.existsSync(recordPath)||fs.existsSync(ownerPath))throw Error('GENERIC_RECOVERY_RECORD_ALREADY_EXISTS');
+ const record={schema:'mab-v46-generic-abnormal-recovery-v1',state:'LEASE_ACTIVE',headSha:request.headSha,
+  requestSha256:request.requestSha256,briefSha256:request.briefSha256,model:request.model,
+  endpoint:request.endpoint,outDir:request.outDir,runId,ownerPid:owner[0],ownerBirthFiletime:owner[1],markers:records};
+ fs.writeFileSync(recordPath,JSON.stringify(record,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
+ return {recordPath,ownerPath,runId,ownerPid:owner[0],ownerBirthFiletime:owner[1]};
+}
+function captureGenericOwnedProcessIdentity({pythonExe,sharedLockRepo,request,controller,recoveryRecordPath,ownerPath}){
+ const pids=[controller.servicePid,controller.supervisorPid,controller.monitorPid];
+ if(pids.some(pid=>!Number.isSafeInteger(pid)||pid<=0)||controller.port!==PORT||
+    controller.killOnCloseJob!==true||controller.monitorId?.length!==32)
+  throw Error('GENERIC_RECOVERY_OWNED_PROCESS_IDENTITY_INVALID');
+ const code=['import json,sys','sys.path.insert(0,sys.argv[1])',
+  'from research import p_owned_queue_native_owner as n','out=[]',
+  'for raw in sys.argv[2:]:',' pid=int(raw)',' state,birth=n._windows_process_identity_state(pid)',
+  ' if state!="RUNNING" or not birth: raise RuntimeError("GENERIC_RECOVERY_PROCESS_NOT_LIVE")',
+  ' out.append({"pid":pid,"birthFiletime":str(birth)})','print(json.dumps(out))'].join('\n');
+ const child=spawnSync(pythonExe,['-I','-c',code,sharedLockRepo,...pids.map(String)],{
+  env:{...process.env},encoding:'utf8',timeout:8000,windowsHide:true,maxBuffer:65536});
+ if(child.error||child.status!==0)throw Error('GENERIC_RECOVERY_PROCESS_IDENTITY_UNAVAILABLE');
+ const identities=JSON.parse(String(child.stdout??'').trim());
+ if(!Array.isArray(identities)||identities.length!==3||identities.some((item,i)=>item.pid!==pids[i]))
+  throw Error('GENERIC_RECOVERY_PROCESS_IDENTITY_INVALID');
+ const ownerState={schema:'mab-v46-generic-owned-process-state-v1',headSha:request.headSha,
+  requestSha256:request.requestSha256,runId:JSON.parse(fs.readFileSync(recoveryRecordPath,'utf8')).runId,
+  service:{...identities[0],port:controller.port,killOnCloseJob:controller.killOnCloseJob},
+  supervisor:identities[1],monitor:{...identities[2],monitorId:controller.monitorId}};
+ fs.writeFileSync(ownerPath,JSON.stringify(ownerState,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
+ return ownerState;
+}
+
 async function runOwnedCli(argv){
  const generic=argv[0]==='--generic-review';
  const bounded=argv[0]==='--studio-new-bounded'||generic;
@@ -1339,14 +1404,20 @@ async function runOwnedCli(argv){
   // No new lease store/monitor; no GET-only substitute. Absent binding HOLD.
   if(typeof bindings.acquireProjectModelLock!=='function')
    throw Error('EXISTING_PROJECT_MODEL_LOCK_BINDING_REQUIRED');
-  let lease=null,controller=null,result=hold('STUDIO_NOT_STARTED'),released=false;
+  let lease=null,controller=null,result=hold('STUDIO_NOT_STARTED'),released=false,recovery=null;
   const releaseLocal=acquireLocalTrialLock();
   try{
    lease=await bindings.acquireProjectModelLock(request);
    if(typeof lease?.assertHeld!=='function'||typeof lease?.release!=='function'||await lease.assertHeld()!==true)
     throw Error('PROJECT_MODEL_LOCK_NOT_ACQUIRED');
+   if(generic)recovery=captureGenericLeaseRecord(request,actual);
+   const providerDiagnosticPath=generic?path.join(path.dirname(actual),
+    `PROVIDER_DIAGNOSTIC_${request.requestSha256}.json`):null;
    controller=await createWindowsOwnedOllamaController({pythonExe,ollamaExe,expectedHead,
-    ...(generic?{expectedBranch:branch}:{}),repoRoot:ROOT});
+    ...(generic?{expectedBranch:branch,providerDiagnosticPath}:{}),repoRoot:ROOT});
+   if(generic)captureGenericOwnedProcessIdentity({pythonExe,
+    sharedLockRepo:path.resolve(process.env.MAB_SHAREDLOCK_REPO??path.join(process.env.LOCALAPPDATA,'StrataP','SharedLocks-77214370')),
+    request,controller,recoveryRecordPath:recovery.recordPath,ownerPath:recovery.ownerPath});
    result=await runR125ArchitecturePlanOwned(args,{controller,studioRequest:request,projectLease:lease,
     calibratedResourceProbe:bindings.calibratedResourceProbe,exactRequestApprovalVerifier:bindings.verifyExactRequestApproval,
     ...(bounded?{boundedStudio:{loadEvidence:bindings.loadStudioBoundedEvidence,verifyApproval:bindings.verifyBoundedStudioRequestApproval}}:{})});
@@ -1363,6 +1434,20 @@ async function runOwnedCli(argv){
      ownedServiceStopConfirmed:result.ownedServiceStopConfirmed===true,
      monitorStopConfirmed:result.monitorStopConfirmed===true})===true&&localReleased;
    }catch{}
+   if(recovery)try{
+    const saved=readJson(recovery.recordPath,100000);
+    if(saved.schema==='mab-v46-generic-abnormal-recovery-v1'&&saved.requestSha256===request.requestSha256){
+     saved.state=released?'RELEASED':'ABNORMAL_PENDING';
+     saved.settlement={modelPostCount:result.modelPostCount??0,
+      unloadConfirmed:result.unloadConfirmed===true,
+      ownedServiceStopConfirmed:result.ownedServiceStopConfirmed===true,
+      monitorStopConfirmed:result.monitorStopConfirmed===true,
+      projectLockReleased:released};
+     const temp=`${recovery.recordPath}.${process.pid}.tmp`;
+     fs.writeFileSync(temp,JSON.stringify(saved,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
+     fs.renameSync(temp,recovery.recordPath);
+    }
+   }catch{/* Recovery evidence remains conservative if settlement writing fails. */}
   }
   // Confirm the actual completed runner artifact, not a fabricated receipt.
   if(result.sourceVerified===true)try{

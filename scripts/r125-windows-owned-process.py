@@ -156,6 +156,36 @@ class OwnedProviderDiagnostics:
         self.chunks = 0
         self.complete = False
         self.thread = None
+        self.target = os.environ.get('MAB_R125_PROVIDER_DIAGNOSTIC_PATH')
+        self.service_pid = None
+
+    def persist(self):
+        target = self.target
+        if (not target or not Path(target).is_absolute() or
+                not re.fullmatch(r'PROVIDER_DIAGNOSTIC_[0-9a-f]{64}\.json', Path(target).name)):
+            return
+        payload = {'schema': 'mab-r125-owned-provider-diagnostics-v1',
+                   'ownerPid': os.getpid(), 'servicePid': self.service_pid,
+                   'capturedAtUtc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+                   'diagnostics': {'classes': sorted(name for name, _ in self.patterns if name in self.found),
+                                   'chunks': self.chunks, 'complete': self.complete}}
+        temp = None
+        try:
+            with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='\n',
+                    dir=str(Path(target).parent), prefix='.provider-diagnostic-',
+                    suffix='.tmp', delete=False) as stream:
+                temp = stream.name
+                json.dump(payload, stream, ensure_ascii=False, separators=(',', ':'))
+                stream.write('\n')
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp, target)
+        except OSError:
+            if temp:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
 
     def consume(self, fd):
         # Bounded line fragments; keep draining to avoid pipe backpressure.
@@ -171,6 +201,8 @@ class OwnedProviderDiagnostics:
                     for name, pattern in self.patterns:
                         if re.search(pattern, line, re.IGNORECASE):
                             self.found.add(name)
+                    if self.chunks == 1 or self.chunks % 8 == 0:
+                        self.persist()
         except OSError:
             pass
 
@@ -475,6 +507,9 @@ def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
             close_handle(monitor_handle)
         # Emitted only after confirmed Job close, including exception paths.
         if pid is not None:
+            diagnostics.service_pid = pid
+            diagnostics.summary()
+            diagnostics.persist()
             print(json.dumps({'status': 'OWNED_OLLAMA_STOPPED', 'pid': pid,
                               'port': 11435, 'jobClosed': True,
                               'stopReason': stop_reason,
