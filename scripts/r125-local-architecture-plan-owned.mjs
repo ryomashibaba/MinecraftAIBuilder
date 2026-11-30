@@ -14,6 +14,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory} from './r125-local-architecture-plan-run.mjs';
 import {createR125ArchitecturePlanLocalAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
 import {generateGenericReview,prepareGenericReviewRequest} from '../source/ai/v46-generic-review.mjs';
+import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
 import {checkExactHeadCi} from './r125-v4j-safe-ci-gate.mjs';
 import {createStudioBoundedPolicy} from './r125-studio-bounded-policy.mjs';
 
@@ -811,10 +812,12 @@ export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {on
   maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
 }
 /** Offline generic request using the same owned endpoint/model/settings. */
-export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit,outDir}={}, {onWireBody=null}={}){
+export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit,outDir,previousDesign=null}={}, {onWireBody=null}={}){
  if(model!==MODEL||!HEAD_RE.test(headSha??''))throw Error('GENERIC_OWNED_REQUEST_INVALID');
- const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS},{onWireBody});
+ const previous=previousDesign===null?null:compileDesign(previousDesign);
+ const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,previousDesign,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS},{onWireBody});
  return {...request,purpose:'GENERIC_B143_REVIEW',headSha,briefSha256:shaText(prompt),
+  ...(previous?{previousSourceSha256:previous.sourceSha256,previousGeometrySha256:previous.geometrySha256}:{}),
   ...(outDir?{outDir:path.resolve(outDir)}:{})};
 }
 /** One generic review artifact set, saved only in a new external directory.
@@ -826,12 +829,15 @@ async function runOwnedGenericReview(args,{fetcher,timeoutMs}){
  fs.mkdirSync(outDir,{mode:0o700});
  const write=(name,value)=>fs.writeFileSync(path.join(outDir,name),value,{encoding:'utf8',flag:'wx',mode:0o600});
  write('REQUEST_ORIGINAL.txt',args.prompt);
+ const previous=args.previousDesign==null?null:compileDesign(args.previousDesign);
+ if(previous)write('PREVIOUS_SOURCE.json',JSON.stringify(args.previousDesign,null,2));
  const proposal=await generateGenericReview({model:args.model,prompt:args.prompt,
-  boundsLimit:args.boundsLimit,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher,
+  boundsLimit:args.boundsLimit,previousDesign:args.previousDesign??null,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher,
   onRawModelResponse:raw=>write('MODEL_RESPONSE_ORIGINAL.txt',raw)});
  write('B143_SOURCE_REVIEW_ONLY.json',JSON.stringify(proposal.design,null,2));
  const report={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',
   sourceVerified:true,model:args.model,requestSha256:shaText(args.prompt),
+  ...(previous?{generationMode:'revision',previousSourceSha256:previous.sourceSha256,previousGeometrySha256:previous.geometrySha256}:{}),
   sourceSha256:proposal.scene.sourceSha256,geometrySha256:proposal.scene.geometrySha256,
   voxels:proposal.scene.stats.voxels,worldContacts:0,worldWrites:0,constructionApproved:false,
   executionAllowed:false,artStatus:'NOT_REVIEWED',BuildPlan:{operations:[]}};
@@ -846,12 +852,14 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   result.loadedModelObserved===true&&lockReleased===true;
  const ready=settled&&result.sourceVerified===true&&
   result.requestSha256===request.briefSha256&&result.model===request.model&&
+  (request.mode!=='revision'||(result.generationMode==='revision'&&result.previousSourceSha256===request.previousSourceSha256&&result.previousGeometrySha256===request.previousGeometrySha256))&&
   SHA256_RE.test(result.sourceSha256??'')&&SHA256_RE.test(result.geometrySha256??'');
- return {schema:'r125-studio-owned-result-v1',mode:request.schema==='mab-generic-review-request-v1'?'generic-review':'new',
+ return {schema:'r125-studio-owned-result-v1',mode:request.schema==='mab-generic-review-request-v1'?(request.mode==='revision'?'generic-revision':'generic-review'):'new',
   status:ready?'SOURCE_READY_REVIEW_ONLY':result?.reason==='MONITOR_INTERRUPTED'?'INTERRUPTED':'HOLD',
   reason:ready?null:result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
   headSha:request.headSha,model:request.model,modelDigest:MODEL_DIGEST,
   briefSha256:request.briefSha256,requestSha256:request.requestSha256,
+  ...(request.mode==='revision'?{previousSourceSha256:request.previousSourceSha256,previousGeometrySha256:request.previousGeometrySha256}:{}),
   runPath:ready?runPath:null,sourceVerified:ready,
   sourceSha256:ready?result.sourceSha256:null,geometrySha256:ready?result.geometrySha256:null,
   modelPostCount:result?.modelPostCount??0,automaticRetries:0,
@@ -893,10 +901,10 @@ export async function runR125ArchitecturePlanOwned(args,{
   let valid=false;
   try{
    const prepare=generic?prepareOwnedGenericReviewRequest:prepareR125StudioNewRequest;
-   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,...(generic?{boundsLimit:args.boundsLimit,outDir:args.outDir}:{})},
+   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,...(generic?{boundsLimit:args.boundsLimit,outDir:args.outDir,previousDesign:args.previousDesign}:{})},
     {onWireBody:body=>{studioWireBody=body;}});
    valid=JSON.stringify(prepared)===JSON.stringify(studioRequest)&&
-    Object.keys(args).every(k=>(generic?['model','prompt','outDir','boundsLimit']:['model','prompt','outDir']).includes(k))&&
+    Object.keys(args).every(k=>(generic?['model','prompt','outDir','boundsLimit','previousDesign']:['model','prompt','outDir']).includes(k))&&
     typeof projectLease?.assertHeld==='function'&&await projectLease.assertHeld()===true;
   }catch{}
   if(!valid){
@@ -967,7 +975,7 @@ export async function runR125ArchitecturePlanOwned(args,{
   if(bounded||!calibratedResourceProbe)return sensor;
   const calibrated=await calibratedResourceProbe({sensor,service,phase,model:MODEL,
    headSha:service.headSha,...(studio?{architectureRequestSha256:expectedRequest,
-    wireBody:studioWireBody,mode:generic?'creation':'new',...(generic?{purpose:'GENERIC_B143_REVIEW',responseFormat}: {})}: {})});
+    wireBody:studioWireBody,mode:generic?studioRequest.mode:'new',...(generic?{purpose:'GENERIC_B143_REVIEW',responseFormat}: {})}: {})});
   if(!calibratedClearance(calibrated,service,now(),calibrationRequestSha,studio,calibrationFormat))return sensor;
   return calibrated;
  };
@@ -1076,7 +1084,7 @@ export async function runR125ArchitecturePlanOwned(args,{
     approved=await verifier({requestSha256,model:MODEL,
        headSha:service.headSha,endpoint:url,maxPosts:1,automaticRetries:0,
        purpose:generic?'GENERIC_B143_REVIEW':bounded?'ARCHITECTURE_PLAN_BOUNDED_TRIAL':'ARCHITECTURE_PLAN',...(studio?{briefSha256:studioRequest.briefSha256,outDir:args.outDir,
-        mode:generic?'creation':'new',wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat,...(generic?{effectiveBoundsLimit:studioRequest.effectiveBoundsLimit}:{}),
+        mode:generic?studioRequest.mode:'new',wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat,...(generic?{effectiveBoundsLimit:studioRequest.effectiveBoundsLimit}:{}),
          ollamaExecutableSha256:service.ollamaExecutableSha256}:{}),contextLength:CONTEXT_LENGTH,
        maxOutputTokens:MAX_OUTPUT_TOKENS,
        ...(bounded?{resourceEvidenceSha256:boundedPolicy.evidenceSha256,
@@ -1295,9 +1303,9 @@ export async function runR125ArchitecturePlanOwned(args,{
 
 export function parseOwnedArgs(argv,{generic=false}={}){
  const values={};
- if(argv.length!==6&&!(generic&&argv.length===8))
-  throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR [--bounds X,Y,Z (generic only)]');
- const allowed=['--model','--prompt','--out',...(generic?['--bounds']:[])];
+ if(argv.length!==6&&!(generic&&[8,10].includes(argv.length)))
+  throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR [--bounds X,Y,Z] [--previous-source FILE] (generic only)');
+ const allowed=['--model','--prompt','--out',...(generic?['--bounds','--previous-source']:[])];
  for(let i=0;i<argv.length;i+=2){
   if(!allowed.includes(argv[i])||Object.hasOwn(values,argv[i])||!argv[i+1])
    throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
@@ -1315,8 +1323,22 @@ export function parseOwnedArgs(argv,{generic=false}={}){
    throw Error('GENERIC_BOUNDS_XYZ_INVALID');
   boundsLimit={width,height,depth};
  }
+ let previousDesign;
+ if(Object.hasOwn(values,'--previous-source')){
+  const filename=path.resolve(values['--previous-source']);
+  const stat=fs.lstatSync(filename);
+  if(stat.isSymbolicLink()||!stat.isFile()||stat.size>1024*1024)throw Error('GENERIC_PREVIOUS_SOURCE_INVALID');
+  const fd=fs.openSync(filename,'r');
+  try{
+   const buffer=Buffer.alloc(1024*1024+1);
+   const length=fs.readSync(fd,buffer,0,buffer.length,0);
+   if(length===buffer.length)throw Error('GENERIC_PREVIOUS_SOURCE_TOO_LARGE');
+   previousDesign=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(buffer.subarray(0,length)));
+   compileDesign(previousDesign);
+  }finally{fs.closeSync(fd);}
+ }
  return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out'],
-  ...(boundsLimit?{boundsLimit}:{})};
+  ...(boundsLimit?{boundsLimit}:{}),...(previousDesign?{previousDesign}:{})};
 }
 
 const GENERIC_SHARED_LOCKS=['.strata-desktop-active.lock','.strata-pilot-active.lock','.strata-tps-ollama-active.lock'];
