@@ -884,7 +884,7 @@ export async function runR125ArchitecturePlanOwned(args,{
   let valid=false;
   try{
    const prepare=generic?prepareOwnedGenericReviewRequest:prepareR125StudioNewRequest;
-   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,...(generic?{boundsLimit:args.boundsLimit}:{})},
+   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,...(generic?{boundsLimit:args.boundsLimit,outDir:args.outDir}:{})},
     {onWireBody:body=>{studioWireBody=body;}});
    valid=JSON.stringify(prepared)===JSON.stringify(studioRequest)&&
     Object.keys(args).every(k=>(generic?['model','prompt','outDir','boundsLimit']:['model','prompt','outDir']).includes(k))&&

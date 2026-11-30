@@ -181,8 +181,8 @@ test('owned generic lifecycle approves, monitors one POST, compiles, saves and s
  const prompt='Create a freestanding stone sculpture with a square base.';
  const headSha='a'.repeat(40),model='qwen3:14b',digest='bdbd181c33f2ed1b31c972991882db3cf4d192569092138a7d29e973cd9debe8';
  const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'square-sculpture',title:'Square sculpture',brief:'A square stone sculpture.',bounds:{width:8,height:8,depth:8},elements:[{id:'base',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[8,1,8]}],designOnly:true};
- const request=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:32,height:20,depth:32}});
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-v46-owned-generic-')),outDir=path.join(root,'run');
+ const request=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:32,height:20,depth:32},outDir});
  let seq=0,posts=0,approvals=0,stops=0,loaded=false,observedResolve;
  const observed=new Promise(resolve=>{observedResolve=resolve;});
  const controller={headSha,port:11435,servicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),killOnCloseJob:true,configuredContextLength:16384,ollamaExecutableSha256:'d'.repeat(64),configuredParallelRequests:1,configuredMaxLoadedModels:1,configuredKeepAliveSeconds:0,cloudDisabled:true,configuredFlashAttention:false,configuredKvCacheType:'f16',configuredGpuOverheadBytes:0,configuredScheduleSpread:false,configuredMaxQueue:1,
