@@ -242,3 +242,55 @@ test('owned CLI forwards XYZ for generic only and rejects malformed or duplicate
  assert.throws(()=>parseOwnedArgs([...base,'--out','another'],{generic:true}));
  assert.deepEqual(parseOwnedArgs(base),{model:'qwen3:14b',prompt,outDir:'private-run'});
 });
+
+
+test('owned revision preparation includes the actual prior SOURCE and different request digest',async()=>{
+ const {prepareOwnedGenericReviewRequest}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const opts={model:'qwen3:14b',prompt:'Add an asymmetric stone arch above the ring.',headSha:'a'.repeat(40),boundsLimit:{width:40,height:24,depth:40}};
+ let wire;
+ const request=await prepareOwnedGenericReviewRequest({...opts,previousDesign:design},{onWireBody:value=>{wire=value;}});
+ const before=compileDesign(design);
+ assert.equal(request.mode,'revision');
+ assert.equal(request.previousSourceSha256,before.sourceSha256);
+ assert.equal(request.previousGeometrySha256,before.geometrySha256);
+ assert.equal(request.modelPostCount,0);
+ assert.deepEqual(JSON.parse(JSON.parse(wire).messages[1].content).previousDesign,design);
+ assert.notEqual(request.requestSha256,(await prepareOwnedGenericReviewRequest(opts)).requestSha256);
+ const changed=await prepareOwnedGenericReviewRequest({...opts,previousDesign:{...design,title:'Different title'}});
+ assert.notEqual(request.requestSha256,changed.requestSha256);
+ await assert.rejects(prepareOwnedGenericReviewRequest({...opts,previousDesign:{}}));
+});
+
+test('owned revision CLI reads the source only for the generic runner',async()=>{
+ const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
+ const {parseOwnedArgs}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-revision-source-'));
+ try{
+  const file=path.join(root,'previous.json');
+  fs.writeFileSync(file,JSON.stringify(design));
+  const args=['--model','qwen3:14b','--prompt',prompt,'--out',path.join(root,'result'),'--bounds','40,24,40','--previous-source',file];
+  assert.deepEqual(parseOwnedArgs(args,{generic:true}).previousDesign,design);
+  assert.throws(()=>parseOwnedArgs(args));
+  fs.writeFileSync(file,'{}');
+  assert.throws(()=>parseOwnedArgs(args,{generic:true}));
+  fs.writeFileSync(file,Buffer.alloc(1024*1024+1));
+  assert.throws(()=>parseOwnedArgs(args,{generic:true}),/GENERIC_PREVIOUS_SOURCE_INVALID/);
+  assert.equal(fs.existsSync(path.join(root,'result')),false);
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('generic revision receipts cannot be accepted as new generation and require original source identity',async()=>{
+ const {prepareOwnedGenericReviewRequest,summarizeR125StudioRun}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const request=await prepareOwnedGenericReviewRequest({model:'qwen3:14b',prompt,headSha:'a'.repeat(40),previousDesign:design});
+ const result={sourceVerified:true,model:request.model,requestSha256:request.briefSha256,
+  generationMode:'revision',previousSourceSha256:request.previousSourceSha256,
+  previousGeometrySha256:request.previousGeometrySha256,sourceSha256:'b'.repeat(64),
+  geometrySha256:'c'.repeat(64),modelPostCount:1,unloadConfirmed:true,
+  ownedServiceStopConfirmed:true,monitorStopConfirmed:true,loadedModelObserved:true};
+ const receipt=summarizeR125StudioRun(request,result,'private-run',true);
+ assert.equal(receipt.mode,'generic-revision');
+ assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');
+ assert.equal(receipt.previousSourceSha256,request.previousSourceSha256);
+ assert.equal(summarizeR125StudioRun(request,{...result,previousSourceSha256:'d'.repeat(64)},'private-run',true).status,'HOLD');
+ assert.equal(summarizeR125StudioRun(request,result,'private-run',false).status,'HOLD');
+});
