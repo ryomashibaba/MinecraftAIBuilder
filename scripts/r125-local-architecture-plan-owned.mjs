@@ -1056,23 +1056,34 @@ export async function runR125ArchitecturePlanOwned(args,{
    let outgoing;
    try{outgoing=JSON.parse(String(init.body??''));}catch{outgoing=null;}
    const verifier=bounded?boundedStudio.verifyApproval:exactRequestApprovalVerifier;
-   if(typeof verifier!=='function'||
-      requestSha256!==expectedRequest||
-      outgoing?.model!==MODEL||outgoing?.max_tokens!==MAX_OUTPUT_TOKENS||
-     await verifier({requestSha256,model:MODEL,
+   const budget=bounded?boundedPolicy.evaluate(pre.observedResourcesMiB):null;
+   const inputTokens=generic&&bounded?boundedPolicy.inputUpperBound:undefined;
+   if(generic&&bounded&&(!Number.isSafeInteger(inputTokens)||inputTokens<=0||inputTokens>CONTEXT_LENGTH-MAX_OUTPUT_TOKENS))
+    throw Error('GENERIC_INPUT_TOKEN_BOUND_INVALID');
+   const validRequest=typeof verifier==='function'&&requestSha256===expectedRequest&&
+      outgoing?.model===MODEL&&outgoing?.max_tokens===MAX_OUTPUT_TOKENS;
+   let approved=false;
+   if(validRequest)try{
+    approved=await verifier({requestSha256,model:MODEL,
        headSha:service.headSha,endpoint:url,maxPosts:1,automaticRetries:0,
        purpose:generic?'GENERIC_B143_REVIEW':bounded?'ARCHITECTURE_PLAN_BOUNDED_TRIAL':'ARCHITECTURE_PLAN',...(studio?{briefSha256:studioRequest.briefSha256,outDir:args.outDir,
         mode:generic?'creation':'new',wireBody:studioWireBody,modelDigest:MODEL_DIGEST,responseFormat,...(generic?{effectiveBoundsLimit:studioRequest.effectiveBoundsLimit}:{}),
          ollamaExecutableSha256:service.ollamaExecutableSha256}:{}),contextLength:CONTEXT_LENGTH,
        maxOutputTokens:MAX_OUTPUT_TOKENS,
        ...(bounded?{resourceEvidenceSha256:boundedPolicy.evidenceSha256,
-        resourceBudgetMiB:boundedPolicy.evaluate(pre.observedResourcesMiB).requiredMiB,
-        responseFormatScope:boundedPolicy.evaluate(pre.observedResourcesMiB).responseFormatScope,
-        resourceReserveMiB:boundedPolicy.evaluate(pre.observedResourcesMiB).reserveMiB,
-        inferenceMemoryPeakCalibrated:false}:{calibrationProofSha256:pre.calibrationProofSha256})})!==true){
-   await service.stop('EXACT_REQUEST_APPROVAL_REQUIRED');
-   throw Error('EXACT_ARCHPLAN_REQUEST_APPROVAL_REQUIRED');
-  }
+        resourceBudgetMiB:budget.requiredMiB,
+        responseFormatScope:budget.responseFormatScope,
+        resourceReserveMiB:budget.reserveMiB,
+        ...(generic?{inputTokens}:{}),
+        inferenceMemoryPeakCalibrated:false}:{calibrationProofSha256:pre.calibrationProofSha256})})===true;
+   }catch(error){
+    if(!generic)throw error;
+    throw Error('GENERIC_APPROVAL_VERIFIER_ERROR');
+   }
+   if(!approved){
+    await service.stop('EXACT_REQUEST_APPROVAL_REQUIRED');
+    throw Error(generic?(validRequest?'GENERIC_APPROVAL_DENIED':'GENERIC_APPROVAL_REQUEST_MISMATCH'):'EXACT_ARCHPLAN_REQUEST_APPROVAL_REQUIRED');
+   }
   if(studio){
    if(await projectLease.assertHeld()!==true)throw Error('PROJECT_LEASE_LOST');
    if(init.signal?.aborted)throw Error('MODEL_REQUEST_ABORTED');
@@ -1225,7 +1236,9 @@ export async function runR125ArchitecturePlanOwned(args,{
   if(studio&&(!run?.report||path.resolve(run.outputDirectory??'')!==path.resolve(args.outDir)))
    result=hold('OWNED_RUNNER_OUTPUT_DIRECTORY_MISMATCH');
  }catch(error){
-  result=hold('ARCHITECTURE_PLAN_RUN_FAILED',{reasonDetail:String(error?.message??error).slice(0,160)});
+  const detail=String(error?.message??error);
+  const genericApprovalReason=generic&&posts===0&&['GENERIC_INPUT_TOKEN_BOUND_INVALID','GENERIC_APPROVAL_VERIFIER_ERROR','GENERIC_APPROVAL_DENIED','GENERIC_APPROVAL_REQUEST_MISMATCH'].includes(detail)?detail:null;
+  result=hold(genericApprovalReason??'ARCHITECTURE_PLAN_RUN_FAILED',{reasonDetail:genericApprovalReason??detail.slice(0,160)});
  }
  if(faultStop)await faultStop;
  let unloadConfirmed=false;
