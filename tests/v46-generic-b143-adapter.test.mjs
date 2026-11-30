@@ -225,3 +225,20 @@ test('owned generic lifecycle approves, monitors one POST, compiles, saves and s
   }
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 });
+
+
+test('owned CLI forwards XYZ for generic only and rejects malformed or duplicate args',async()=>{
+ const {parseOwnedArgs,prepareOwnedGenericReviewRequest}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const base=['--model','qwen3:14b','--prompt',prompt,'--out','private-run'];
+ const a=parseOwnedArgs([...base,'--bounds','40,20,50'],{generic:true});
+ assert.deepEqual(a.boundsLimit,{width:40,height:20,depth:50});
+ const prepared=await prepareOwnedGenericReviewRequest({...a,headSha:'a'.repeat(40)});
+ assert.deepEqual(prepared.effectiveBoundsLimit,a.boundsLimit);
+ assert.equal(prepared.modelPostCount,0);
+ assert.notEqual(prepared.requestSha256,(await prepareOwnedGenericReviewRequest({...a,boundsLimit:{width:41,height:20,depth:50},headSha:'a'.repeat(40)})).requestSha256);
+ assert.throws(()=>parseOwnedArgs([...base,'--bounds','40,20,50']));
+ for(const raw of ['7,20,50','40,20','40,20,50,1','40.5,20,50','40, 20,50','9007199254740992,20,50'])
+  assert.throws(()=>parseOwnedArgs([...base,'--bounds',raw],{generic:true}),/GENERIC_BOUNDS_XYZ_INVALID/);
+ assert.throws(()=>parseOwnedArgs([...base,'--out','another'],{generic:true}));
+ assert.deepEqual(parseOwnedArgs(base),{model:'qwen3:14b',prompt,outDir:'private-run'});
+});
