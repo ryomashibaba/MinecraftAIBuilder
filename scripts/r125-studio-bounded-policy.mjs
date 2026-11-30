@@ -17,6 +17,7 @@ export function createStudioBoundedPolicy({request,wireBody,service,evidence}={}
  const inputUpperBound=data.tokenObservation?.inputUpperBound;
  return Object.freeze({
   evidenceSha256,
+  inputUpperBound,
   evaluate,
   placementMatches(item){
    return item?.name==='qwen3:14b'&&item.digest===digest&&item.context_length===16384&&Number.isSafeInteger(item.size)&&item.size>=9276198565&&item.size===item.size_vram&&item.size<=data.history.placement.sizeVramBytes;
