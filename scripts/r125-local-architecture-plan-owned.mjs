@@ -1293,16 +1293,30 @@ export async function runR125ArchitecturePlanOwned(args,{
   ownedServiceStopConfirmed:true};
 }
 
-export function parseOwnedArgs(argv){
+export function parseOwnedArgs(argv,{generic=false}={}){
  const values={};
- if(argv.length!==6)throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR');
+ if(argv.length!==6&&!(generic&&argv.length===8))
+  throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR [--bounds X,Y,Z (generic only)]');
+ const allowed=['--model','--prompt','--out',...(generic?['--bounds']:[])];
  for(let i=0;i<argv.length;i+=2){
-  if(!['--model','--prompt','--out'].includes(argv[i])||values[argv[i]]||!argv[i+1])
+  if(!allowed.includes(argv[i])||Object.hasOwn(values,argv[i])||!argv[i+1])
    throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
   values[argv[i]]=argv[i+1];
  }
  if(values['--model']!==MODEL)throw Error('OWNED_ARCHPLAN_MODEL_NOT_APPROVED');
- return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out']};
+ if(!values['--prompt']||!values['--out'])throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
+ let boundsLimit;
+ if(Object.hasOwn(values,'--bounds')){
+  const raw=values['--bounds'];
+  if(!/^[1-9][0-9]*,[1-9][0-9]*,[1-9][0-9]*$/.test(raw))
+   throw Error('GENERIC_BOUNDS_XYZ_INVALID');
+  const [width,height,depth]=raw.split(',').map(Number);
+  if(![width,height,depth].every(n=>Number.isSafeInteger(n)&&n>=8))
+   throw Error('GENERIC_BOUNDS_XYZ_INVALID');
+  boundsLimit={width,height,depth};
+ }
+ return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out'],
+  ...(boundsLimit?{boundsLimit}:{})};
 }
 
 const GENERIC_SHARED_LOCKS=['.strata-desktop-active.lock','.strata-pilot-active.lock','.strata-tps-ollama-active.lock'];
@@ -1367,7 +1381,7 @@ async function runOwnedCli(argv){
  const studio=argv[0]==='--studio-new'||bounded||generic;
  const requestSha256=studio?argv[1]:null;
  if(studio&&!SHA256_RE.test(requestSha256??''))throw Error('STUDIO_EXACT_REQUEST_SHA_REQUIRED');
- const args=parseOwnedArgs(studio?argv.slice(2):argv);
+ const args=parseOwnedArgs(studio?argv.slice(2):argv,{generic});
  const privateModule=process.env.MAB_V7_PRIVATE_HOST_MODULE;
  const expectedHead=process.env.MAB_HEAD;
  const pythonExe=process.env.MAB_PYTHON_EXE;
@@ -1575,7 +1589,7 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
    const args=parseOwnedArgs(argv.slice(1));
    console.log(JSON.stringify(await prepareR125StudioNewRequest({...args,headSha:process.env.MAB_HEAD})));
   }else if(argv[0]==='--prepare-generic-review'){
-   const args=parseOwnedArgs(argv.slice(1));
+   const args=parseOwnedArgs(argv.slice(1),{generic:true});
    const headSha=execFileSync('git.exe',['-C',ROOT,'rev-parse','HEAD'],
     {encoding:'utf8',timeout:10000,windowsHide:true}).trim();
    let wireBody;
