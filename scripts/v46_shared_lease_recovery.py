@@ -116,7 +116,7 @@ def safe_path(p, root=None):
 def windows_state():
     require(os.name == 'nt', 'WINDOWS_REQUIRED')
     command = (
-        "$ErrorActionPreference='Stop';"
+        "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
         "$b=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime;"
         "$p=@(Get-CimInstance Win32_Process|Select-Object ProcessId,Name,CommandLine);"
         "$l=@(Get-NetTCPConnection -State Listen|Select-Object LocalPort,OwningProcess);"
