@@ -46,7 +46,7 @@ const SYSTEM=[
 // Opt-in category-neutral authoring; the original architecture mode remains default.
 const GENERIC_SYSTEM=[
  'You are an original Minecraft voxel creator. Design any requested building, terrain, object, sculpture, creature, or composite scene, not a preset genre.',
- 'Return ONLY JSON with EXACT keys design, explanation, assumptions. explanation is a plain string 3..800 characters; assumptions is an array of 0..12 plain strings each at most 250 characters.',
+ 'Return one complete JSON object with EXACT keys design, explanation, assumptions; no Markdown. Use compact JSON. Prioritize design elements over prose: explanation is a short plain string (3..800 chars); assumptions lists only necessary limitations (0..12 strings, each <=250 chars), otherwise []. Do not silently omit requested features.',
  'design uses exactly schema,id,title,brief,bounds,elements,designOnly. schema=minecraftaibuilder-b143-building-dsl-v1; designOnly=true; id lowercase slug ^[a-z][a-z0-9-]{2,47}$. title 1..100 and brief 1..500 characters.',
  'bounds has width (X), height (Y), depth (Z); each >=8, width/depth <=128, height <=96, product <=500000. Never exceed effectiveBoundsLimit. Choose actual size rather than filling the allowed volume.',
  'Use integer X,Y,Z coordinates, Y up, from 0 through each dimension minus 1. Each element has a unique id matching ^[a-zA-Z][a-zA-Z0-9_-]{0,39}$, shape, mode:add|cut, material only for add: stone,concrete,metal,glass,wood,glow,accent.',
@@ -104,7 +104,8 @@ export function createB198GLocalModelAdapter({
    const input={mode,...(designMode==='generic'?{creative_request:prompt,effectiveBoundsLimit}:{architectural_request:prompt}),previousDesign,
     strictCompilerFeedback:feedback.map(x=>String(x.reason??'').slice(0,350)),
     attempt,maxAttempts,
-    output:plannedSourceMode?'R4 one-response B143 design plus model spatialPlan':
+    output:designMode==='generic'?'Complete JSON object: design (entire new or revised B143 source), explanation (brief), assumptions (only necessary limitations).':
+     plannedSourceMode?'R4 one-response B143 design plus model spatialPlan':
      'entire original or safely revised B143 source only'};
    const response=await fetcher(endpoint,{
     method:'POST',signal:controller.signal,redirect:'error',
