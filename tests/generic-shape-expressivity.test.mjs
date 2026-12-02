@@ -94,3 +94,29 @@ test('full primitive domains and translated endpoints must fit; no silent clippi
   add('repeat','box','wood',{origin:[30,1,1],size:[2,2,2],repeat:{count:3,offset:[5,0,0]}})
  ])assert.throws(()=>compileDesign(design('invalid-domain',[element])),/OUTSIDE_LOCAL_BOUNDS/);
 });
+
+test('open cylinder shell and separately authored end caps have distinct geometry',()=>{
+ const tube=add('tube','cylinder','metal',{origin:[20,8,10],axis:'z',radius:4,length:10,shell:1});
+ const open=sceneOf(design('open-tube',[tube]));
+ assert.equal(open.at(20,8,10),undefined);
+ assert.equal(open.at(20,8,19),undefined);
+ assert.equal(open.at(24,8,10),'metal');
+ const capped=sceneOf(design('capped-tube',[tube,
+  add('cap-a','cylinder','stone',{origin:[20,8,10],axis:'z',radius:4,length:1}),
+  add('cap-b','cylinder','stone',{origin:[20,8,19],axis:'z',radius:4,length:1})
+ ]));
+ assert.equal(capped.at(20,8,10),'stone');
+ assert.equal(capped.at(20,8,19),'stone');
+ assert.equal(capped.at(20,8,15),undefined);
+});
+test('negative staircase extends across positive lateral axis and fills below treads',()=>{
+ const {at}=sceneOf(design('negative-flight',[
+  add('flight','staircase','wood',{origin:[20,2,10],axis:'x',direction:-1,width:3,steps:4,treadDepth:2})
+ ]));
+ assert.equal(at(20,2,10),'wood');
+ assert.equal(at(13,5,12),'wood');
+ assert.equal(at(13,2,12),'wood');
+ assert.equal(at(13,6,12),undefined);
+ assert.equal(at(13,2,13),undefined);
+ assert.equal(at(12,2,12),undefined);
+});

@@ -26,6 +26,11 @@ test('generic authoring sends category-neutral instructions and explicit per-axi
  assert.match(messages[0].content,/terrain, object, sculpture/);
  assert.match(messages[0].content,/EXACT keys design, explanation, assumptions/);
  assert.match(messages[0].content,/Prioritize design elements over prose/);
+ assert.match(messages[0].content,/cylinder shell makes an open-ended tube/);
+ assert.match(messages[0].content,/Staircase is a solid wedge down to origin Y/);
+ assert.match(messages[0].content,/Torus axis is normal to the ring plane/);
+ assert.match(messages[0].content,/each offset -128\.\.128/);
+ assert.match(messages[0].content,/Explain limitations in the language of the request/);
  assert.match(input.output,/Complete JSON object: design .* explanation .* assumptions/);
  assert.doesNotMatch(input.output,/source only$/);
  assert.doesNotMatch(messages[0].content,/Original designs must be architectural/);
