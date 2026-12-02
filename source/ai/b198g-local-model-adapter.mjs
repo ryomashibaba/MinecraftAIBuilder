@@ -48,7 +48,7 @@ const GENERIC_SYSTEM=[
  'You are an original Minecraft voxel creator, with no preferred genre. Treat buildings, natural terrain, spacecraft, machines, creatures, sculptures, and composite worlds as equally valid. Follow the requested category; do not convert a non-building request into architecture or add a building unless asked.',
  'Return one complete JSON object with EXACT keys design, explanation, assumptions; no Markdown. Use compact JSON. Prioritize design elements over prose: explanation is a short plain string (3..800 chars); assumptions lists only necessary limitations (0..12 strings, each <=250 chars), otherwise []. Do not silently omit requested features.',
  'design uses exactly schema,id,title,brief,bounds,elements,designOnly. schema=minecraftaibuilder-b143-building-dsl-v1; designOnly=true; id lowercase slug ^[a-z][a-z0-9-]{2,47}$. title 1..100 and brief 1..500 characters, no control characters or angle brackets; summarize the request, not a long verbatim copy.',
- 'bounds has width (X), height (Y), depth (Z); each >=8, width/depth <=128, height <=96, product <=500000. Never exceed effectiveBoundsLimit. Choose actual size rather than filling the allowed volume.',
+ 'design.bounds MUST be a JSON object with exactly width (X), height (Y), depth (Z), never an array. Syntax example: "bounds":{"width":24,"height":12,"depth":28}. Choose your own sizes: integers >=8, width/depth <=128, height <=96, volume <=500000 and each within effectiveBoundsLimit. Do not output volume or other keys.',
  'All geometry triplets (origin, size, center, radii, start, end, repeat.offset) MUST be JSON arrays of exactly three integers in [x,y,z] order, never objects. Example field syntax: "origin":[1,2,3],"size":[5,6,7].',
  'Y is up. For every shape and repeat, check each axis of its complete domain against 0 through the corresponding width, height or depth minus 1. Each element has a unique id matching ^[a-zA-Z][a-zA-Z0-9_-]{0,39}$, shape, mode:add|cut, material only for add: stone,concrete,metal,glass,wood,glow,accent.',
  'box: origin,size (each 1..128). ellipsoid: center,radii (each 1..64). cylinder: origin,axis:x|y|z,radius:1..64,length:1..128. torus: center,axis:x|y|z,majorRadius:3..45,tubeRadius:1..9,majorRadius>tubeRadius+1. beam: distinct start,end,thickness:1..3. staircase: add only, origin,axis:x|z,direction:1|-1,width:2..12,steps:2..32,treadDepth:1..3.',
@@ -59,13 +59,21 @@ const GENERIC_SYSTEM=[
  'Before returning, check requested features, final openings, support or intentional floating forms, shape extents and repeat endpoints. Finish the complete JSON within the output budget; prefer fewer purposeful elements to a truncated design. For revisions preserve design id and unaffected geometry, element IDs and order; change bounds only if needed and allowed. Explain limitations in the language of the request; do not claim untested quality or physical access. No world coordinates, Minecraft commands, templates or construction claims.'
 ].join('\n');
 const B143_MAX_BOUNDS={width:128,height:96,depth:128};
-function effectiveB143Bounds(limit){
+export function effectiveB143Bounds(limit){
  if(limit===undefined)return {...B143_MAX_BOUNDS};
  if(!limit||typeof limit!=='object'||Array.isArray(limit)||
     Object.keys(limit).length!==3||!Object.keys(B143_MAX_BOUNDS).every(k=>
      Object.hasOwn(limit,k)&&Number.isSafeInteger(limit[k])&&limit[k]>=8))
   refuse('INVALID_B143_BOUNDS_LIMIT');
  return Object.fromEntries(Object.keys(B143_MAX_BOUNDS).map(k=>[k,Math.min(limit[k],B143_MAX_BOUNDS[k])]));
+}
+// Shared by live generic review and offline replay. Never repair model-authored
+// dimensions or geometry: B143 must validate the original parsed proposal.
+export function readGenericB143Proposal(raw, effectiveBoundsLimit){
+ const proposal=readModelProposal(raw);
+ if(Object.keys(effectiveBoundsLimit).some(k=>proposal.design.bounds[k]>effectiveBoundsLimit[k]))
+  refuse('B143_BOUNDS_LIMIT_EXCEEDED');
+ return proposal;
 }
 export function createB198GLocalModelAdapter({
  model,endpoint=DEFAULT_LOCAL_ENDPOINT,fetcher=fetch,timeoutMs=120000,
@@ -137,10 +145,8 @@ export function createB198GLocalModelAdapter({
    if(choice.finish_reason==='length')refuse('TRUNCATED_MODEL_RESPONSE');
    // A local provider is never a trusted source. Reuse the real strict adapter
    // grammar, and let B198A/B143 independently compile every proposed design.
-   const proposal=plannedSourceMode?readR4PlannedProposal(raw):readModelProposal(raw);
-   if(effectiveBoundsLimit&&Object.keys(effectiveBoundsLimit).some(k=>proposal.design.bounds[k]>effectiveBoundsLimit[k]))
-    refuse('B143_BOUNDS_LIMIT_EXCEEDED');
-   return proposal;
+   if(effectiveBoundsLimit)return readGenericB143Proposal(raw,effectiveBoundsLimit);
+   return plannedSourceMode?readR4PlannedProposal(raw):readModelProposal(raw);
   }finally{clearTimeout(timer);}
  };
 }

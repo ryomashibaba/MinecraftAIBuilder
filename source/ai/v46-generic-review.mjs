@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {createB198GLocalModelAdapter} from './b198g-local-model-adapter.mjs';
+import {createB198GLocalModelAdapter,effectiveB143Bounds,readGenericB143Proposal} from './b198g-local-model-adapter.mjs';
 import {compileDesign} from './b143-building-dsl.mjs';
 
 /**
@@ -32,10 +32,31 @@ export async function generateGenericReview({
   previousDesign,attempt:1,maxAttempts:1
  });
  if(signal?.aborted)throw Error('V46_GENERIC_CANCELLED');
+ return compileGenericProposal(proposal,previousDesign);
+}
+
+function compileGenericProposal(proposal,previousDesign){
  if(previousDesign!==null&&proposal.design.id!==previousDesign.id)
   throw Error('V46_GENERIC_REVISION_ID_CHANGED');
  const scene=compileDesign(proposal.design);
  return {...proposal,scene};
+}
+
+
+/**
+ * Inspect exact, complete model text without a new inference. Useful for
+ * diagnosing saved responses. Not a Studio receipt or provenance proof.
+ * No caller transport, approvals, files, model or world access.
+ */
+export function replayGenericReviewResponse(raw,{finishReason,boundsLimit,previousDesign=null}={}){
+ if(typeof raw!=='string'||raw.length<10||raw.length>60000)
+  throw Error('V46_GENERIC_REPLAY_CONTENT');
+ if(finishReason!=='stop')throw Error('V46_GENERIC_REPLAY_NOT_COMPLETE');
+ if(previousDesign!==null)compileDesign(previousDesign);
+ const proposal=readGenericB143Proposal(raw,effectiveB143Bounds(boundsLimit));
+ return {...compileGenericProposal(proposal,previousDesign),mode:'offline-replay',
+  responseSha256:createHash('sha256').update(raw).digest('hex'),modelPostCount:0,
+  worldWrites:0,reviewOnly:true};
 }
 
 

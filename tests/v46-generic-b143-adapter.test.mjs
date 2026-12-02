@@ -350,3 +350,51 @@ test('generic preparation and execution require all existing PRIVATE functions w
  }
  assert.equal(calls,0);
 });
+
+test('generic wire distinguishes the named bounds object from XYZ coordinate vectors',async()=>{
+ const {calls,generate}=setup({designMode:'generic'});
+ await generate({...request,boundsLimit:{width:40,height:20,depth:50}});
+ const system=calls[0].body.messages[0].content;
+ const snippet=system.match(/Syntax example: "bounds":(\{[^}]+\})\./)?.[1];
+ assert.deepEqual(JSON.parse(snippet),{width:24,height:12,depth:28});
+ assert.match(system,/design\.bounds MUST be a JSON object .* never an array/);
+ assert.match(system,/Do not output volume or other keys/);
+ assert.match(system,/"origin":\[1,2,3\],"size":\[5,6,7\]/);
+});
+
+test('generic offline replay verifies review geometry and exact response bytes without a dispatch',async()=>{
+ const {generateGenericReview,replayGenericReviewResponse}=await import('../source/ai/v46-generic-review.mjs');
+ const raw=JSON.stringify({design,explanation:'Test geometry.',assumptions:[]},null,2)+'\n';
+ const boundsLimit={width:40,height:20,depth:50};
+ const replay=replayGenericReviewResponse(raw,{finishReason:'stop',boundsLimit});
+ const live=await generateGenericReview({model:'test-local',prompt,boundsLimit,fetcher:async()=>({
+  ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:raw}}]})
+ })});
+ assert.equal(replay.scene.geometrySha256,live.scene.geometrySha256);
+ assert.equal(replay.scene.sourceSha256,live.scene.sourceSha256);
+ assert.equal(replay.responseSha256,createHash('sha256').update(raw).digest('hex'));
+ assert.equal(replay.mode,'offline-replay');
+ assert.equal(replay.modelPostCount,0);
+ assert.equal(replay.worldWrites,0);
+ assert.equal(replay.scene.worldContacts,0);
+ assert.equal(replay.reviewOnly,true);
+ assert.throws(()=>replayGenericReviewResponse(raw,{finishReason:'stop',boundsLimit:{...boundsLimit,width:31}}),/B143_BOUNDS_LIMIT_EXCEEDED/);
+ assert.throws(()=>replayGenericReviewResponse(raw,{finishReason:'stop',previousDesign:{...design,id:'other-ring'}}),/REVISION_ID_CHANGED/);
+ for(const finishReason of ['length','content_filter',undefined])
+  assert.throws(()=>replayGenericReviewResponse(raw,{finishReason}),/REPLAY_NOT_COMPLETE/);
+});
+
+test('Array bounds and an extra volume field stay rejected, with raw evidence and no retry',async()=>{
+ const {generateGenericReview,replayGenericReviewResponse}=await import('../source/ai/v46-generic-review.mjs');
+ for(const bounds of [[32,16,32],{...design.bounds,volume:16384}]){
+  const raw=JSON.stringify({design:{...design,bounds},explanation:'Synthetic fixture.',assumptions:[]});
+  let dispatches=0,captured=null;
+  await assert.rejects(generateGenericReview({model:'test-local',prompt,fetcher:async()=>{
+   dispatches++;
+   return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:raw}}]})};
+  },onRawModelResponse:value=>{captured=value;}}),/B143_BOUNDS_FIELDS/);
+  assert.equal(dispatches,1);
+  assert.equal(captured,raw);
+  assert.throws(()=>replayGenericReviewResponse(raw,{finishReason:'stop'}),/B143_BOUNDS_FIELDS/);
+ }
+});
