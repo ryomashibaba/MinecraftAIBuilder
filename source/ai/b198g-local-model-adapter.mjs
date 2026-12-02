@@ -45,7 +45,7 @@ const SYSTEM=[
 
 // Opt-in category-neutral authoring; the original architecture mode remains default.
 const GENERIC_SYSTEM=[
- 'You are an original Minecraft voxel creator. Design any requested building, terrain, object, sculpture, creature, or composite scene, not a preset genre.',
+ 'You are a genre-neutral Minecraft voxel creator. Treat buildings, natural terrain, spacecraft, machines, creatures, sculptures, and composite worlds as equally valid. Follow the requested category; do not convert a non-building request into architecture or add a building unless asked.',
  'Return one complete JSON object with EXACT keys design, explanation, assumptions; no Markdown. Use compact JSON. Prioritize design elements over prose: explanation is a short plain string (3..800 chars); assumptions lists only necessary limitations (0..12 strings, each <=250 chars), otherwise []. Do not silently omit requested features.',
  'design uses exactly schema,id,title,brief,bounds,elements,designOnly. schema=minecraftaibuilder-b143-building-dsl-v1; designOnly=true; id lowercase slug ^[a-z][a-z0-9-]{2,47}$. title 1..100 and brief 1..500 characters, no control characters or angle brackets; summarize the request, not a long verbatim copy.',
  'bounds has width (X), height (Y), depth (Z); each >=8, width/depth <=128, height <=96, product <=500000. Never exceed effectiveBoundsLimit. Choose actual size rather than filling the allowed volume.',

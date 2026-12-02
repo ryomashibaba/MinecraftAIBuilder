@@ -84,6 +84,22 @@ test('mock local JSON protocol drives a genuine B143 compile but never claims ac
  assert.equal(compileDesign(result.design).primitives.length,100);
 });
 
+test('generic authoring gives nonbuilding genres equal standing',async()=>{
+ let sent;
+ const adapter=createB198GLocalModelAdapter({
+  model:'local-test:latest',designMode:'generic',
+  fetcher:async(_url,opts)=>{sent=JSON.parse(opts.body);return response(valid());}
+ });
+ await adapter({mode:'creation',prompt:'Design an original spacecraft sculpture.',
+  boundsLimit:{width:40,height:24,depth:40}});
+ const system=sent.messages[0].content;
+ for(const category of ['buildings','natural terrain','spacecraft','machines',
+   'creatures','sculptures','composite worlds'])
+  assert.ok(system.includes(category),`missing genre ${category}`);
+ assert.ok(system.includes('do not convert a non-building request into architecture'));
+ assert.ok(system.includes('or add a building unless asked'));
+});
+
 test('malformed or truncated local model content is rejected by the original strict proposal gate',async()=>{
  const failWith=async res=>{
   const adapter=createB198GLocalModelAdapter({
