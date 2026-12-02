@@ -93,6 +93,7 @@ test('generic authoring gives nonbuilding genres equal standing',async()=>{
  await adapter({mode:'creation',prompt:'Design an original spacecraft sculpture.',
   boundsLimit:{width:40,height:24,depth:40}});
  const system=sent.messages[0].content;
+ assert.ok(system.includes('original Minecraft voxel creator'));
  for(const category of ['buildings','natural terrain','spacecraft','machines',
    'creatures','sculptures','composite worlds'])
   assert.ok(system.includes(category),`missing genre ${category}`);
