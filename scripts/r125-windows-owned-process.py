@@ -148,7 +148,7 @@ class OwnedProviderDiagnostics:
         ('MODEL_FILE_OR_FORMAT', r'(?:model|manifest|blob|gguf).*(?:not found|no such file|invalid|corrupt|failed to open)'),
         ('REQUEST_OR_CONTEXT', r'context length.*(?:exceed|invalid|too (?:long|large))|context window.*(?:exceed|invalid)|token limit.*(?:exceed|invalid)|(?:invalid|unsupported).*(?:request|response.format|json schema)'),
         ('MODEL_LOAD', r'(?:failed to load|error loading|unable to load).*model|model.*(?:failed to load|loading failed)'),
-        ('PROVIDER_TIMEOUT', r'(?:runner|request|inference|context deadline).*(?:timed out|timeout|deadline exceeded)|context deadline exceeded'),
+        ('PROVIDER_TIMEOUT', r'\bcontext deadline exceeded\b|\b(?:runner|request|inference)\s+(?:(?:has|was)\s+)?timed out\b|\btimeout waiting for (?:the )?(?:runner|request|inference)\b'),
     )
 
     def __init__(self):

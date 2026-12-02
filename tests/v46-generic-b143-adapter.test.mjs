@@ -26,6 +26,9 @@ test('generic authoring sends category-neutral instructions and explicit per-axi
  assert.match(messages[0].content,/terrain, object, sculpture/);
  assert.match(messages[0].content,/EXACT keys design, explanation, assumptions/);
  assert.match(messages[0].content,/Prioritize design elements over prose/);
+ assert.match(messages[0].content,/origin, size, center, radii, start, end, repeat.offset/);
+ assert.match(messages[0].content,/exactly three integers in \[x,y,z\] order, never objects/);
+ assert.match(messages[0].content,/every box dimension must be strictly greater than 2\*shell/);
  assert.match(messages[0].content,/cylinder shell makes an open-ended tube/);
  assert.match(messages[0].content,/Staircase is a solid wedge down to origin Y/);
  assert.match(messages[0].content,/Torus axis is normal to the ring plane/);
@@ -287,6 +290,18 @@ test('owned revision CLI reads the source only for the generic runner',async()=>
   assert.throws(()=>parseOwnedArgs(args,{generic:true}),/GENERIC_PREVIOUS_SOURCE_INVALID/);
   assert.equal(fs.existsSync(path.join(root,'result')),false);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('generic HOLD receipts expose only known SOURCE failure codes',async()=>{
+ const {summarizeR125StudioRun}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const request={schema:'mab-generic-review-request-v1',mode:'creation'};
+ const result={reason:'ARCHITECTURE_PLAN_RUN_FAILED',reasonDetail:'B143_BOX_COORD'};
+ const receipt=summarizeR125StudioRun(request,result,null,true);
+ assert.equal(receipt.status,'HOLD');
+ assert.equal(receipt.sourceFailureCode,'B143_BOX_COORD');
+ assert.equal(receipt.sourceVerified,false);
+ for(const reasonDetail of ['PRIVATE_DIAGNOSTIC','B143_BOX_COORD: private content','B143_UNRECOGNIZED'])
+  assert.equal(Object.hasOwn(summarizeR125StudioRun(request,{...result,reasonDetail},null,true),'sourceFailureCode'),false);
 });
 
 test('generic revision receipts cannot be accepted as new generation and require original source identity',async()=>{

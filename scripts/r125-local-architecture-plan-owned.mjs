@@ -846,6 +846,16 @@ async function runOwnedGenericReview(args,{fetcher,timeoutMs}){
 }
 /** Receipt is emitted only after the existing owned lifecycle has settled.
  * A runner SOURCE report alone must not trigger Studio import. */
+const GENERIC_SOURCE_FAILURE_CODES=new Set([
+ 'B143_BOX_COORD','B143_ELLIPSOID_COORD','B143_CYLINDER_COORD','B143_TORUS_COORD',
+ 'B143_BEAM_COORD','B143_STAIRCASE_FIELDS','B143_SHELL_TOO_THICK',
+ 'B143_OUTSIDE_LOCAL_BOUNDS','B143_MATERIAL','B143_SCHEMA_OR_MODE',
+ 'B143_WORK_BUDGET','B143_VOXEL_BUDGET','B143_ELEMENT_COUNT','B143_EMPTY_GEOMETRY',
+ 'B198A_MODEL_RESPONSE_NOT_JSON','B198A_UNTRUSTED_MODEL_PROPOSAL_FIELDS',
+ 'B198A_MISSING_DESIGN_OBJECT','B198A_EXPLANATION_MISSING','B198A_UNTRUSTED_ASSUMPTIONS',
+ 'B198G_LOCAL_B143_BOUNDS_LIMIT_EXCEEDED','B198G_LOCAL_TRUNCATED_MODEL_RESPONSE',
+ 'V46_GENERIC_REVISION_ID_CHANGED'
+]);
 export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  const settled=result?.modelPostCount===1&&result.unloadConfirmed===true&&
   result.ownedServiceStopConfirmed===true&&result.monitorStopConfirmed===true&&
@@ -857,6 +867,9 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  return {schema:'r125-studio-owned-result-v1',mode:request.schema==='mab-generic-review-request-v1'?(request.mode==='revision'?'generic-revision':'generic-review'):'new',
   status:ready?'SOURCE_READY_REVIEW_ONLY':result?.reason==='MONITOR_INTERRUPTED'?'INTERRUPTED':'HOLD',
   reason:ready?null:result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
+  ...(request.schema==='mab-generic-review-request-v1'&&!ready&&
+    result?.reason==='ARCHITECTURE_PLAN_RUN_FAILED'&&GENERIC_SOURCE_FAILURE_CODES.has(result.reasonDetail)?
+    {sourceFailureCode:result.reasonDetail}:{}),
   headSha:request.headSha,model:request.model,modelDigest:MODEL_DIGEST,
   briefSha256:request.briefSha256,requestSha256:request.requestSha256,
   ...(request.mode==='revision'?{previousSourceSha256:request.previousSourceSha256,previousGeometrySha256:request.previousGeometrySha256}:{}),
