@@ -1397,6 +1397,17 @@ function captureGenericOwnedProcessIdentity({pythonExe,sharedLockRepo,request,co
  return ownerState;
 }
 
+// Check only the established PRIVATE contract. This is not authorization:
+ // no verifier, evidence provider, model service or lock is invoked here.
+export function assertGenericPrivateBinding(bindings){
+ if(typeof bindings?.loadStudioBoundedEvidence!=='function')
+  throw Error('GENERIC_BOUNDED_PRIVATE_BINDING_REQUIRED');
+ if(typeof bindings?.verifyBoundedStudioRequestApproval!=='function')
+  throw Error('GENERIC_PRIVATE_APPROVAL_BINDING_REQUIRED');
+ if(typeof bindings?.acquireProjectModelLock!=='function')
+  throw Error('EXISTING_PROJECT_MODEL_LOCK_BINDING_REQUIRED');
+}
+
 async function runOwnedCli(argv){
  const generic=argv[0]==='--generic-review';
  const bounded=argv[0]==='--studio-new-bounded'||generic;
@@ -1426,7 +1437,8 @@ async function runOwnedCli(argv){
  if(actual===ROOT||actual.startsWith(ROOT+path.sep)||!fs.statSync(actual).isFile())
   throw Error('PRIVATE_MODULE_MUST_BE_EXTERNAL');
  const bindings=await import(pathToFileURL(actual).href);
- if(bounded&&(typeof bindings.loadStudioBoundedEvidence!=='function'||typeof bindings.verifyBoundedStudioRequestApproval!=='function'))
+ if(generic)assertGenericPrivateBinding(bindings);
+ if(bounded&&!generic&&(typeof bindings.loadStudioBoundedEvidence!=='function'||typeof bindings.verifyBoundedStudioRequestApproval!=='function'))
   throw Error('BOUNDED_PRIVATE_BINDING_REQUIRED');
  if(!bounded&&(typeof bindings.calibratedResourceProbe!=='function'||
     typeof bindings.verifyExactRequestApproval!=='function'))
@@ -1624,7 +1636,7 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
    if(actual===ROOT||actual.startsWith(ROOT+path.sep))throw Error('PRIVATE_MODULE_MUST_BE_EXTERNAL');
    process.env.MAB_HEAD=headSha;
    const bindings=await import(pathToFileURL(actual).href);
-   if(typeof bindings.loadStudioBoundedEvidence!=='function')throw Error('GENERIC_BOUNDED_PRIVATE_BINDING_REQUIRED');
+   assertGenericPrivateBinding(bindings);
    const runtimeSha256=shaText(fs.readFileSync(ollamaExe));
    const evidence=await bindings.loadStudioBoundedEvidence({request,wireBody,
     modelDigest:MODEL_DIGEST,runtimeSha256,contextLength:CONTEXT_LENGTH,

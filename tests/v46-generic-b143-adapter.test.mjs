@@ -299,3 +299,20 @@ test('generic revision receipts cannot be accepted as new generation and require
  assert.equal(summarizeR125StudioRun(request,{...result,previousSourceSha256:'d'.repeat(64)},'private-run',true).status,'HOLD');
  assert.equal(summarizeR125StudioRun(request,result,'private-run',false).status,'HOLD');
 });
+
+test('generic preparation and execution require all existing PRIVATE functions without invoking them',async()=>{
+ const {assertGenericPrivateBinding}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ let calls=0;
+ const never=()=>{calls++;throw Error('must not invoke during contract check');};
+ const bindings={loadStudioBoundedEvidence:never,verifyBoundedStudioRequestApproval:never,acquireProjectModelLock:never};
+ assert.doesNotThrow(()=>assertGenericPrivateBinding(bindings));
+ for(const [key,reason] of [
+  ['loadStudioBoundedEvidence','GENERIC_BOUNDED_PRIVATE_BINDING_REQUIRED'],
+  ['verifyBoundedStudioRequestApproval','GENERIC_PRIVATE_APPROVAL_BINDING_REQUIRED'],
+  ['acquireProjectModelLock','EXISTING_PROJECT_MODEL_LOCK_BINDING_REQUIRED']
+ ]){
+  assert.throws(()=>assertGenericPrivateBinding({...bindings,[key]:undefined}),new RegExp(reason));
+  assert.throws(()=>assertGenericPrivateBinding({...bindings,[key]:true}),new RegExp(reason));
+ }
+ assert.equal(calls,0);
+});
