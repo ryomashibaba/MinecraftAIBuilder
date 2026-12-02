@@ -11,10 +11,11 @@ const model='qwen3:14b',runtime='d'.repeat(64),headSha='a'.repeat(40);
 const start={ramFree:14000,commitHeadroom:33000,gpuFree:16003,gpuTotal:16384};
 const prompt='未知の用途に対応し、入口・屋内動線・採光を持つ独創的な店舗を設計してください。';
 const original=fs.readFileSync(new URL('../evidence/r125-real-l-corner-20261101/MODEL_RESPONSE_ORIGINAL.txt',import.meta.url),'utf8');
-for(const scenario of ['success','cross-format-success','missing-evidence','low-budget','denied','lease-lost','post-approval-budget','during-floor','wrong-placement','estimate-exceeded','missing-usage','wrong-usage','transport-failure','shared-busy','tags-transient','owned-ps-transient','shared-ps-transient','shared-ps-permanent','owned-ps-invalid-json','during-sequence-wait','during-owned-reset','during-owned-permanent','preflight-read-busy','preflight-budget-drop','preflight-identity-fault','preflight-stale'])test('bounded Studio (injected only): '+scenario,{timeout:15000},async()=>{
+for(const scenario of ['success','stream-success','stream-exact-cap','cross-format-success','missing-evidence','low-budget','denied','lease-lost','post-approval-budget','during-floor','wrong-placement','estimate-exceeded','missing-usage','wrong-usage','transport-failure','stream-overflow','stream-reset','shared-busy','tags-transient','owned-ps-transient','shared-ps-transient','shared-ps-permanent','owned-ps-invalid-json','during-sequence-wait','during-owned-reset','during-owned-permanent','preflight-read-busy','preflight-budget-drop','preflight-identity-fault','preflight-stale'])test('bounded Studio (injected only): '+scenario,{timeout:15000},async()=>{
  const request=await prepareR125StudioNewRequest({model,prompt,headSha});
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-bounded-test-')),outDir=path.join(root,'run');
  let seq=0,posts=0,approvals=0,stops=0,loaded=false,leased=true,duringSamples=0,duringGets=0,preSamples=0;
+ let cancelled=false;
  const getCounts=new Map();
  let observed;const loadedObserved=new Promise(resolve=>{observed=resolve});
  const controller={headSha,port:11435,servicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),killOnCloseJob:true,configuredContextLength:16384,ollamaExecutableSha256:runtime,configuredParallelRequests:1,configuredMaxLoadedModels:1,configuredKeepAliveSeconds:0,cloudDisabled:true,configuredFlashAttention:false,configuredKvCacheType:'f16',configuredGpuOverheadBytes:0,configuredScheduleSpread:false,configuredMaxQueue:1,
@@ -47,13 +48,40 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
   if(init.method==='POST'){
    assert.equal(url,request.endpoint);assert.equal(sha(init.body),request.requestSha256);assert.equal(approvals,1);posts++;loaded=true;
    if(scenario==='transport-failure')throw new TypeError('fetch failed',{cause:Object.assign(new Error('PRIVATE_SOCKET'),{code:'UND_ERR_SOCKET'})});
-   return {ok:true,status:200,async text(){
+   const envelope=()=>JSON.stringify({...(scenario.startsWith('stream-')?{fixtureLabel:'潮だまり'}:{}),choices:[{message:{content:original},finish_reason:'stop'}],...(scenario==='missing-usage'?{}:{usage:{prompt_tokens:scenario==='wrong-usage'?13000:scenario==='estimate-exceeded'?9000:4000,completion_tokens:1000}})});
+   async function waitForObservation(){
     let timer;
     try{await Promise.race([loadedObserved,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_TIMEOUT')),4000)})]);}
     finally{clearTimeout(timer);}
     loaded=false;
-    return JSON.stringify({choices:[{message:{content:original},finish_reason:'stop'}],...(scenario==='missing-usage'?{}:{usage:{prompt_tokens:scenario==='wrong-usage'?13000:scenario==='estimate-exceeded'?9000:4000,completion_tokens:1000}})});
-   }};
+   }
+   if(scenario.startsWith('stream-')){
+    return new Response(new ReadableStream({
+     async start(stream){
+      await waitForObservation();
+      if(scenario==='stream-reset'){
+       stream.enqueue(new Uint8Array([123]));return;
+      }
+      if(scenario==='stream-overflow'){
+       stream.enqueue(new Uint8Array(4*1024*1024));
+       stream.enqueue(new Uint8Array(1));
+       return; // The reader must cancel instead of waiting for EOF.
+      }
+      const payload=Buffer.from(envelope());
+      const boundary=payload.findIndex(byte=>byte>=0xc0)+1;
+      assert.ok(boundary>0,'fixture must exercise a split UTF-8 character');
+      stream.enqueue(payload.subarray(0,boundary));
+      stream.enqueue(payload.subarray(boundary));
+      if(scenario==='stream-exact-cap')stream.enqueue(Buffer.alloc(4*1024*1024-payload.length,0x20));
+      stream.close();
+     },
+     pull(stream){
+      if(scenario==='stream-reset')stream.error(new TypeError('body interrupted',{cause:{code:'ECONNRESET'}}));
+     },
+     cancel(){cancelled=true;}
+    }));
+   }
+   return {ok:true,status:200,async text(){await waitForObservation();return envelope();}};
   }
   assert.equal(init.method,'GET');
   const n=(getCounts.get(url)??0)+1;getCounts.set(url,n);
@@ -73,19 +101,28 @@ for(const scenario of ['success','cross-format-success','missing-evidence','low-
   const receipt=summarizeR125StudioRun(request,result,outDir,true);
   const pre=['missing-evidence','low-budget','denied','lease-lost','post-approval-budget','shared-ps-permanent','owned-ps-invalid-json','preflight-budget-drop','preflight-identity-fault','preflight-stale'].includes(scenario);
   assert.equal(posts,pre?0:1);assert.equal(result.modelPostCount,posts);assert.ok(stops>=1);
-  if(['success','cross-format-success','estimate-exceeded','missing-usage','tags-transient','owned-ps-transient','shared-ps-transient','during-sequence-wait','during-owned-reset','preflight-read-busy'].includes(scenario)){
+  if(['success','stream-success','stream-exact-cap','cross-format-success','estimate-exceeded','missing-usage','tags-transient','owned-ps-transient','shared-ps-transient','during-sequence-wait','during-owned-reset','preflight-read-busy'].includes(scenario)){
    assert.equal(result.sourceVerified,true,JSON.stringify(result));assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(result.resourceMode,'BOUNDED_REAL_REQUEST_TRIAL');assert.equal(result.responseFormatScope,scenario==='cross-format-success'?'JSON_OBJECT_TO_JSON_SCHEMA_UNCALIBRATED':'SAME_FORMAT');assert.equal(result.resourceSafetyCertified,false);assert.equal(result.inferenceMemoryPeakCalibrated,false);
    assert.ok(fs.existsSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')));
   }else{assert.notEqual(receipt.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(receipt.runPath,null);}
-  if(['success','cross-format-success','estimate-exceeded','missing-usage','wrong-usage'].includes(scenario)){
+  if(['success','stream-success','stream-exact-cap','cross-format-success','estimate-exceeded','missing-usage','wrong-usage'].includes(scenario)){
    const captured=fs.readFileSync(path.join(outDir,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'),'utf8');
    const usage=JSON.parse(fs.readFileSync(path.join(outDir,'BOUNDED_RESPONSE_USAGE.json'),'utf8'));
    assert.equal(usage.responseSha256,sha(captured));assert.equal(usage.requestSha256,request.requestSha256);
    assert.equal(JSON.parse(captured).choices[0].message.content,original);
+   if(scenario.startsWith('stream-'))assert.equal(JSON.parse(captured).fixtureLabel,'潮だまり');
+   if(scenario==='stream-exact-cap')assert.equal(Buffer.byteLength(captured),4*1024*1024);
    assert.equal(usage.status,scenario==='wrong-usage'?'HOLD':scenario==='estimate-exceeded'?'ESTIMATE_EXCEEDED':scenario==='missing-usage'?'USAGE_UNVERIFIED':'WITHIN_ESTIMATE');
    assert.equal(usage.usageVerified,!['wrong-usage','missing-usage'].includes(scenario));
    assert.equal(result.actualTokenUsageVerified,usage.usageVerified);
    if(scenario==='wrong-usage')assert.equal(fs.existsSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')),false);
+  }
+  if(scenario==='stream-overflow'||scenario==='stream-reset'){
+   assert.equal(fs.existsSync(path.join(outDir,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json')),false);
+   assert.equal(fs.existsSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')),false);
+   assert.equal(receipt.transportFailurePhase,scenario==='stream-reset'?'BODY':null);
+   assert.equal(receipt.transportFailureCode,scenario==='stream-reset'?'ECONNRESET':null);
+   assert.equal(cancelled,scenario==='stream-overflow');
   }
   if(scenario==='transport-failure'){
    assert.equal(receipt.reason,'MODEL_UNLOAD_UNCONFIRMED');

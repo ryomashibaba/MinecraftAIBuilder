@@ -38,6 +38,36 @@ function transportFailureCode(error){
  for(let e=error,i=0;e&&i<4;e=e.cause,i++)if(TRANSPORT_CODES.has(e.code))return e.code;
  return error?.name==='AbortError'?'ABORT_ERR':null;
 }
+const BOUNDED_RESPONSE_MAX_BYTES=4*1024*1024;
+const BOUNDED_RESPONSE_TOO_LARGE=Symbol('bounded response too large');
+
+async function readBoundedResponse(response){
+ // Injected legacy fixture transports expose text(), whereas native Fetch
+ // exposes a byte stream; enforce the cap on actual bytes before decoding.
+ if(typeof response.body?.getReader!=='function'){
+  const raw=await response.text();
+  if(Buffer.byteLength(raw,'utf8')>BOUNDED_RESPONSE_MAX_BYTES)throw BOUNDED_RESPONSE_TOO_LARGE;
+  return raw;
+ }
+ const reader=response.body.getReader(),decoder=new TextDecoder();
+ const parts=[];
+ let bytes=0;
+ try{
+  for(;;){
+   const {done,value}=await reader.read();
+   if(done)break;
+   bytes+=value.byteLength;
+   if(bytes>BOUNDED_RESPONSE_MAX_BYTES){
+    // Request cancellation, but don't block owned cleanup on the stream.
+    void reader.cancel().catch(()=>{});
+    throw BOUNDED_RESPONSE_TOO_LARGE;
+   }
+   parts.push(decoder.decode(value,{stream:true}));
+  }
+  parts.push(decoder.decode());
+  return parts.join('');
+ }finally{reader.releaseLock();}
+}
 const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const OWNER=path.join(ROOT,'scripts/r125-windows-owned-process.py');
 const SENSOR=path.join(ROOT,'scripts/research/r125-gatec-v3-1-stale-only.py');
@@ -831,12 +861,19 @@ async function runOwnedGenericReview(args,{fetcher,timeoutMs}){
  write('REQUEST_ORIGINAL.txt',args.prompt);
  const previous=args.previousDesign==null?null:compileDesign(args.previousDesign);
  if(previous)write('PREVIOUS_SOURCE.json',JSON.stringify(args.previousDesign,null,2));
+ let dispatchedRequestSha256=null;
+ const trackedFetch=async(url,init)=>{
+  const wireSha256=shaText(init.body);
+  const response=await fetcher(url,init);
+  dispatchedRequestSha256=wireSha256;
+  return response;
+ };
  const proposal=await generateGenericReview({model:args.model,prompt:args.prompt,
-  boundsLimit:args.boundsLimit,previousDesign:args.previousDesign??null,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher,
+  boundsLimit:args.boundsLimit,previousDesign:args.previousDesign??null,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher:trackedFetch,
   onRawModelResponse:raw=>write('MODEL_RESPONSE_ORIGINAL.txt',raw)});
  write('B143_SOURCE_REVIEW_ONLY.json',JSON.stringify(proposal.design,null,2));
  const report={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',
-  sourceVerified:true,model:args.model,requestSha256:shaText(args.prompt),
+  sourceVerified:true,model:args.model,requestSha256:shaText(args.prompt),dispatchedRequestSha256,
   ...(previous?{generationMode:'revision',previousSourceSha256:previous.sourceSha256,previousGeometrySha256:previous.geometrySha256}:{}),
   sourceSha256:proposal.scene.sourceSha256,geometrySha256:proposal.scene.geometrySha256,
   voxels:proposal.scene.stats.voxels,worldContacts:0,worldWrites:0,constructionApproved:false,
@@ -860,13 +897,16 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  const settled=result?.modelPostCount===1&&result.unloadConfirmed===true&&
   result.ownedServiceStopConfirmed===true&&result.monitorStopConfirmed===true&&
   result.loadedModelObserved===true&&lockReleased===true;
- const ready=settled&&result.sourceVerified===true&&
+ const generic=request.schema==='mab-generic-review-request-v1';
+ const wireMatches=!generic||(SHA256_RE.test(request.requestSha256??'')&&
+  result?.dispatchedRequestSha256===request.requestSha256);
+ const ready=settled&&wireMatches&&result.sourceVerified===true&&
   result.requestSha256===request.briefSha256&&result.model===request.model&&
   (request.mode!=='revision'||(result.generationMode==='revision'&&result.previousSourceSha256===request.previousSourceSha256&&result.previousGeometrySha256===request.previousGeometrySha256))&&
   SHA256_RE.test(result.sourceSha256??'')&&SHA256_RE.test(result.geometrySha256??'');
  return {schema:'r125-studio-owned-result-v1',mode:request.schema==='mab-generic-review-request-v1'?(request.mode==='revision'?'generic-revision':'generic-review'):'new',
   status:ready?'SOURCE_READY_REVIEW_ONLY':result?.reason==='MONITOR_INTERRUPTED'?'INTERRUPTED':'HOLD',
-  reason:ready?null:result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
+  reason:ready?null:settled&&result?.sourceVerified===true&&!wireMatches?'STUDIO_WIRE_REQUEST_MISMATCH':result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
   ...(request.schema==='mab-generic-review-request-v1'&&!ready&&
     result?.reason==='ARCHITECTURE_PLAN_RUN_FAILED'&&GENERIC_SOURCE_FAILURE_CODES.has(result.reasonDetail)?
     {sourceFailureCode:result.reasonDetail}:{}),
@@ -882,6 +922,20 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   ...(result?.ownedProviderDiagnostics!==undefined?{ownedProviderDiagnostics:result.ownedProviderDiagnostics,ownedProviderStopReason:result.ownedProviderStopReason,transportFailureCode:result.transportFailureCode,transportFailurePhase:result.transportFailurePhase,transportFailureAtEpochMs:result.transportFailureAtEpochMs,monitorStopReason:result.monitorStopReason,monitorFailureDetail:result.monitorFailureDetail,monitorFaultClass:result.monitorFaultClass,monitorExitCode:result.monitorExitCode}:{}),
   artStatus:'NOT_REVIEWED',worldContacts:0,worldWrites:0,constructionApproved:false,
   executionAllowed:false,BuildPlan:{operations:[]},gates:Array(9).fill('BLOCKED')};
+}
+
+// Re-read the exact artifact Studio will import. A missing, altered or
+// substituted SOURCE is not ready merely because the earlier compile passed.
+export function verifyOwnedGenericReviewArtifact(request,result,outDir){
+ const saved=readJson(path.join(outDir,'RUN_REPORT.json'),1000000);
+ if(!SHA256_RE.test(request.requestSha256??'')||
+    saved.dispatchedRequestSha256!==request.requestSha256||
+    result.dispatchedRequestSha256!==request.requestSha256)
+  throw Error('STUDIO_WIRE_REQUEST_MISMATCH');
+ const scene=compileDesign(readJson(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),1000000));
+ if(scene.sourceSha256!==saved.sourceSha256||scene.sourceSha256!==result.sourceSha256||
+    scene.geometrySha256!==saved.geometrySha256||scene.geometrySha256!==result.geometrySha256)
+  throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
 }
 
 export async function runR125ArchitecturePlanOwned(args,{
@@ -1223,11 +1277,13 @@ export async function runR125ArchitecturePlanOwned(args,{
    if(!studio)return response;
    // Fetch resolves at headers. Keep the EXISTING monitor alive until the
    // entire response body has arrived, not just until headers are returned.
-   let raw;try{raw=await response.text();}catch(error){transportCode=transportFailureCode(error);transportPhase='BODY';transportFailureAtEpochMs=Date.now();throw error;}
+   let raw;try{raw=await (bounded?readBoundedResponse(response):response.text());}catch(error){
+    if(error===BOUNDED_RESPONSE_TOO_LARGE)throw Error('BOUNDED_RESPONSE_CAPTURE_TOO_LARGE');
+    transportCode=transportFailureCode(error);transportPhase='BODY';transportFailureAtEpochMs=Date.now();throw error;
+   }
    // Persist the received envelope before any post-response policy can reject it.
    // It is private diagnostic evidence, not an accepted SOURCE or calibration.
    if(bounded){
-    if(Buffer.byteLength(raw,'utf8')>4*1024*1024)throw Error('BOUNDED_RESPONSE_CAPTURE_TOO_LARGE');
     const dest=path.resolve(args.outDir);
     if(fs.lstatSync(dest).isSymbolicLink()||!fs.statSync(dest).isDirectory())throw Error('BOUNDED_RESPONSE_CAPTURE_DIR_INVALID');
     fs.writeFileSync(path.join(dest,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'),raw,{encoding:'utf8',flag:'wx',mode:0o600});
@@ -1520,6 +1576,7 @@ async function runOwnedCli(argv){
       shaText(fs.readFileSync(path.join(args.outDir,'REQUEST_ORIGINAL.txt'),'utf8'))!==request.briefSha256||
       !fs.statSync(path.join(args.outDir,'B143_SOURCE_REVIEW_ONLY.json')).isFile())
     throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
+   if(generic)verifyOwnedGenericReviewArtifact(request,result,args.outDir);
   }catch{result={...result,sourceVerified:false,reason:'STUDIO_RUN_ARTIFACT_MISMATCH'};}
   const receipt={...summarizeR125StudioRun(request,result,args.outDir,released),...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,resourceEvidenceSha256:result.resourceEvidenceSha256??null,responseFormatScope:result.responseFormatScope??null,boundedUsageStatus:result.boundedUsageStatus??null,actualTokenUsageVerified:result.actualTokenUsageVerified===true}:{})};
   // The GUI consumes stdout and shows only the HOLD reason. Preserve the

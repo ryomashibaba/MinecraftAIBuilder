@@ -189,7 +189,7 @@ test('owned generic runner stops before transport for mismatched request or leas
 
 test('owned generic lifecycle approves, monitors one POST, compiles, saves and settles', {timeout:15000}, async()=>{
  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
- const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun}=
+ const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun,verifyOwnedGenericReviewArtifact}=
   await import('../scripts/r125-local-architecture-plan-owned.mjs');
  const prompt='Create a freestanding stone sculpture with a square base.';
  const headSha='a'.repeat(40),model='qwen3:14b',digest='bdbd181c33f2ed1b31c972991882db3cf4d192569092138a7d29e973cd9debe8';
@@ -224,6 +224,20 @@ test('owned generic lifecycle approves, monitors one POST, compiles, saves and s
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8')).design.id,design.id);
   const receipt=summarizeR125StudioRun(request,result,outDir,true);
   assert.equal(receipt.mode,'generic-review');assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(receipt.runPath,outDir);
+  assert.equal(saved.dispatchedRequestSha256,request.requestSha256);
+  const alternate=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:31,height:20,depth:32},outDir});
+  assert.equal(alternate.briefSha256,request.briefSha256);
+  const mismatched=summarizeR125StudioRun(alternate,result,outDir,true);
+  assert.equal(mismatched.status,'HOLD');assert.equal(mismatched.reason,'STUDIO_WIRE_REQUEST_MISMATCH');assert.equal(mismatched.runPath,null);
+  assert.doesNotThrow(()=>verifyOwnedGenericReviewArtifact(request,result,outDir));
+  const sourcePath=path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json');
+  const canonical=fs.readFileSync(sourcePath,'utf8');
+  try {
+   // A valid SOURCE with the same voxels with a different identity must still fail.
+   fs.writeFileSync(sourcePath,JSON.stringify({...design,title:'Substituted title'}));
+   assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
+  }finally{fs.writeFileSync(sourcePath,canonical);}
+  assert.throws(()=>verifyOwnedGenericReviewArtifact(alternate,result,outDir),/STUDIO_WIRE_REQUEST_MISMATCH/);
   for(const [label,verifyApproval,reason] of [
    ['denied',async value=>{assert.equal(value.inputTokens,tokenObservation.inputUpperBound);return false;},'GENERIC_APPROVAL_DENIED'],
    ['error',async value=>{assert.equal(value.inputTokens,tokenObservation.inputUpperBound);throw Error('PRIVATE_TEST_FAILURE');},'GENERIC_APPROVAL_VERIFIER_ERROR']
@@ -307,7 +321,7 @@ test('generic HOLD receipts expose only known SOURCE failure codes',async()=>{
 test('generic revision receipts cannot be accepted as new generation and require original source identity',async()=>{
  const {prepareOwnedGenericReviewRequest,summarizeR125StudioRun}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
  const request=await prepareOwnedGenericReviewRequest({model:'qwen3:14b',prompt,headSha:'a'.repeat(40),previousDesign:design});
- const result={sourceVerified:true,model:request.model,requestSha256:request.briefSha256,
+ const result={sourceVerified:true,model:request.model,requestSha256:request.briefSha256,dispatchedRequestSha256:request.requestSha256,
   generationMode:'revision',previousSourceSha256:request.previousSourceSha256,
   previousGeometrySha256:request.previousGeometrySha256,sourceSha256:'b'.repeat(64),
   geometrySha256:'c'.repeat(64),modelPostCount:1,unloadConfirmed:true,
