@@ -1,0 +1,92 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {spawnSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
+import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
+
+const CLI=fileURLToPath(new URL('../scripts/v46-generic-replay.mjs',import.meta.url));
+const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'tide-pool',
+ title:'SECRET_FIXTURE_TITLE',brief:'A small stone sculpture.',bounds:{width:8,height:8,depth:8},
+ elements:[{id:'base',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[8,1,8]}],designOnly:true};
+const response=d=>JSON.stringify({design:d,explanation:'A stone sculpture.',assumptions:[]},null,2)+'\n';
+const wire=(content,finish_reason)=>JSON.stringify({choices:[{message:{content},finish_reason}]})+'\r\n';
+const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+
+function exercise(argv,{expectStatus,reason}){
+ const proc=spawnSync(process.execPath,[CLI,...argv],{encoding:'utf8',timeout:5000});
+ assert.equal(proc.error,undefined);
+ assert.equal(proc.status,expectStatus,proc.stdout+proc.stderr);
+ assert.equal(proc.stderr,'');
+ assert.doesNotMatch(proc.stdout,/SECRET_FIXTURE_TITLE|tide-pool|secret-artifact-path/);
+ const result=JSON.parse(proc.stdout);
+ assert.equal(result.reviewOnly,true);
+ assert.equal(result.worldContacts,0);
+ assert.equal(result.worldWrites,0);
+ assert.equal(result.modelPostCount,0);
+ if(reason){assert.equal(result.status,'HOLD');assert.equal(result.reason,reason);}
+ return result;
+}
+function withInput(contents,fn){
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mab-offline-cli-'));
+ const file=path.join(dir,'secret-artifact-path.json');
+ fs.writeFileSync(file,contents);
+ try{
+  fn(file,dir);
+  assert.deepEqual(fs.readFileSync(file),Buffer.from(contents));
+ }finally{fs.rmSync(dir,{recursive:true,force:true});}
+}
+const args=(file,bounds='8,8,8')=>['--envelope',file,'--bounds',bounds];
+
+test('CLI replay reports exact digests and review-only geometry without writing outputs',()=>{
+ const raw=response(design),envelope=wire(raw,'stop'),scene=compileDesign(design);
+ withInput(envelope,(file,dir)=>{
+  const r=exercise(args(file),{expectStatus:0});
+  assert.equal(r.status,'REPLAY_VALID_REVIEW_ONLY');
+  assert.equal(r.envelopeSha256,sha(envelope));assert.equal(r.responseSha256,sha(raw));
+  assert.equal(r.geometrySha256,scene.geometrySha256);assert.equal(r.sourceSha256,scene.sourceSha256);
+  assert.equal(r.voxels,64);
+  assert.deepEqual(fs.readdirSync(dir),[path.basename(file)]);
+ });
+});
+
+test('CLI replay preserves fixed B143 array-bounds rejection and never repeats inference',()=>{
+ withInput(wire(response({...design,bounds:[8,8,8]}),'stop'),file=>{
+  const r=exercise(args(file),{expectStatus:2,reason:'B143_BOUNDS_FIELDS'});
+  assert.equal('sourceSha256' in r,false);
+ });
+});
+
+test('CLI rejects a missing or non-stop provider finish reason',()=>{
+ for(const reason of [undefined,'length','content_filter']){
+  withInput(wire(response(design),reason),file=>exercise(args(file),{expectStatus:2,reason:'V46_GENERIC_REPLAY_NOT_COMPLETE'}));
+ }
+});
+
+test('CLI requires explicit XYZ limits and enforces them without accepting an alternate SOURCE',()=>{
+ withInput(wire(response({...design,bounds:{width:9,height:8,depth:8}}),'stop'),file=>{
+  exercise(['--envelope',file],{expectStatus:64,reason:'REPLAY_USAGE'});
+  exercise(args(file),{expectStatus:2,reason:'B198G_LOCAL_B143_BOUNDS_LIMIT_EXCEEDED'});
+ });
+});
+
+test('CLI fails closed for oversized, malformed and ambiguous captures without exposing them',()=>{
+ for(const [payload,reason] of [
+  ['SECRET_FIXTURE_TITLE','REPLAY_ENVELOPE_FILE'],
+  [Buffer.alloc(4*1024*1024+1),'REPLAY_ENVELOPE_FILE'],
+  [JSON.stringify({choices:[{},{}]}),'REPLAY_ENVELOPE_SHAPE'],
+  [Buffer.from([0xff,0x7b,0x7d]),'REPLAY_ENVELOPE_FILE']]){
+  withInput(payload,file=>exercise(args(file),{expectStatus:2,reason}));
+ }
+});
+
+test('CLI optional previous source enforces revision identity',()=>{
+ withInput(wire(response(design),'stop'),(file,dir)=>{
+  const previous=path.join(dir,'previous-only.json');
+  fs.writeFileSync(previous,JSON.stringify({...design,id:'prior-sculpture'}));
+  exercise([...args(file),'--previous-source',previous],{expectStatus:2,reason:'V46_GENERIC_REVISION_ID_CHANGED'});
+ });
+});
