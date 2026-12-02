@@ -23,7 +23,7 @@ test('generic authoring sends category-neutral instructions and explicit per-axi
  const input=JSON.parse(messages[1].content);
  assert.equal(input.creative_request,prompt);
  assert.deepEqual(input.effectiveBoundsLimit,{width:40,height:20,depth:50});
- assert.match(messages[0].content,/terrain, object, sculpture/);
+ assert.match(messages[0].content,/natural terrain, spacecraft, machines, creatures, sculptures, and composite worlds/);
  assert.match(messages[0].content,/EXACT keys design, explanation, assumptions/);
  assert.match(messages[0].content,/Prioritize design elements over prose/);
  assert.match(messages[0].content,/origin, size, center, radii, start, end, repeat.offset/);

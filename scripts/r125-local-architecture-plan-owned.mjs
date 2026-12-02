@@ -879,7 +879,7 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   loadedModelObserved:result?.loadedModelObserved===true,
   unloadConfirmed:result?.unloadConfirmed===true,ownedServiceStopConfirmed:result?.ownedServiceStopConfirmed===true,
   monitorStopConfirmed:result?.monitorStopConfirmed===true,projectLockReleased:lockReleased===true,
-  ...(result?.ownedProviderDiagnostics!==undefined?{ownedProviderDiagnostics:result.ownedProviderDiagnostics,ownedProviderStopReason:result.ownedProviderStopReason,transportFailureCode:result.transportFailureCode,transportFailurePhase:result.transportFailurePhase,monitorStopReason:result.monitorStopReason,monitorFailureDetail:result.monitorFailureDetail,monitorFaultClass:result.monitorFaultClass,monitorExitCode:result.monitorExitCode}:{}),
+  ...(result?.ownedProviderDiagnostics!==undefined?{ownedProviderDiagnostics:result.ownedProviderDiagnostics,ownedProviderStopReason:result.ownedProviderStopReason,transportFailureCode:result.transportFailureCode,transportFailurePhase:result.transportFailurePhase,transportFailureAtEpochMs:result.transportFailureAtEpochMs,monitorStopReason:result.monitorStopReason,monitorFailureDetail:result.monitorFailureDetail,monitorFaultClass:result.monitorFaultClass,monitorExitCode:result.monitorExitCode}:{}),
   artStatus:'NOT_REVIEWED',worldContacts:0,worldWrites:0,constructionApproved:false,
   executionAllowed:false,BuildPlan:{operations:[]},gates:Array(9).fill('BLOCKED')};
 }
@@ -1074,7 +1074,7 @@ export async function runR125ArchitecturePlanOwned(args,{
    monitorStopConfirmed:stopped?.monitorStopConfirmed===true,
    ...(bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stopped?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stopped?.providerStopReason)}:{})});
  }
- let posts=0,monitorFault=false,previous=pre,loadedSeen=false,faultStop=null,attempted=false,boundedUsage=null,transportCode=null,transportPhase=null,monitorStopReason=null,monitorFailureDetail=null;
+ let posts=0,monitorFault=false,previous=pre,loadedSeen=false,faultStop=null,attempted=false,boundedUsage=null,transportCode=null,transportPhase=null,transportFailureAtEpochMs=null,monitorStopReason=null,monitorFailureDetail=null;
  const monitoredFetch=async(url,init={})=>{
   if(url!=='http://127.0.0.1:11435/v1/chat/completions'||
      init.method!=='POST'||posts!==0||(bounded&&attempted)){
@@ -1219,11 +1219,11 @@ export async function runR125ArchitecturePlanOwned(args,{
    }).catch(()=>fault('RESOURCE_MONITOR_FAILED')).finally(()=>{pending=null;});
   },1000);
   try{
-   let response;try{response=await fetcher(url,{...init,signal});}catch(error){transportCode=transportFailureCode(error);transportPhase='HEADERS';throw error;}
+   let response;try{response=await fetcher(url,{...init,signal});}catch(error){transportCode=transportFailureCode(error);transportPhase='HEADERS';transportFailureAtEpochMs=Date.now();throw error;}
    if(!studio)return response;
    // Fetch resolves at headers. Keep the EXISTING monitor alive until the
    // entire response body has arrived, not just until headers are returned.
-   let raw;try{raw=await response.text();}catch(error){transportCode=transportFailureCode(error);transportPhase='BODY';throw error;}
+   let raw;try{raw=await response.text();}catch(error){transportCode=transportFailureCode(error);transportPhase='BODY';transportFailureAtEpochMs=Date.now();throw error;}
    // Persist the received envelope before any post-response policy can reject it.
    // It is private diagnostic evidence, not an accepted SOURCE or calibration.
    if(bounded){
@@ -1284,7 +1284,7 @@ export async function runR125ArchitecturePlanOwned(args,{
  let stop;
  try{stop=await service.stop(unloadConfirmed?'POST_COMPLETE_UNLOADED':'UNLOAD_UNCONFIRMED');}
  catch{stop=null;}
- const failureDetails=bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stop?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stop?.providerStopReason),transportFailureCode:transportCode,transportFailurePhase:transportPhase,monitorStopReason,monitorFailureDetail,monitorFaultClass:safeMonitorFault(stop?.monitorFaultClass),monitorExitCode:Number.isSafeInteger(stop?.monitorExitCode)?stop.monitorExitCode:null,loadedModelObserved:loadedSeen}:{};
+ const failureDetails=bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stop?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stop?.providerStopReason),transportFailureCode:transportCode,transportFailurePhase:transportPhase,transportFailureAtEpochMs,monitorStopReason,monitorFailureDetail,monitorFaultClass:safeMonitorFault(stop?.monitorFaultClass),monitorExitCode:Number.isSafeInteger(stop?.monitorExitCode)?stop.monitorExitCode:null,loadedModelObserved:loadedSeen}:{};
  if(studio&&posts===0)
   return hold(result?.reason??'NO_MODEL_POST',{
    modelPostCount:0,unloadConfirmed:false,ownedServiceStopConfirmed:stop?.ownerStopConfirmed===true,
@@ -1295,7 +1295,9 @@ export async function runR125ArchitecturePlanOwned(args,{
    'MODEL_UNLOAD_UNCONFIRMED':'OWNED_SERVICE_STOP_UNCONFIRMED',{
     modelPostCount:posts,unloadConfirmed,ownedServiceStopConfirmed:stop?.ownerStopConfirmed===true,
     monitorStopConfirmed:stop?.monitorStopConfirmed===true,
-    sourceStatus:result?.status??null,...failureDetails});
+    sourceStatus:result?.status??null,...failureDetails,
+    ...(bounded&&posts===1?{resourceEvidenceSha256:boundedPolicy.evidenceSha256,
+     responseFormatScope:boundedPolicy.evaluate(pre.observedResourcesMiB).responseFormatScope}:{})});
  }
  if(studio){
   if(!loadedSeen)return hold('ACTUAL_LOADED_MODEL_NOT_OBSERVED',{modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,sourceStatus:result?.status??null,...failureDetails});

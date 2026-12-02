@@ -103,6 +103,7 @@ if os.name == 'nt':
     in_job = signature('IsProcessInJob',
                        [w.HANDLE, w.HANDLE, c.POINTER(w.BOOL)], w.BOOL)
     wait_process = signature('WaitForSingleObject', [w.HANDLE, w.DWORD], w.DWORD)
+    get_exit_code = signature('GetExitCodeProcess', [w.HANDLE, c.POINTER(w.DWORD)], w.BOOL)
     open_process = signature('OpenProcess', [w.DWORD, w.BOOL, w.DWORD], w.HANDLE)
 
 
@@ -158,6 +159,7 @@ class OwnedProviderDiagnostics:
         self.thread = None
         self.target = os.environ.get('MAB_R125_PROVIDER_DIAGNOSTIC_PATH')
         self.service_pid = None
+        self.service_before_cleanup = None
 
     def persist(self):
         target = self.target
@@ -166,6 +168,7 @@ class OwnedProviderDiagnostics:
             return
         payload = {'schema': 'mab-r125-owned-provider-diagnostics-v1',
                    'ownerPid': os.getpid(), 'servicePid': self.service_pid,
+                   'serviceBeforeCleanup': self.service_before_cleanup,
                    'capturedAtUtc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
                    'diagnostics': {'classes': sorted(name for name, _ in self.patterns if name in self.found),
                                    'chunks': self.chunks, 'complete': self.complete}}
@@ -502,7 +505,11 @@ def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
         raise
     finally:
         try:
-            tree.close()
+            try:
+                if pid is not None:
+                    diagnostics.service_before_cleanup = observe_service_before_cleanup(tree.process, stop_reason)
+            finally:
+                tree.close()
         finally:
             close_handle(monitor_handle)
         # Emitted only after confirmed Job close, including exception paths.
@@ -514,6 +521,17 @@ def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
                               'port': 11435, 'jobClosed': True,
                               'stopReason': stop_reason,
                               'providerDiagnostics': diagnostics.summary()}), flush=True)
+
+
+def observe_service_before_cleanup(handle, stop_reason):
+    state = wait_process(handle, 0)
+    code = w.DWORD()
+    return {
+        'observedAtEpochMs': time.time_ns() // 1_000_000,
+        'state': {0: 'EXITED', 258: 'RUNNING'}.get(state, 'UNKNOWN'),
+        'exitCode': code.value if state == 0 and get_exit_code(handle, c.byref(code)) else None,
+        'portIdentityLost': stop_reason == 'OWNED_PORT_IDENTITY_MISMATCH',
+    }
 
 
 def _await_file(file):
@@ -537,6 +555,9 @@ def selftest():
                               diagnostics=diagnostics)
         if wait_process(diagnostic_tree.process, 5000) != 0:
             raise RuntimeError('OWNED_DIAGNOSTIC_CHILD_NOT_EXITED')
+        observation = observe_service_before_cleanup(diagnostic_tree.process, 'OWNED_PORT_IDENTITY_MISMATCH')
+        if (observation['state'], observation['exitCode'], observation['portIdentityLost']) != ('EXITED', 0, True):
+            raise RuntimeError('OWNED_PRE_CLEANUP_EXIT_OBSERVATION_FAILED')
     summary = diagnostics.summary()
     if summary['classes'] != ['MEMORY_ALLOCATION', 'PROVIDER_TIMEOUT'] or not summary['complete'] or summary['chunks'] < 2 or 'SECRET_PRIVATE_PATH' in json.dumps(summary):
         raise RuntimeError('OWNED_DIAGNOSTIC_PIPE_OR_PRIVACY_FAILED')
