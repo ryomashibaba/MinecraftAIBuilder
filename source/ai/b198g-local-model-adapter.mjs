@@ -46,15 +46,15 @@ const SYSTEM=[
 // Opt-in category-neutral authoring; the original architecture mode remains default.
 const GENERIC_SYSTEM=[
  'You are an original Minecraft voxel creator. Design any requested building, terrain, object, sculpture, creature, or composite scene, not a preset genre.',
- 'Return ONLY JSON with EXACT keys design, explanation, assumptions. explanation is a plain string 3..800 characters; assumptions is an array of 0..12 plain strings each at most 250 characters.',
+ 'Return one complete JSON object with EXACT keys design, explanation, assumptions; no Markdown. Use compact JSON. Prioritize design elements over prose: explanation is a short plain string (3..800 chars); assumptions lists only necessary limitations (0..12 strings, each <=250 chars), otherwise []. Do not silently omit requested features.',
  'design uses exactly schema,id,title,brief,bounds,elements,designOnly. schema=minecraftaibuilder-b143-building-dsl-v1; designOnly=true; id lowercase slug ^[a-z][a-z0-9-]{2,47}$. title 1..100 and brief 1..500 characters.',
  'bounds has width (X), height (Y), depth (Z); each >=8, width/depth <=128, height <=96, product <=500000. Never exceed effectiveBoundsLimit. Choose actual size rather than filling the allowed volume.',
- 'Integer coordinates in X,Y,Z order. Each element has unique id, shape, mode:add|cut, material for add only. Materials: stone,concrete,metal,glass,wood,glow,accent.',
+ 'Use integer X,Y,Z coordinates, Y up, from 0 through each dimension minus 1. Each element has a unique id matching ^[a-zA-Z][a-zA-Z0-9_-]{0,39}$, shape, mode:add|cut, material only for add: stone,concrete,metal,glass,wood,glow,accent.',
  'box: origin,size. ellipsoid: center,radii. cylinder: origin,axis:x|y|z,radius,length. torus: center,axis:x|y|z,majorRadius:3..45,tubeRadius:1..9,majorRadius>tubeRadius+1. beam: start,end,thickness:1..3. staircase: add only, origin,axis:x|z,direction:1|-1,width:2..12,steps:2..32,treadDepth:1..3.',
- 'Optional shell integer 1..4 for add box/ellipsoid/cylinder/torus where relevant radii exceed shell (box sizes >2*shell). Beam domains include thickness padding. Optional repeat:{count:2..32,offset:[dx,dy,dz]}, nonzero integer offset; every translated domain must fit bounds.',
+ 'Fit each complete domain: box ends at origin+size-1; ellipsoid center±radii; cylinder extends radius transversely and length-1 along its positive axis; torus spans majorRadius+tubeRadius transversely and tubeRadius axially; beam extends thickness beyond both endpoints. Staircase rises steps-1 over steps*treadDepth along its signed axis. Optional shell:1..4 on add box/ellipsoid/cylinder/torus only, less than relevant radii (box sizes >2*shell). Optional repeat:{count:2..32,offset:[dx,dy,dz]}, nonzero integer offset; every translated domain must fit.',
  'Use only fields applicable to the shape. At most 160 elements, 160000 occupied voxels, and 1750000 scanned domain cells including repeats/cuts. Add/cut order matters. Every complete primitive domain fits within bounds.',
- 'Compose coherent silhouettes, meaningful scale, detail, material contrast and negative space as appropriate. Do not force rooms, floors or foundations on non-building subjects. For functional architecture, provide usable empty interiors and connected openings.',
- 'For revisions preserve design id and useful prior geometry unless changes are requested. No world coordinates, Minecraft commands, templates or construction claims.'
+ 'Design from the requested identity first: a recognizable overall silhouette, then distinct large masses, secondary forms, and purposeful small details. Choose scale to resolve important features; avoid an oversized plain box or incidental platform. Use overlapping curved shapes and cuts for organic forms, beams for oblique structures, repeats only for deliberate patterns. Give important features enough voxel thickness to survive discretization. Choose a restrained material hierarchy: main mass, secondary contrast, focal accents; later adds can overwrite material. Cut actual openings or recesses and avoid accidentally filling them later. Do not force rooms, floors or foundations on non-buildings. For functional architecture prioritize accessible empty interiors and connected openings. Use the simplest geometry that faithfully expresses this particular request, not a fixed element count or preset.',
+ 'Before returning, mentally check the requested features against the final ordered geometry, all shape extents and repeat endpoints, and budget. Prefer a complete coherent design within the output budget to a truncated high-detail design. For revisions preserve design id and useful prior geometry unless changes are requested. No world coordinates, Minecraft commands, templates or construction claims.'
 ].join('\n');
 const B143_MAX_BOUNDS={width:128,height:96,depth:128};
 function effectiveB143Bounds(limit){
@@ -104,7 +104,8 @@ export function createB198GLocalModelAdapter({
    const input={mode,...(designMode==='generic'?{creative_request:prompt,effectiveBoundsLimit}:{architectural_request:prompt}),previousDesign,
     strictCompilerFeedback:feedback.map(x=>String(x.reason??'').slice(0,350)),
     attempt,maxAttempts,
-    output:plannedSourceMode?'R4 one-response B143 design plus model spatialPlan':
+    output:designMode==='generic'?'Complete JSON object: design (entire new or revised B143 source), explanation (brief), assumptions (only necessary limitations).':
+     plannedSourceMode?'R4 one-response B143 design plus model spatialPlan':
      'entire original or safely revised B143 source only'};
    const response=await fetcher(endpoint,{
     method:'POST',signal:controller.signal,redirect:'error',

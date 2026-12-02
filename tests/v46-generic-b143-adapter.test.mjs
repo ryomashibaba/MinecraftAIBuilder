@@ -24,6 +24,10 @@ test('generic authoring sends category-neutral instructions and explicit per-axi
  assert.equal(input.creative_request,prompt);
  assert.deepEqual(input.effectiveBoundsLimit,{width:40,height:20,depth:50});
  assert.match(messages[0].content,/terrain, object, sculpture/);
+ assert.match(messages[0].content,/EXACT keys design, explanation, assumptions/);
+ assert.match(messages[0].content,/Prioritize design elements over prose/);
+ assert.match(input.output,/Complete JSON object: design .* explanation .* assumptions/);
+ assert.doesNotMatch(input.output,/source only$/);
  assert.doesNotMatch(messages[0].content,/Original designs must be architectural/);
  assert.deepEqual(result.design,design);
  const scene=compileDesign(result.design);
@@ -52,6 +56,7 @@ test('legacy architecture remains default and unchanged',async()=>{
  await generate(request);
  assert.match(calls[0].body.messages[0].content,/Original designs must be architectural/);
  assert.equal(JSON.parse(calls[0].body.messages[1].content).architectural_request,prompt);
+ assert.equal(JSON.parse(calls[0].body.messages[1].content).output,'entire original or safely revised B143 source only');
  assert.equal(Object.hasOwn(JSON.parse(calls[0].body.messages[1].content),'effectiveBoundsLimit'),false);
 });
 test('generic cannot be combined with legacy planned architecture source mode',()=>{
