@@ -12,6 +12,7 @@ import uuid
 from unittest.mock import Mock
 
 from test_generic_real_compiler_roundtrip import GenericRealCompilerRoundtripTests
+from app import project_io
 from app.generic_run_import import RECEIPT_NAME, read_generic_run
 from app.revisions import assert_prepared_edit_scope
 from app.project_io import save_unapproved_draft, read_unapproved_draft, restore_previous_draft
@@ -37,6 +38,10 @@ def ui_callbacks():
     assert {node.name for node in methods}==names
     mock=ast.ClassDef(name='Callbacks',bases=[],keywords=[],body=methods,decorator_list=[])
     env=dict(globals())
+    # Newer Studio verifies the exact same file again on the main-thread
+    # completion callback. Run that production validator, not a stub.
+    if hasattr(project_io, 'confirm_unapproved_draft_snapshot'):
+        env['confirm_unapproved_draft_snapshot']=project_io.confirm_unapproved_draft_snapshot
     exec(compile(ast.fix_missing_locations(ast.Module(body=[mock],type_ignores=[])),str(path),'exec'),env)
     return env['Callbacks']
 
