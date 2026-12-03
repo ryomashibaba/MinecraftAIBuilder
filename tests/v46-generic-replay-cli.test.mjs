@@ -239,7 +239,7 @@ test('settled replay proves exact pinned predecessor across create, scoped edit,
  const editBox={min:[0,0,0],max:[2,2,2]};
  const revised={...design,elements:[...design.elements,
   {id:'accent',shape:'box',mode:'add',material:'glass',origin:[1,1,1],size:[1,1,1]}]};
- const capture=(name,next,previous=null)=>{
+ const capture=(name,next,previous=null,scoped=true)=>{
   const folder=path.join(dir,'secret-artifact-path-'+name);fs.mkdirSync(folder);
   const model='qwen3:14b',brief='synthetic offline '+name,requestSha256=sha('independently approved '+name);
   const boundsLimit={width:8,height:8,depth:8};
@@ -247,12 +247,12 @@ test('settled replay proves exact pinned predecessor across create, scoped edit,
    model,briefSha256:sha(brief),requestSha256,headSha:'a'.repeat(40),effectiveBoundsLimit:boundsLimit};
   const output=response(next),envelope=wire(output,'stop');
   const {scene,revisionDelta}=replayGenericReviewResponse(output,{finishReason:'stop',boundsLimit,
-   previousDesign:previous,editBox:previous?editBox:null});
+   previousDesign:previous,editBox:previous&&scoped?editBox:null});
   let additional={};
   if(previous){
    const before=compileDesign(previous);
-   Object.assign(request,{editBox,previousSourceSha256:before.sourceSha256,previousGeometrySha256:before.geometrySha256});
-   additional={generationMode:'revision',editBox,revisionDelta,
+   Object.assign(request,{...(scoped?{editBox}:{}),previousSourceSha256:before.sourceSha256,previousGeometrySha256:before.geometrySha256});
+   additional={generationMode:'revision',...(scoped?{editBox,revisionDelta}:{}),
     previousSourceSha256:before.sourceSha256,previousGeometrySha256:before.geometrySha256};
   }
   const report={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',sourceVerified:true,model,
@@ -305,6 +305,32 @@ test('settled replay proves exact pinned predecessor across create, scoped edit,
    assert.equal(Object.hasOwn(held,'verifiedPrior'),false);
   }
   exercise(lineage(base,edit),{expectStatus:2,reason:'REPLAY_SETTLED_LINEAGE_NOT_REVISION'});
+  // A valid unscoped run can be replayed and linked, but must never invent
+  // a claim that the saved records had a verified edit scope.
+  const unscoped=capture('unscoped',revised,design,false);
+  const plain=exercise(lineage(unscoped,base),{expectStatus:0});
+  assert.equal(plain.revisionDelta.scopeChecked,false);
+  assert.equal(plain.revisionDelta.outsideChanges,null);
+  assert.equal(plain.revisionDelta.counts.added,1);
+  for(const fakeScope of [{editBox:null},{revisionDelta:plain.revisionDelta},{editBox:null,
+   revisionDelta:{...plain.revisionDelta,scopeChecked:true,outsideChanges:0}}]){
+   const altered=capture('malformed-'+Object.keys(fakeScope).join('-'),revised,design,false);
+   const reportPath=path.join(altered.folder,'RUN_REPORT.json');
+   const receiptPath=path.join(altered.folder,'BOUNDED_OWNED_RESULT.json');
+   const reportText=JSON.stringify({...JSON.parse(fs.readFileSync(reportPath,'utf8')),...fakeScope});
+   fs.writeFileSync(reportPath,reportText);
+   const receipt={...JSON.parse(fs.readFileSync(receiptPath,'utf8')),...fakeScope};
+   receipt.boundedReplayEvidence.artifacts['RUN_REPORT.json']=sha(reportText);
+   const receiptText=JSON.stringify(receipt);
+   fs.writeFileSync(receiptPath,receiptText);
+   // This pin represents an independent capture of a malformed producer
+   // result, not an attempt to pass a changed file under the original pin.
+   const argv=lineage(altered,base);
+   argv[3]=sha(receiptText);
+   const held=exercise(argv,{expectStatus:2,reason:'REPLAY_SETTLED_ARTIFACT_MISMATCH'});
+   assert.equal(Object.hasOwn(held,'verifiedPrior'),false);
+   assert.equal(Object.hasOwn(held,'revisionDelta'),false);
+  }
   exercise([...edit.opts(),'--prior-settled-run',base.folder],{expectStatus:64,reason:'REPLAY_USAGE'});
   const wrongPin=lineage(edit,base);wrongPin[9]='0'.repeat(64);
   exercise(wrongPin,{expectStatus:2,reason:'REPLAY_SETTLED_RECEIPT_SHA256_MISMATCH'});

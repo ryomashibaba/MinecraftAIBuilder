@@ -127,11 +127,16 @@ function verifySettledRun(dir,receiptPin,requestPin){
     usage.schema!=='r125-bounded-response-usage-v1'||usage.allow!==true||usage.finishReason!=='stop')
   throw Error(artifactError);
  const previous=revision?json('PREVIOUS_SOURCE.json'):null;
+ const hasScope=Object.hasOwn(receipt,'editBox');
+ const scopeFields=['editBox','revisionDelta'];
  if(revision){
   const prevScene=compileDesign(previous);
   if(report.generationMode!=='revision'||![report,receipt].every(record=>
     prevScene.sourceSha256===record.previousSourceSha256&&prevScene.geometrySha256===record.previousGeometrySha256)||
-    !isDeepStrictEqual(report.editBox,receipt.editBox)||!isDeepStrictEqual(report.revisionDelta,receipt.revisionDelta))
+    ![report,receipt].every(record=>scopeFields.every(key=>Object.hasOwn(record,key)===hasScope))||
+    (hasScope&&(!receipt.editBox||typeof receipt.editBox!=='object'||!receipt.revisionDelta||
+     typeof receipt.revisionDelta!=='object'||!isDeepStrictEqual(report.editBox,receipt.editBox)||
+     !isDeepStrictEqual(report.revisionDelta,receipt.revisionDelta))))
    throw Error(artifactError);
  }else if([report,receipt].some(record=>['previousSourceSha256','previousGeometrySha256','editBox','revisionDelta']
    .some(key=>Object.hasOwn(record,key)))||Object.hasOwn(report,'generationMode')){
@@ -145,7 +150,7 @@ function verifySettledRun(dir,receiptPin,requestPin){
     scene.geometrySha256!==saved.geometrySha256||scene.sourceSha256!==receipt.sourceSha256||
     scene.geometrySha256!==receipt.geometrySha256||scene.sourceSha256!==report.sourceSha256||
     scene.geometrySha256!==report.geometrySha256||scene.stats.voxels!==report.voxels||
-    (receipt.editBox&&!isDeepStrictEqual(revisionDelta,receipt.revisionDelta))||revisionDelta?.outsideChanges>0)
+    (hasScope&&!isDeepStrictEqual(revisionDelta,receipt.revisionDelta))||revisionDelta?.outsideChanges>0)
   throw Error(artifactError);
  return {status:'REPLAY_VALID_REVIEW_ONLY',verification:'PINNED_SETTLED_RUN',receiptSha256:rec.sha256,
   requestSha256:receipt.requestSha256,envelopeSha256:envelopeSha,responseSha256,
