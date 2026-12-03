@@ -229,3 +229,87 @@ test('settled replay requires both independent pins and refuses raw-mode overrid
   exercise(invalid,{expectStatus:64,reason:'REPLAY_USAGE'});
  }
 });
+
+test('settled replay proves exact pinned predecessor across create, scoped edit, and reverse edit',async()=>{
+ const {emitStudioRunHandoff,reviewStudioRunForHandoff,summarizeR125StudioRun}=
+  await import('../scripts/r125-local-architecture-plan-owned.mjs');
+ const {replayGenericReviewResponse}=await import('../source/ai/v46-generic-review.mjs');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'mab-offline-lineage-'));
+ const clean=()=>fs.rmSync(dir,{recursive:true,force:true});
+ const editBox={min:[0,0,0],max:[2,2,2]};
+ const revised={...design,elements:[...design.elements,
+  {id:'accent',shape:'box',mode:'add',material:'glass',origin:[1,1,1],size:[1,1,1]}]};
+ const capture=(name,next,previous=null)=>{
+  const folder=path.join(dir,'secret-artifact-path-'+name);fs.mkdirSync(folder);
+  const model='qwen3:14b',brief='synthetic offline '+name,requestSha256=sha('independently approved '+name);
+  const boundsLimit={width:8,height:8,depth:8};
+  const request={schema:'mab-generic-review-request-v1',mode:previous?'revision':'creation',outDir:folder,
+   model,briefSha256:sha(brief),requestSha256,headSha:'a'.repeat(40),effectiveBoundsLimit:boundsLimit};
+  const output=response(next),envelope=wire(output,'stop');
+  const {scene,revisionDelta}=replayGenericReviewResponse(output,{finishReason:'stop',boundsLimit,
+   previousDesign:previous,editBox:previous?editBox:null});
+  let additional={};
+  if(previous){
+   const before=compileDesign(previous);
+   Object.assign(request,{editBox,previousSourceSha256:before.sourceSha256,previousGeometrySha256:before.geometrySha256});
+   additional={generationMode:'revision',editBox,revisionDelta,
+    previousSourceSha256:before.sourceSha256,previousGeometrySha256:before.geometrySha256};
+  }
+  const report={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',sourceVerified:true,model,
+   requestSha256:request.briefSha256,dispatchedRequestSha256:requestSha256,
+   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,
+   worldContacts:0,worldWrites:0,constructionApproved:false,executionAllowed:false,
+   artStatus:'NOT_REVIEWED',BuildPlan:{operations:[]},...additional};
+  const usage={schema:'r125-bounded-response-usage-v1',requestSha256,responseSha256:sha(envelope),allow:true,finishReason:'stop'};
+  const files={'RUN_REPORT.json':JSON.stringify(report),'REQUEST_ORIGINAL.txt':brief,
+   'B143_SOURCE_REVIEW_ONLY.json':JSON.stringify(next),'MODEL_RESPONSE_ORIGINAL.txt':output,
+   'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json':envelope,'BOUNDED_RESPONSE_USAGE.json':JSON.stringify(usage),
+   ...(previous?{'PREVIOUS_SOURCE.json':JSON.stringify(previous)}:{})};
+  for(const [file,body] of Object.entries(files))fs.writeFileSync(path.join(folder,file),body);
+  const lifecycle={...report,resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',modelPostCount:1,
+   loadedModelObserved:true,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,
+   boundedResponseUsageEvidence:usage};
+  const settled=reviewStudioRunForHandoff(request,lifecycle,folder);
+  const lines=[];
+  const receipt=emitStudioRunHandoff(folder,{...summarizeR125StudioRun(request,settled,folder,true),
+   resourceMode:lifecycle.resourceMode},true,line=>lines.push(JSON.parse(line)));
+  assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY',JSON.stringify(receipt));
+  assert.equal(lines.length,2);
+  const pin=lines[0];
+  return {folder,pin,scene,opts:(prefix='')=>['--'+prefix+'settled-run',folder,
+   '--'+prefix+'receipt-sha256',pin.receiptSha256,'--'+prefix+'request-sha256',pin.requestSha256]};
+ };
+ try{
+  const base=capture('base',design),edit=capture('edit',revised,design);
+  const undo=capture('undo',design,revised);
+  const unrelated=capture('unrelated',{...design,title:'SECRET_FIXTURE_TITLE changed title'});
+  assert.deepEqual(unrelated.scene.primitives,base.scene.primitives);
+  assert.notEqual(unrelated.scene.sourceSha256,base.scene.sourceSha256);
+  const lineage=(current,prior)=>[...current.opts(),...prior.opts('prior-')];
+  const one=exercise(lineage(edit,base),{expectStatus:0});
+  assert.equal(one.verifiedPrior.receiptSha256,base.pin.receiptSha256);
+  assert.equal(one.previousSourceSha256,base.scene.sourceSha256);
+  assert.equal(one.sourceSha256,edit.scene.sourceSha256);
+  assert.equal(one.revisionDelta.counts.added,1);
+  const back=exercise(lineage(undo,edit),{expectStatus:0});
+  assert.equal(back.verifiedPrior.sourceSha256,edit.scene.sourceSha256);
+  assert.equal(back.sourceSha256,base.scene.sourceSha256);
+  assert.equal(back.revisionDelta.counts.removed,1);
+  // Exact design linkage is not chronology. Any independently pinned
+  // restoration of the identical canonical SOURCE verifies the same base.
+  const restoredBase=exercise(lineage(edit,undo),{expectStatus:0});
+  assert.equal(restoredBase.verifiedPrior.receiptSha256,undo.pin.receiptSha256);
+  for(const wrongPrior of [unrelated,edit]){
+   const held=exercise(lineage(edit,wrongPrior),{expectStatus:2,reason:'REPLAY_SETTLED_LINEAGE_MISMATCH'});
+   assert.equal(Object.hasOwn(held,'sourceSha256'),false);
+   assert.equal(Object.hasOwn(held,'verifiedPrior'),false);
+  }
+  exercise(lineage(base,edit),{expectStatus:2,reason:'REPLAY_SETTLED_LINEAGE_NOT_REVISION'});
+  exercise([...edit.opts(),'--prior-settled-run',base.folder],{expectStatus:64,reason:'REPLAY_USAGE'});
+  const wrongPin=lineage(edit,base);wrongPin[9]='0'.repeat(64);
+  exercise(wrongPin,{expectStatus:2,reason:'REPLAY_SETTLED_RECEIPT_SHA256_MISMATCH'});
+  // Verify that a failed prior-artifact check withholds current-run success.
+  fs.appendFileSync(path.join(base.folder,'RUN_REPORT.json'),' ');
+  exercise(lineage(edit,base),{expectStatus:2,reason:'REPLAY_SETTLED_ARTIFACT_MISMATCH'});
+ }finally{clean();}
+});

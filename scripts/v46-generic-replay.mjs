@@ -9,6 +9,7 @@ import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 const MAX_ENVELOPE_BYTES=4*1024*1024;
 const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
 const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256>';
+const LINEAGE_USAGE='       Append --prior-settled-run <folder> --prior-receipt-sha256 <trusted-file-sha256> --prior-request-sha256 <expected-wire-sha256> to verify that one independently pinned run produced the exact B143 base of this revision. It does not establish run order.';
 const SETTLED_HELP='Preserve the owner CLI replay-pin JSON line separately at capture time. Use receiptSha256 from that line and the originally approved request SHA; a digest from the recovered bundle is not an independent pin. This mode is read-only and does not authorize a model or world action.';
 const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
 
@@ -73,16 +74,10 @@ const SETTLED_ARTIFACTS={
  'B143_SOURCE_REVIEW_ONLY.json':1024*1024,'MODEL_RESPONSE_ORIGINAL.txt':300000,
  'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json':MAX_ENVELOPE_BYTES,'BOUNDED_RESPONSE_USAGE.json':300000,
 };
-function settledReplay(argv){
- const values=new Map();
- for(let i=0;i<argv.length;i+=2){
-  const flag=argv[i],value=argv[i+1];
-  if(!['--settled-run','--receipt-sha256','--request-sha256'].includes(flag)||
-     !value||value.startsWith('--')||values.has(flag))throw Error('REPLAY_USAGE');
-  values.set(flag,value);
- }
- const dir=values.get('--settled-run'),receiptPin=values.get('--receipt-sha256'),requestPin=values.get('--request-sha256');
- if(!dir||!PIN.test(receiptPin??'')||!PIN.test(requestPin??''))throw Error('REPLAY_USAGE');
+const SETTLED_FLAGS=['--settled-run','--receipt-sha256','--request-sha256'];
+const PRIOR_FLAGS=SETTLED_FLAGS.map(flag=>'--prior-'+flag.slice(2));
+
+function verifySettledRun(dir,receiptPin,requestPin){
  const receiptError='REPLAY_SETTLED_RECEIPT_INVALID',artifactError='REPLAY_SETTLED_ARTIFACT_MISMATCH';
  try{if(!lstatSync(dir).isDirectory())throw Error();}catch{throw Error(receiptError);}
  const rec=readText(join(dir,'BOUNDED_OWNED_RESULT.json'),receiptError,300000,true);
@@ -155,14 +150,40 @@ function settledReplay(argv){
  return {status:'REPLAY_VALID_REVIEW_ONLY',verification:'PINNED_SETTLED_RUN',receiptSha256:rec.sha256,
   requestSha256:receipt.requestSha256,envelopeSha256:envelopeSha,responseSha256,
   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,
+  ...(revision?{previousSourceSha256:receipt.previousSourceSha256,
+   previousGeometrySha256:receipt.previousGeometrySha256}:{}),
   ...(revisionDelta?{revisionDelta}:{})};
+}
+
+function settledReplay(argv){
+ const allowed=new Set([...SETTLED_FLAGS,...PRIOR_FLAGS]),values=new Map();
+ for(let i=0;i<argv.length;i+=2){
+  const flag=argv[i],value=argv[i+1];
+  if(!allowed.has(flag)||!value||value.startsWith('--')||values.has(flag))throw Error('REPLAY_USAGE');
+  values.set(flag,value);
+ }
+ const main=SETTLED_FLAGS.map(flag=>values.get(flag)),prior=PRIOR_FLAGS.map(flag=>values.get(flag));
+ const wantPrior=prior.some(Boolean);
+ const valid=([dir,receiptPin,requestPin])=>Boolean(dir&&PIN.test(receiptPin??'')&&PIN.test(requestPin??''));
+ if(!valid(main)||wantPrior&&!valid(prior))throw Error('REPLAY_USAGE');
+ const current=verifySettledRun(...main);
+ if(!wantPrior)return current;
+ if(!current.previousSourceSha256)throw Error('REPLAY_SETTLED_LINEAGE_NOT_REVISION');
+ const predecessor=verifySettledRun(...prior);
+ if(current.receiptSha256===predecessor.receiptSha256||
+    current.previousSourceSha256!==predecessor.sourceSha256||
+    current.previousGeometrySha256!==predecessor.geometrySha256)
+  throw Error('REPLAY_SETTLED_LINEAGE_MISMATCH');
+ return {...current,verifiedPrior:{
+  receiptSha256:predecessor.receiptSha256,requestSha256:predecessor.requestSha256,
+  sourceSha256:predecessor.sourceSha256,geometrySha256:predecessor.geometrySha256}};
 }
 
 const schema='mab-generic-offline-replay-v1';
 const safety={reviewOnly:true,modelPostCount:0,worldContacts:0,worldWrites:0};
 function out(record){console.log(JSON.stringify({schema,...safety,...record}));}
 function run(){
- if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SETTLED_USAGE+'\n'+SCOPE_HELP+'\n'+SETTLED_HELP);return;}
+ if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SETTLED_USAGE+'\n'+LINEAGE_USAGE+'\n'+SCOPE_HELP+'\n'+SETTLED_HELP);return;}
  let envelopeSha256,previousSourceFileSha256;
  try{
   const argv=process.argv.slice(2);
@@ -194,7 +215,7 @@ function run(){
  }catch(error){
   const code=error?.message;
   // Do not echo JSON parse exceptions, paths, error details, or model text.
-  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH|SETTLED_(?:RECEIPT_INVALID|RECEIPT_SHA256_MISMATCH|REQUEST_SHA256_MISMATCH|ARTIFACT_MISMATCH))|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
+  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH|SETTLED_(?:RECEIPT_INVALID|RECEIPT_SHA256_MISMATCH|REQUEST_SHA256_MISMATCH|ARTIFACT_MISMATCH|LINEAGE_NOT_REVISION|LINEAGE_MISMATCH))|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
    ?code:'REPLAY_UNCLASSIFIED';
   out({status:'HOLD',reason,...(envelopeSha256?{envelopeSha256}:{}),
    ...(previousSourceFileSha256?{previousSourceFileSha256}:{}),
