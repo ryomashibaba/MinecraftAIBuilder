@@ -940,20 +940,41 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
 
 /** Only announce readiness if the exact reviewed receipt was stored.
  * An existing (even stale or empty) receipt is never overwritten. */
-export function publishBoundedStudioReceipt(outDir,receipt){
+function saveBoundedStudioReceipt(outDir,receipt){
  try{
   if(!fs.lstatSync(outDir).isDirectory())throw Error('RUN_DIRECTORY_NOT_REGULAR');
   const text=JSON.stringify(receipt,null,2);
   fs.writeFileSync(path.join(outDir,'BOUNDED_OWNED_RESULT.json'),text,
    {encoding:'utf8',flag:'wx',mode:0o600});
-  return receipt;
+  const capturePin=receipt.status==='SOURCE_READY_REVIEW_ONLY'&&
+   receipt.resourceMode==='BOUNDED_REAL_REQUEST_TRIAL'&&receipt.modelPostCount===1&&
+   receipt.boundedReplayEvidence?.schema==='mab-bounded-offline-replay-evidence-v1'&&
+   SHA256_RE.test(receipt.requestSha256??'')?{
+    schema:'mab-bounded-offline-replay-pin-v1',
+    receiptSha256:shaText(text),requestSha256:receipt.requestSha256
+   }:null;
+  return {receipt,capturePin};
  }catch{
   // Never hide the earlier true failure or retry the model because disk handoff failed.
-  if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')return receipt;
+  if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')return {receipt,capturePin:null};
   const {revisionDelta:discard,boundedReplayEvidence:discardReplay,...held}=receipt;
-  return {...held,status:'HOLD',reason:'STUDIO_RECEIPT_SAVE_FAILED',sourceVerified:false,
-   sourceSha256:null,geometrySha256:null,runPath:null};
+  return {receipt:{...held,status:'HOLD',reason:'STUDIO_RECEIPT_SAVE_FAILED',sourceVerified:false,
+   sourceSha256:null,geometrySha256:null,runPath:null},capturePin:null};
  }
+}
+
+export function publishBoundedStudioReceipt(outDir,receipt){
+ return saveBoundedStudioReceipt(outDir,receipt).receipt;
+}
+
+// A CLI caller can preserve the preceding pin outside the run folder now,
+// rather than compute a new "trusted" pin from the recovered folder later.
+// Studio continues to read and compare only the last, unchanged JSON record.
+export function emitStudioRunHandoff(outDir,receipt,publishBounded,writeLine=console.log){
+ const saved=publishBounded?saveBoundedStudioReceipt(outDir,receipt):{receipt,capturePin:null};
+ if(saved.capturePin)writeLine(JSON.stringify(saved.capturePin));
+ writeLine(JSON.stringify(saved.receipt));
+ return saved.receipt;
 }
 
 function readStudioArtifactText(file,maxBytes){
@@ -1737,8 +1758,8 @@ async function runOwnedCli(argv){
   }
   result=reviewStudioRunForHandoff(request,result,args.outDir);
   let receipt={...summarizeR125StudioRun(request,result,args.outDir,released),...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,resourceEvidenceSha256:result.resourceEvidenceSha256??null,responseFormatScope:result.responseFormatScope??null,boundedUsageStatus:result.boundedUsageStatus??null,actualTokenUsageVerified:result.actualTokenUsageVerified===true}:{})};
-  if(bounded&&result.modelPostCount===1)receipt=publishBoundedStudioReceipt(args.outDir,receipt);
-  console.log(JSON.stringify(receipt));if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')process.exitCode=2;
+  receipt=emitStudioRunHandoff(args.outDir,receipt,bounded&&result.modelPostCount===1);
+  if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')process.exitCode=2;
   return;
  }
  const controller=await createWindowsOwnedOllamaController({

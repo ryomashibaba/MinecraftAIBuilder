@@ -9,7 +9,7 @@ import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 const MAX_ENVELOPE_BYTES=4*1024*1024;
 const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
 const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256>';
-const SETTLED_HELP='Keep the receipt file SHA-256 separately at capture time; a digest from the recovered bundle is not an independent pin. This mode is read-only and does not authorize a model or world action.';
+const SETTLED_HELP='Preserve the owner CLI replay-pin JSON line separately at capture time. Use receiptSha256 from that line and the originally approved request SHA; a digest from the recovered bundle is not an independent pin. This mode is read-only and does not authorize a model or world action.';
 const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
 
 function options(argv){

@@ -330,16 +330,26 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
    assert.equal(result.boundedUsageStatus,'USAGE_UNVERIFIED');
   }
   const receipt={...summarizeR125StudioRun(request,handoff,outDir,true),resourceMode:handoff.resourceMode};
-  const {publishBoundedStudioReceipt}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
-  const receiptPath=path.join(outDir,'BOUNDED_OWNED_RESULT.json');
-  assert.deepEqual(publishBoundedStudioReceipt(outDir,receipt),receipt);
+  const {publishBoundedStudioReceipt,emitStudioRunHandoff}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+  const receiptPath=path.join(outDir,'BOUNDED_OWNED_RESULT.json'),captureLines=[];
+  assert.deepEqual(emitStudioRunHandoff(outDir,receipt,true,line=>captureLines.push(line)),receipt);
   const readyBytes=fs.readFileSync(receiptPath,'utf8');
-  assert.deepEqual(JSON.parse(readyBytes),receipt);
+  assert.equal(captureLines.length,2);
+  const [capture,last]=captureLines;
+  assert.deepEqual(JSON.parse(last),JSON.parse(readyBytes)); // Studio's parallel comparison
+  assert.deepEqual(JSON.parse(last),receipt);
+  const captured=JSON.parse(capture);
+  assert.deepEqual(captured,{
+   schema:'mab-bounded-offline-replay-pin-v1',
+   receiptSha256:createHash('sha256').update(readyBytes).digest('hex'),
+   requestSha256:request.requestSha256
+  });
+  assert.doesNotMatch(capture,/path|source|design|model|prompt|response/i);
   const {spawnSync}=await import('node:child_process');
   const {fileURLToPath:toPath}=await import('node:url');
   const replayScript=toPath(new URL('../scripts/v46-generic-replay.mjs',import.meta.url));
-  const pin=createHash('sha256').update(readyBytes).digest('hex');
-  const replay=(runFolder=outDir,receiptPin=pin,wirePin=request.requestSha256)=>
+  const pin=captured.receiptSha256;
+  const replay=(runFolder=outDir,receiptPin=pin,wirePin=captured.requestSha256)=>
    spawnSync(process.execPath,[replayScript,'--settled-run',runFolder,
     '--receipt-sha256',receiptPin,'--request-sha256',wirePin],{encoding:'utf8',timeout:5000});
   const replayResult=replay();
@@ -394,6 +404,14 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   assert.equal(saveHold.boundedReplayEvidence,undefined);
   assert.equal(fs.readFileSync(receiptPath,'utf8'),readyBytes);
   assert.equal(publishBoundedStudioReceipt(path.join(root,'missing'),receipt).status,'HOLD');
+  const blockedLines=[];
+  const blocked=emitStudioRunHandoff(outDir,receipt,true,line=>blockedLines.push(line));
+  assert.equal(blocked.status,'HOLD');
+  assert.deepEqual(blockedLines.map(line=>JSON.parse(line)),[blocked]);
+  assert.equal(fs.readFileSync(receiptPath,'utf8'),readyBytes);
+  const otherLines=[];
+  assert.deepEqual(emitStudioRunHandoff(outDir,receipt,false,line=>otherLines.push(line)),receipt);
+  assert.deepEqual(otherLines.map(line=>JSON.parse(line)),[receipt]);
   const priorHold={...saveHold,reason:'MONITOR_INTERRUPTED',status:'INTERRUPTED'};
   assert.deepEqual(publishBoundedStudioReceipt(outDir,priorHold),priorHold);
   assert.equal(posts,1);
