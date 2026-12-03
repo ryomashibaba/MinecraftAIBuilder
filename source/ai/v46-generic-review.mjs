@@ -10,11 +10,13 @@ import {compileDesign} from './b143-building-dsl.mjs';
  * A fixture transport is supported for offline tests, never proof of inference.
  */
 export async function generateGenericReview({
- model,endpoint,prompt,boundsLimit,previousDesign=null,
+ model,endpoint,prompt,boundsLimit,previousDesign=null,editBox=null,
  fetcher,signal,timeoutMs,maxOutputTokens,reasoningEffort,onRawModelResponse
 }={}){
  if(typeof fetcher!=='function')throw Error('V46_GENERIC_TRANSPORT_REQUIRED');
  if(signal?.aborted)throw Error('V46_GENERIC_CANCELLED');
+ const scope=editBox===null?null:scopedEditContext(previousDesign,editBox,boundsLimit);
+ if(scope)previousDesign=scope.previousDesign;
  let dispatched=false;
  const transport=async(url,init)=>{
   if(dispatched)throw Error('V46_GENERIC_SECOND_REQUEST');
@@ -29,10 +31,12 @@ export async function generateGenericReview({
  });
  const proposal=await generate({
   mode:previousDesign===null?'creation':'revision',prompt,boundsLimit,
-  previousDesign,attempt:1,maxAttempts:1
+  previousDesign,attempt:1,maxAttempts:1,...(scope?{editBox:scope.editBox}:{})
  });
  if(signal?.aborted)throw Error('V46_GENERIC_CANCELLED');
- return compileGenericProposal(proposal,previousDesign);
+ const result=compileGenericProposal(proposal,previousDesign);
+ return scope?{...result,editBox:scope.editBox,
+  revisionDelta:verifyScopedGeometry(scope,result.design,result.scene)}:result;
 }
 
 function compileGenericProposal(proposal,previousDesign){
@@ -49,6 +53,32 @@ function validEditBox(box){
  return box&&typeof box==='object'&&Object.keys(box).length===2&&
   Object.hasOwn(box,'min')&&Object.hasOwn(box,'max')&&point(box.min)&&
   point(box.max)&&maxCoord.every((_,i)=>box.min[i]<=box.max[i]);
+}
+
+const orderedAxes=['width','height','depth'];
+function scopedEditContext(previousDesign,editBox,boundsLimit){
+ if(!previousDesign||!validEditBox(editBox))throw Error('V46_GENERIC_REPLAY_EDIT_BOX');
+ const snapshot=structuredClone(previousDesign);
+ const previous=compileDesign(snapshot);
+ const box={min:[...editBox.min],max:[...editBox.max]};
+ const cap=effectiveB143Bounds(boundsLimit);
+ if(orderedAxes.some((key,i)=>box.max[i]>=snapshot.bounds[key]||snapshot.bounds[key]>cap[key]))
+  throw Error('V46_GENERIC_REPLAY_EDIT_BOX');
+ return {previousDesign:snapshot,previous,editBox:box};
+}
+
+function verifyScopedGeometry(scope,design,scene){
+ if(design.id!==scope.previousDesign.id)throw Error('V46_GENERIC_REVISION_ID_CHANGED');
+ if(orderedAxes.some(key=>design.bounds[key]!==scope.previousDesign.bounds[key]))
+  throw Error('V46_GENERIC_REVISION_BOUNDS_CHANGED');
+ const delta=revisionVoxelDelta(scope.previous,scene,scope.editBox);
+ if(delta.outsideChanges>0)throw Error('V46_GENERIC_REVISION_OUTSIDE_EDIT_BOX');
+ return delta;
+}
+
+// Revalidate persisted review artifacts against the original source and box.
+export function inspectScopedGenericRevision(previousDesign,design,editBox){
+ return verifyScopedGeometry(scopedEditContext(previousDesign,editBox),design,compileDesign(design));
 }
 
 // The pinned B143 compiler emits unique cells in Y, Z, X order. Merge the
@@ -128,6 +158,7 @@ export async function prepareGenericReviewRequest(options={}, {onWireBody=null}=
  return {schema:'mab-generic-review-request-v1',mode:input.mode,
   model:payload.model,endpoint:captured.endpoint,
   effectiveBoundsLimit:input.effectiveBoundsLimit,
+  ...(input.editBox?{editBox:input.editBox}:{}),
   maxOutputTokens:payload.max_tokens??null,
   requestSha256:createHash('sha256').update(captured.body).digest('hex'),
   modelPostCount:0};
@@ -147,7 +178,7 @@ export async function runGenericReviewUnderOwner(options={}, {
   throw Error('V46_GENERIC_EXISTING_OWNER_BINDINGS_REQUIRED');
  let dispatched=false;
  const checkedFetch=async(url,init)=>{
-  if(dispatched||init.method!=='POST'||init.redirect!=='error'||
+  if(dispatched||request.endpoint!==url||init.method!=='POST'||init.redirect!=='error'||
      createHash('sha256').update(String(init.body??'')).digest('hex')!==request.requestSha256)
    throw Error('V46_GENERIC_EXACT_REQUEST_MISMATCH');
   if(signal?.aborted||await projectLease.assertHeld()!==true)
@@ -155,7 +186,8 @@ export async function runGenericReviewUnderOwner(options={}, {
   const allowed=await verifyExactRequestApproval({requestSha256:request.requestSha256,
    model:request.model,endpoint:url,maxPosts:1,automaticRetries:0,
    purpose:'GENERIC_B143_REVIEW',mode:request.mode,
-   effectiveBoundsLimit:request.effectiveBoundsLimit});
+   effectiveBoundsLimit:request.effectiveBoundsLimit,
+   ...(request.editBox?{editBox:request.editBox}:{})});
   if(allowed!==true)throw Error('V46_GENERIC_EXACT_REQUEST_APPROVAL_REQUIRED');
   if(signal?.aborted||await projectLease.assertHeld()!==true)
    throw Error('V46_GENERIC_OWNER_CANCELLED_OR_LEASE_LOST');

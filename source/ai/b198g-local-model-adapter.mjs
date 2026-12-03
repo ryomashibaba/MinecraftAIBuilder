@@ -103,7 +103,7 @@ export function createB198GLocalModelAdapter({
   maxOutputTokens<256||maxOutputTokens>16384))
   refuse('INVALID_MAX_OUTPUT_TOKENS');
  return async function sourceGenerator({
-  mode,prompt,previousDesign=null,feedback=[],attempt=1,maxAttempts=2,boundsLimit=undefined
+  mode,prompt,previousDesign=null,feedback=[],attempt=1,maxAttempts=2,boundsLimit=undefined,editBox=undefined
  }={}){
   if(!['creation','revision'].includes(mode)||typeof prompt!=='string'||
     prompt.length<8||prompt.length>8000)
@@ -111,11 +111,14 @@ export function createB198GLocalModelAdapter({
   if(!Array.isArray(feedback)||feedback.length>3)
     refuse('FEEDBACK_BOUNDS');
   if(designMode!=='generic'&&boundsLimit!==undefined)refuse('BOUNDS_LIMIT_REQUIRES_GENERIC_MODE');
+  if(editBox!==undefined&&(designMode!=='generic'||mode!=='revision'))refuse('EDIT_BOX_REQUIRES_GENERIC_REVISION');
   const effectiveBoundsLimit=designMode==='generic'?effectiveB143Bounds(boundsLimit):null;
   const controller=new AbortController();
   const timer=setTimeout(()=>controller.abort(),timeoutMs);
   try{
    const input={mode,...(designMode==='generic'?{creative_request:prompt,effectiveBoundsLimit}:{architectural_request:prompt}),previousDesign,
+    ...(editBox===undefined?{}:{editBox,
+     editBoxContract:'Inclusive XYZ block coordinates. Keep the original bounds. Only add, remove, or replace occupied blocks within this box. Return the entire revised design.'}),
     strictCompilerFeedback:feedback.map(x=>String(x.reason??'').slice(0,350)),
     attempt,maxAttempts,
     output:designMode==='generic'?'Complete JSON object: design (entire new or revised B143 source), explanation (brief), assumptions (only necessary limitations).':

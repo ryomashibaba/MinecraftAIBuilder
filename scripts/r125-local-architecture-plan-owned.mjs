@@ -13,7 +13,7 @@ import {randomBytes,createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory} from './r125-local-architecture-plan-run.mjs';
 import {createR125ArchitecturePlanLocalAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
-import {generateGenericReview,prepareGenericReviewRequest} from '../source/ai/v46-generic-review.mjs';
+import {generateGenericReview,inspectScopedGenericRevision,prepareGenericReviewRequest} from '../source/ai/v46-generic-review.mjs';
 import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
 import {checkExactHeadCi} from './r125-v4j-safe-ci-gate.mjs';
 import {createStudioBoundedPolicy} from './r125-studio-bounded-policy.mjs';
@@ -842,10 +842,10 @@ export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {on
   maxOutputTokens:MAX_OUTPUT_TOKENS,modelPostCount:0};
 }
 /** Offline generic request using the same owned endpoint/model/settings. */
-export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit,outDir,previousDesign=null}={}, {onWireBody=null}={}){
+export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit,outDir,previousDesign=null,editBox=null}={}, {onWireBody=null}={}){
  if(model!==MODEL||!HEAD_RE.test(headSha??''))throw Error('GENERIC_OWNED_REQUEST_INVALID');
  const previous=previousDesign===null?null:compileDesign(previousDesign);
- const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,previousDesign,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS},{onWireBody});
+ const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,previousDesign,editBox,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS},{onWireBody});
  return {...request,purpose:'GENERIC_B143_REVIEW',headSha,briefSha256:shaText(prompt),
   ...(previous?{previousSourceSha256:previous.sourceSha256,previousGeometrySha256:previous.geometrySha256}:{}),
   ...(outDir?{outDir:path.resolve(outDir)}:{})};
@@ -869,12 +869,13 @@ async function runOwnedGenericReview(args,{fetcher,timeoutMs}){
   return response;
  };
  const proposal=await generateGenericReview({model:args.model,prompt:args.prompt,
-  boundsLimit:args.boundsLimit,previousDesign:args.previousDesign??null,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher:trackedFetch,
+  boundsLimit:args.boundsLimit,previousDesign:args.previousDesign??null,editBox:args.editBox??null,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher:trackedFetch,
   onRawModelResponse:raw=>write('MODEL_RESPONSE_ORIGINAL.txt',raw)});
  write('B143_SOURCE_REVIEW_ONLY.json',JSON.stringify(proposal.design,null,2));
  const report={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',
   sourceVerified:true,model:args.model,requestSha256:shaText(args.prompt),dispatchedRequestSha256,
   ...(previous?{generationMode:'revision',previousSourceSha256:previous.sourceSha256,previousGeometrySha256:previous.geometrySha256}:{}),
+  ...(proposal.editBox?{editBox:proposal.editBox,revisionDelta:proposal.revisionDelta}:{}),
   sourceSha256:proposal.scene.sourceSha256,geometrySha256:proposal.scene.geometrySha256,
   voxels:proposal.scene.stats.voxels,worldContacts:0,worldWrites:0,constructionApproved:false,
   executionAllowed:false,artStatus:'NOT_REVIEWED',BuildPlan:{operations:[]}};
@@ -893,7 +894,7 @@ const GENERIC_SOURCE_FAILURE_CODES=new Set([
  'B198A_MISSING_DESIGN_OBJECT','B198A_EXPLANATION_MISSING','B198A_UNTRUSTED_ASSUMPTIONS',
  'B198G_LOCAL_B143_BOUNDS_LIMIT_EXCEEDED','B198G_LOCAL_TRUNCATED_MODEL_RESPONSE',
  'B198G_LOCAL_GENERIC_RESPONSE_NOT_COMPLETE',
- 'V46_GENERIC_REVISION_ID_CHANGED'
+ 'V46_GENERIC_REVISION_ID_CHANGED','V46_GENERIC_REVISION_BOUNDS_CHANGED','V46_GENERIC_REVISION_OUTSIDE_EDIT_BOX'
 ]);
 export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  const settled=result?.modelPostCount===1&&result.unloadConfirmed===true&&
@@ -902,19 +903,22 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
  const generic=request.schema==='mab-generic-review-request-v1';
  const wireMatches=!generic||(SHA256_RE.test(request.requestSha256??'')&&
   result?.dispatchedRequestSha256===request.requestSha256);
- const ready=settled&&wireMatches&&result.sourceVerified===true&&
+ const scopeMatches=!request.editBox||(JSON.stringify(result?.editBox)===JSON.stringify(request.editBox)&&
+  result?.revisionDelta?.scopeChecked===true&&result.revisionDelta.outsideChanges===0);
+ const ready=settled&&wireMatches&&scopeMatches&&result.sourceVerified===true&&
   result.requestSha256===request.briefSha256&&result.model===request.model&&
   (request.mode!=='revision'||(result.generationMode==='revision'&&result.previousSourceSha256===request.previousSourceSha256&&result.previousGeometrySha256===request.previousGeometrySha256))&&
   SHA256_RE.test(result.sourceSha256??'')&&SHA256_RE.test(result.geometrySha256??'');
  return {schema:'r125-studio-owned-result-v1',mode:request.schema==='mab-generic-review-request-v1'?(request.mode==='revision'?'generic-revision':'generic-review'):'new',
   status:ready?'SOURCE_READY_REVIEW_ONLY':result?.reason==='MONITOR_INTERRUPTED'?'INTERRUPTED':'HOLD',
-  reason:ready?null:settled&&result?.sourceVerified===true&&!wireMatches?'STUDIO_WIRE_REQUEST_MISMATCH':result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
+  reason:ready?null:settled&&result?.sourceVerified===true&&!scopeMatches?'STUDIO_REVISION_SCOPE_UNVERIFIED':settled&&result?.sourceVerified===true&&!wireMatches?'STUDIO_WIRE_REQUEST_MISMATCH':result?.reason??result?.status??'EXECUTION_NOT_SETTLED',
   ...(request.schema==='mab-generic-review-request-v1'&&!ready&&
     result?.reason==='ARCHITECTURE_PLAN_RUN_FAILED'&&GENERIC_SOURCE_FAILURE_CODES.has(result.reasonDetail)?
     {sourceFailureCode:result.reasonDetail}:{}),
   headSha:request.headSha,model:request.model,modelDigest:MODEL_DIGEST,
   briefSha256:request.briefSha256,requestSha256:request.requestSha256,
   ...(request.mode==='revision'?{previousSourceSha256:request.previousSourceSha256,previousGeometrySha256:request.previousGeometrySha256}:{}),
+  ...(request.editBox?{editBox:request.editBox,...(ready?{revisionDelta:result.revisionDelta}:{})}:{}),
   runPath:ready?runPath:null,sourceVerified:ready,
   sourceSha256:ready?result.sourceSha256:null,geometrySha256:ready?result.geometrySha256:null,
   modelPostCount:result?.modelPostCount??0,automaticRetries:0,
@@ -934,10 +938,21 @@ export function verifyOwnedGenericReviewArtifact(request,result,outDir){
     saved.dispatchedRequestSha256!==request.requestSha256||
     result.dispatchedRequestSha256!==request.requestSha256)
   throw Error('STUDIO_WIRE_REQUEST_MISMATCH');
- const scene=compileDesign(readJson(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),1000000));
+ const source=readJson(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),1000000);
+ const scene=compileDesign(source);
  if(scene.sourceSha256!==saved.sourceSha256||scene.sourceSha256!==result.sourceSha256||
     scene.geometrySha256!==saved.geometrySha256||scene.geometrySha256!==result.geometrySha256)
   throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
+ if(request.editBox){
+  const previous=readJson(path.join(outDir,'PREVIOUS_SOURCE.json'),1000000);
+  const before=compileDesign(previous);
+  if(before.sourceSha256!==request.previousSourceSha256||before.geometrySha256!==request.previousGeometrySha256||
+     JSON.stringify(saved.editBox)!==JSON.stringify(request.editBox)||JSON.stringify(result.editBox)!==JSON.stringify(request.editBox))
+   throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
+  const delta=inspectScopedGenericRevision(previous,source,request.editBox);
+  if(JSON.stringify(delta)!==JSON.stringify(saved.revisionDelta)||JSON.stringify(delta)!==JSON.stringify(result.revisionDelta))
+   throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
+ }
 }
 
 export async function runR125ArchitecturePlanOwned(args,{
@@ -970,10 +985,10 @@ export async function runR125ArchitecturePlanOwned(args,{
   let valid=false;
   try{
    const prepare=generic?prepareOwnedGenericReviewRequest:prepareR125StudioNewRequest;
-   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,...(generic?{boundsLimit:args.boundsLimit,outDir:args.outDir,previousDesign:args.previousDesign}:{})},
+   const prepared=await prepare({model:args.model,prompt:args.prompt,headSha:service.headSha,...(generic?{boundsLimit:args.boundsLimit,outDir:args.outDir,previousDesign:args.previousDesign,editBox:args.editBox}:{})},
     {onWireBody:body=>{studioWireBody=body;}});
    valid=JSON.stringify(prepared)===JSON.stringify(studioRequest)&&
-    Object.keys(args).every(k=>(generic?['model','prompt','outDir','boundsLimit','previousDesign']:['model','prompt','outDir']).includes(k))&&
+    Object.keys(args).every(k=>(generic?['model','prompt','outDir','boundsLimit','previousDesign','editBox']:['model','prompt','outDir']).includes(k))&&
     typeof projectLease?.assertHeld==='function'&&await projectLease.assertHeld()===true;
   }catch{}
   if(!valid){
@@ -1376,9 +1391,9 @@ export async function runR125ArchitecturePlanOwned(args,{
 
 export function parseOwnedArgs(argv,{generic=false}={}){
  const values={};
- if(argv.length!==6&&!(generic&&[8,10].includes(argv.length)))
-  throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR [--bounds X,Y,Z] [--previous-source FILE] (generic only)');
- const allowed=['--model','--prompt','--out',...(generic?['--bounds','--previous-source']:[])];
+ if(argv.length!==6&&!(generic&&[8,10,12].includes(argv.length)))
+  throw Error('USAGE --model qwen3:14b --prompt TEXT --out PRIVATE_NEW_DIR [--bounds X,Y,Z] [--previous-source FILE [--edit-box X,Y,Z:X,Y,Z]] (generic only)');
+ const allowed=['--model','--prompt','--out',...(generic?['--bounds','--previous-source','--edit-box']:[])];
  for(let i=0;i<argv.length;i+=2){
   if(!allowed.includes(argv[i])||Object.hasOwn(values,argv[i])||!argv[i+1])
    throw Error('OWNED_ARCHPLAN_ARGUMENTS_INVALID');
@@ -1410,8 +1425,15 @@ export function parseOwnedArgs(argv,{generic=false}={}){
    compileDesign(previousDesign);
   }finally{fs.closeSync(fd);}
  }
+ let editBox;
+ if(Object.hasOwn(values,'--edit-box')){
+  const pair=values['--edit-box'].split(':').map(s=>s.split(','));
+  if(!previousDesign||pair.length!==2||pair.some(x=>x.length!==3||!x.every(v=>/^(?:0|[1-9][0-9]{0,2})$/.test(v))))
+   throw Error('GENERIC_EDIT_BOX_INVALID');
+  editBox={min:pair[0].map(Number),max:pair[1].map(Number)};
+ }
  return {model:values['--model'],prompt:values['--prompt'],outDir:values['--out'],
-  ...(boundsLimit?{boundsLimit}:{}),...(previousDesign?{previousDesign}:{})};
+  ...(boundsLimit?{boundsLimit}:{}),...(previousDesign?{previousDesign}:{}),...(editBox?{editBox}:{})};
 }
 
 const GENERIC_SHARED_LOCKS=['.strata-desktop-active.lock','.strata-pilot-active.lock','.strata-tps-ollama-active.lock'];

@@ -187,7 +187,7 @@ test('owned generic runner stops before transport for mismatched request or leas
  assert.equal(stops,2);
 });
 
-for(const scenario of ['success','array-bounds','missing-finish','content-filter','length'])
+for(const scenario of ['success','array-bounds','missing-finish','content-filter','length','scoped-pass','scoped-outside','scoped-bounds'])
 test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, async()=>{
  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
  const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun,verifyOwnedGenericReviewArtifact}=
@@ -196,7 +196,10 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
  const headSha='a'.repeat(40),model='qwen3:14b',digest='bdbd181c33f2ed1b31c972991882db3cf4d192569092138a7d29e973cd9debe8';
  const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'square-sculpture',title:'Square sculpture',brief:'A square stone sculpture.',bounds:{width:8,height:8,depth:8},elements:[{id:'base',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[8,1,8]}],designOnly:true};
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-v46-owned-generic-')),outDir=path.join(root,'run');
- const request=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:32,height:20,depth:32},outDir});
+ const scoped=scenario.startsWith('scoped-');
+ const box={min:[1,1,1],max:[2,2,2]};
+ const editOptions=scoped?{previousDesign:design,editBox:box}:{};
+ const request=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:32,height:20,depth:32},outDir,...editOptions});
  let seq=0,posts=0,approvals=0,stops=0,loaded=false,observedResolve;
  const observed=new Promise(resolve=>{observedResolve=resolve;});
  const controller={headSha,port:11435,servicePid:5001,supervisorPid:5000,monitorPid:4999,monitorId:'a'.repeat(32),killOnCloseJob:true,configuredContextLength:16384,ollamaExecutableSha256:'d'.repeat(64),configuredParallelRequests:1,configuredMaxLoadedModels:1,configuredKeepAliveSeconds:0,cloudDisabled:true,configuredFlashAttention:false,configuredKvCacheType:'f16',configuredGpuOverheadBytes:0,configuredScheduleSpread:false,configuredMaxQueue:1,
@@ -204,11 +207,16 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   async stop(){stops++;return {ownerStopConfirmed:true,monitorStopConfirmed:true};}};
  const history={runtimeSha256:controller.ollamaExecutableSha256,modelDigest:digest,contextLength:16384,maxOutputTokens:4096,responseFormat:'json_schema',responseFormatScope:'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED',kvCacheType:'f16',flashAttention:false,parallel:1,maxLoadedModels:1,evidenceSha256:'c'.repeat(64),start:{ramFree:14000,commitHeadroom:33000,gpuFree:16003,gpuTotal:16384},minimum:{ramFree:11000,commitHeadroom:22000,gpuFree:3650,gpuTotal:16384},placement:{sizeBytes:12949368339,sizeVramBytes:12949368339}};
  const tokenObservation={requestSha256:request.requestSha256,modelDigest:digest,runtimeSha256:controller.ollamaExecutableSha256,inputUpperBound:6000};
- const boundedStudio={async loadEvidence({request:boundRequest,wireBody,modelDigest,runtimeSha256,contextLength,maxOutputTokens,responseFormat}){assert.equal(boundRequest.requestSha256,request.requestSha256);assert.equal(createHash('sha256').update(wireBody).digest('hex'),request.requestSha256);assert.equal(modelDigest,digest);assert.equal(runtimeSha256,controller.ollamaExecutableSha256);assert.equal(contextLength,16384);assert.equal(maxOutputTokens,4096);assert.equal(responseFormat,'json_object');return {schema:'r125-studio-bounded-private-evidence-v1',provenanceVerified:true,headSha,requestSha256:request.requestSha256,history,tokenObservation,responseFormatScope:'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED'};},async verifyApproval(value){approvals++;assert.equal(value.purpose,'GENERIC_B143_REVIEW');assert.equal(value.mode,'creation');assert.equal(value.responseFormat,'json_object');assert.equal(value.responseFormatScope,'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED');assert.equal(value.requestSha256,request.requestSha256);assert.equal(value.inputTokens,tokenObservation.inputUpperBound);assert.equal(value.headSha,headSha);assert.equal(value.outDir,outDir);assert.equal(value.model,model);assert.equal(value.modelDigest,digest);assert.equal(value.endpoint,request.endpoint);assert.equal(value.briefSha256,request.briefSha256);assert.equal(value.ollamaExecutableSha256,controller.ollamaExecutableSha256);assert.equal(value.contextLength,16384);assert.equal(value.maxOutputTokens,4096);assert.equal(value.maxPosts,1);assert.equal(value.automaticRetries,0);assert.deepEqual(value.effectiveBoundsLimit,request.effectiveBoundsLimit);assert.equal(createHash('sha256').update(value.wireBody).digest('hex'),request.requestSha256);assert.equal(value.resourceBudgetMiB.gpuFree,15425);assert.equal(value.inferenceMemoryPeakCalibrated,false);return true;}};
+ const boundedStudio={async loadEvidence({request:boundRequest,wireBody,modelDigest,runtimeSha256,contextLength,maxOutputTokens,responseFormat}){assert.equal(boundRequest.requestSha256,request.requestSha256);assert.equal(createHash('sha256').update(wireBody).digest('hex'),request.requestSha256);assert.equal(modelDigest,digest);assert.equal(runtimeSha256,controller.ollamaExecutableSha256);assert.equal(contextLength,16384);assert.equal(maxOutputTokens,4096);assert.equal(responseFormat,'json_object');return {schema:'r125-studio-bounded-private-evidence-v1',provenanceVerified:true,headSha,requestSha256:request.requestSha256,history,tokenObservation,responseFormatScope:'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED'};},async verifyApproval(value){approvals++;assert.equal(value.purpose,'GENERIC_B143_REVIEW');assert.equal(value.mode,scoped?'revision':'creation');assert.equal(value.responseFormat,'json_object');assert.equal(value.responseFormatScope,'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED');assert.equal(value.requestSha256,request.requestSha256);assert.equal(value.inputTokens,tokenObservation.inputUpperBound);assert.equal(value.headSha,headSha);assert.equal(value.outDir,outDir);assert.equal(value.model,model);assert.equal(value.modelDigest,digest);assert.equal(value.endpoint,request.endpoint);assert.equal(value.briefSha256,request.briefSha256);assert.equal(value.ollamaExecutableSha256,controller.ollamaExecutableSha256);assert.equal(value.contextLength,16384);assert.equal(value.maxOutputTokens,4096);assert.equal(value.maxPosts,1);assert.equal(value.automaticRetries,0);assert.deepEqual(value.effectiveBoundsLimit,request.effectiveBoundsLimit);assert.equal(createHash('sha256').update(value.wireBody).digest('hex'),request.requestSha256);assert.equal(value.resourceBudgetMiB.gpuFree,15425);assert.equal(value.inferenceMemoryPeakCalibrated,false);return true;}};
  const fetcher=async(url,init)=>{
   if(init.method==='POST'){
    assert.equal(url,request.endpoint);assert.equal(createHash('sha256').update(init.body).digest('hex'),request.requestSha256);assert.equal(JSON.parse(init.body).response_format.type,'json_object');posts++;loaded=true;
-   const offeredDesign=scenario==='array-bounds'?{...design,bounds:[8,8,8]}:design;
+   const scopedFill={id:'accent',shape:'box',mode:'add',material:'glass',origin:scenario==='scoped-outside'?[3,1,1]:[1,1,1],size:[1,1,1]};
+   const input=JSON.parse(JSON.parse(init.body).messages[1].content);
+   if(scoped)assert.deepEqual(input.editBox,box); else assert.equal(Object.hasOwn(input,'editBox'),false);
+   const offeredDesign=scenario==='array-bounds'?{...design,bounds:[8,8,8]}:
+    scenario==='scoped-bounds'?{...design,bounds:{width:9,height:8,depth:8}}:
+    scoped?{...design,elements:[...design.elements,scopedFill]}:design;
    const finishReason={length:'length','content-filter':'content_filter'}[scenario]??
     (scenario==='missing-finish'?undefined:'stop');
    return {ok:true,status:200,async text(){let timer;try{await Promise.race([observed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_NOT_OBSERVED')),4000);})]);}finally{clearTimeout(timer);}loaded=false;return JSON.stringify({choices:[{message:{content:JSON.stringify({design:offeredDesign,explanation:'A stone sculpture.',assumptions:[]})},finish_reason:finishReason}],usage:{prompt_tokens:4000,completion_tokens:1000}});}};
@@ -219,11 +227,11 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   return {ok:true,json:async()=>({models:[]})};
  };
  try{
-  const result=await runR125ArchitecturePlanOwned({model,prompt,outDir,boundsLimit:request.effectiveBoundsLimit},{controller,studioRequest:request,projectLease:{assertHeld:async()=>true},boundedStudio,fetcher});
+  const result=await runR125ArchitecturePlanOwned({model,prompt,outDir,boundsLimit:request.effectiveBoundsLimit,...editOptions},{controller,studioRequest:request,projectLease:{assertHeld:async()=>true},boundedStudio,fetcher});
   assert.equal(result.modelPostCount,1);assert.equal(result.unloadConfirmed,true);assert.equal(result.ownedServiceStopConfirmed,true);assert.equal(result.monitorStopConfirmed,true);assert.equal(result.loadedModelObserved,true);assert.equal(result.resourceSafetyCertified,false);assert.equal(result.inferenceMemoryPeakCalibrated,false);
-  if(scenario!=='success'){
+  if(scenario!=='success'&&scenario!=='scoped-pass'){
    const receipt=summarizeR125StudioRun(request,result,outDir,true);
-   const reason={'array-bounds':'B143_BOUNDS_FIELDS',length:'B198G_LOCAL_TRUNCATED_MODEL_RESPONSE'}[scenario]??
+   const reason={'array-bounds':'B143_BOUNDS_FIELDS',length:'B198G_LOCAL_TRUNCATED_MODEL_RESPONSE','scoped-outside':'V46_GENERIC_REVISION_OUTSIDE_EDIT_BOX','scoped-bounds':'V46_GENERIC_REVISION_BOUNDS_CHANGED'}[scenario]??
     'B198G_LOCAL_GENERIC_RESPONSE_NOT_COMPLETE';
    assert.equal(receipt.status,'HOLD');
    assert.equal(receipt.reason,'ARCHITECTURE_PLAN_RUN_FAILED');
@@ -242,10 +250,24 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   assert.equal(result.sourceVerified,true,JSON.stringify(result));
   assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);assert.ok(seq>=3);
   const saved=JSON.parse(fs.readFileSync(path.join(outDir,'RUN_REPORT.json'),'utf8'));
-  assert.equal(saved.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(saved.worldWrites,0);assert.equal(saved.voxels,64);
+  assert.equal(saved.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(saved.worldWrites,0);assert.equal(saved.voxels,scoped?65:64);
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),'utf8')).id,design.id);
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8')).design.id,design.id);
   const receipt=summarizeR125StudioRun(request,result,outDir,true);
+  if(scoped){
+   assert.equal(receipt.mode,'generic-revision');
+   assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');
+   assert.deepEqual(receipt.editBox,box);
+   assert.deepEqual(receipt.revisionDelta.counts,{added:1,removed:0,replaced:0,unchanged:64});
+   assert.equal(receipt.revisionDelta.outsideChanges,0);
+   assert.equal(receipt.revisionDelta.scopeChecked,true);
+   assert.doesNotThrow(()=>verifyOwnedGenericReviewArtifact(request,result,outDir));
+   const prior=path.join(outDir,'PREVIOUS_SOURCE.json');
+   fs.writeFileSync(prior,JSON.stringify({...design,title:'different prior design'}));
+   assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_REVISION_SCOPE_UNVERIFIED/);
+   assert.equal(summarizeR125StudioRun(request,{...result,revisionDelta:null},outDir,true).sourceVerified,false);
+   return;
+  }
   assert.equal(receipt.mode,'generic-review');assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(receipt.runPath,outDir);
   assert.equal(saved.dispatchedRequestSha256,request.requestSha256);
   const alternate=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:31,height:20,depth:32},outDir});
@@ -320,6 +342,9 @@ test('owned revision CLI reads the source only for the generic runner',async()=>
   fs.writeFileSync(file,JSON.stringify(design));
   const args=['--model','qwen3:14b','--prompt',prompt,'--out',path.join(root,'result'),'--bounds','40,24,40','--previous-source',file];
   assert.deepEqual(parseOwnedArgs(args,{generic:true}).previousDesign,design);
+  assert.deepEqual(parseOwnedArgs([...args,'--edit-box','1,2,3:4,5,6'],{generic:true}).editBox,{min:[1,2,3],max:[4,5,6]});
+  assert.throws(()=>parseOwnedArgs([...args.slice(0,8),'--edit-box','1,2,3:4,5,6'],{generic:true}),/GENERIC_EDIT_BOX_INVALID/);
+  assert.throws(()=>parseOwnedArgs([...args,'--edit-box','1,2,3:4,5,-6'],{generic:true}),/GENERIC_EDIT_BOX_INVALID/);
   assert.throws(()=>parseOwnedArgs(args));
   fs.writeFileSync(file,'{}');
   assert.throws(()=>parseOwnedArgs(args,{generic:true}));
@@ -445,4 +470,25 @@ test('generic authoring and offline replay agree on invalid or ambiguous authore
   assert.equal(captures,1);
   assert.throws(()=>replayGenericReviewResponse(content,{finishReason:'stop',boundsLimit}),/B198A_MODEL_RESPONSE_NOT_JSON/);
  }
+});
+
+test('scoped preparation pins the exact box and rejects impossible scopes before transport',async()=>{
+ const {prepareGenericReviewRequest,generateGenericReview,runGenericReviewUnderOwner}=await import('../source/ai/v46-generic-review.mjs');
+ const editBox={min:[1,2,3],max:[4,5,6]},options={model:'test-local',prompt,previousDesign:design,editBox};
+ const prepared=await prepareGenericReviewRequest(options);
+ const other={min:[1,2,3],max:[5,5,6]};
+ assert.deepEqual(prepared.editBox,editBox);
+ assert.notEqual(prepared.requestSha256,(await prepareGenericReviewRequest({...options,editBox:other})).requestSha256);
+ assert.notEqual(prepared.requestSha256,(await prepareGenericReviewRequest({...options,editBox:null})).requestSha256);
+ let posts=0,approvals=0;
+ const fetcher=async()=>{posts++;throw Error('unexpected transport');};
+ await assert.rejects(generateGenericReview({...options,previousDesign:null,fetcher}),/REPLAY_EDIT_BOX/);
+ await assert.rejects(generateGenericReview({...options,editBox:{min:[0,0,0],max:[32,0,0]},fetcher}),/REPLAY_EDIT_BOX/);
+ await assert.rejects(generateGenericReview({...options,boundsLimit:{width:24,height:16,depth:32},fetcher}),/REPLAY_EDIT_BOX/);
+ await assert.rejects(runGenericReviewUnderOwner({...options,editBox:other},{request:prepared,projectLease:{assertHeld:async()=>true},
+  verifyExactRequestApproval:async()=>{approvals++;return true;},fetcher}),/EXACT_REQUEST_MISMATCH/);
+ await assert.rejects(runGenericReviewUnderOwner({...options,endpoint:'http://127.0.0.1:11435/v1/chat/completions'},
+  {request:prepared,projectLease:{assertHeld:async()=>true},verifyExactRequestApproval:async()=>{approvals++;return true;},fetcher}),/EXACT_REQUEST_MISMATCH/);
+ assert.equal(posts,0);
+ assert.equal(approvals,0);
 });
