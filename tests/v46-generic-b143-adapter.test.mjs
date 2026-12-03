@@ -105,6 +105,29 @@ test('generic review rejects changed revision identity',async()=>{
 });
 
 
+test('unscoped revisions validate and snapshot their original before transport',async()=>{
+ const {generateGenericReview,prepareGenericReviewRequest}=await import('../source/ai/v46-generic-review.mjs');
+ let calls=0,captures=0;
+ const invalid={...design,bounds:[8,8,8]};
+ const opts={model:'test-local',prompt};
+ await assert.rejects(generateGenericReview({...opts,previousDesign:invalid,fetcher:async()=>{calls++;}}),/B143_BOUNDS_FIELDS/);
+ await assert.rejects(prepareGenericReviewRequest({...opts,previousDesign:invalid},{onWireBody:()=>{captures++;}}),/B143_BOUNDS_FIELDS/);
+ assert.equal(calls,0);
+ assert.equal(captures,0);
+ const previous=structuredClone(design);
+ const prepared=await prepareGenericReviewRequest({...opts,previousDesign:previous});
+ const reviewed=await generateGenericReview({...opts,previousDesign:previous,fetcher:async(_url,init)=>{
+  calls++;
+  assert.equal(createHash('sha256').update(init.body).digest('hex'),prepared.requestSha256);
+  previous.id='concurrent-caller-edit';
+  return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:JSON.stringify({
+   design,explanation:'Ring geometry.',assumptions:[]})}}]})};
+ }});
+ assert.equal(calls,1);
+ assert.equal(reviewed.design.id,design.id);
+ assert.ok(verifyCompiled(reviewed.design,reviewed.scene));
+});
+
 test('offline preparation captures the exact later generic dispatch bytes without network',async()=>{
  const {generateGenericReview,prepareGenericReviewRequest}=await import('../source/ai/v46-generic-review.mjs');
  let captured,actual,calls=0;

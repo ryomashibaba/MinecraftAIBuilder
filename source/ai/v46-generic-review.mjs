@@ -17,6 +17,12 @@ export async function generateGenericReview({
  if(signal?.aborted)throw Error('V46_GENERIC_CANCELLED');
  const scope=editBox===null?null:scopedEditContext(previousDesign,editBox,boundsLimit);
  if(scope)previousDesign=scope.previousDesign;
+ else if(previousDesign!==null){
+  // Unscoped revisions use the same original for dispatch and response
+  // validation, even if a caller mutates its own object during the request.
+  previousDesign=structuredClone(previousDesign);
+  compileDesign(previousDesign);
+ }
  let dispatched=false;
  const transport=async(url,init)=>{
   if(dispatched)throw Error('V46_GENERIC_SECOND_REQUEST');
