@@ -3,14 +3,14 @@ import {createHash} from 'node:crypto';
 import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 
 const MAX_ENVELOPE_BYTES=4*1024*1024;
-const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json> [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
+const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
 const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
 
 function options(argv){
  const values=new Map();
  for(let i=0;i<argv.length;i+=2){
   const flag=argv[i],value=argv[i+1];
-  if(!['--envelope','--bounds','--previous-source','--edit-box'].includes(flag)||
+  if(!['--envelope','--bounds','--previous-source','--previous-source-sha256','--edit-box'].includes(flag)||
      !value||value.startsWith('--')||values.has(flag))throw Error('REPLAY_USAGE');
   values.set(flag,value);
  }
@@ -18,6 +18,9 @@ function options(argv){
  if(!values.has('--envelope')||sizes?.length!==3||!sizes.every(n=>/^[1-9][0-9]{0,14}$/.test(n)))
   throw Error('REPLAY_USAGE');
  const [width,height,depth]=sizes.map(Number),previousSource=values.get('--previous-source');
+ const previousSourcePin=values.get('--previous-source-sha256');
+ if(previousSourcePin!==undefined&&(!previousSource||!/^[a-fA-F0-9]{64}$/.test(previousSourcePin)))
+  throw Error('REPLAY_USAGE');
  const box=values.get('--edit-box');
  let editBox=null;
  if(box!==undefined){
@@ -26,7 +29,7 @@ function options(argv){
      !p.every(n=>/^(?:0|[1-9][0-9]{0,2})$/.test(n))))throw Error('REPLAY_USAGE');
   editBox={min:points[0].map(Number),max:points[1].map(Number)};
  }
- return {envelope:values.get('--envelope'),previousSource,boundsLimit:{width,height,depth},editBox};
+ return {envelope:values.get('--envelope'),previousSource,previousSourcePin:previousSourcePin?.toLowerCase(),boundsLimit:{width,height,depth},editBox};
 }
 
 function readJson(file,code){
@@ -55,33 +58,40 @@ const safety={reviewOnly:true,modelPostCount:0,worldContacts:0,worldWrites:0};
 function out(record){console.log(JSON.stringify({schema,...safety,...record}));}
 function run(){
  if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SCOPE_HELP);return;}
- let envelopeSha256;
+ let envelopeSha256,previousSourceFileSha256;
  try{
-  const {envelope,previousSource,boundsLimit,editBox}=options(process.argv.slice(2));
+  const {envelope,previousSource,previousSourcePin,boundsLimit,editBox}=options(process.argv.slice(2));
   const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE');
   envelopeSha256=sha256;
   const choices=value?.choices;
   if(!Array.isArray(choices)||choices.length!==1||
      typeof choices[0]?.message?.content!=='string')throw Error('REPLAY_ENVELOPE_SHAPE');
   const [{message:{content},finish_reason:finishReason}]=choices;
-  const previousDesign=previousSource?readJson(previousSource,'REPLAY_PREVIOUS_SOURCE_FILE').value:null;
+  const base=previousSource?readJson(previousSource,'REPLAY_PREVIOUS_SOURCE_FILE'):null;
+  previousSourceFileSha256=base?.sha256;
+  const revisionBase=previousSourceFileSha256?{previousSourceFileSha256,previousSourcePinMatched:previousSourcePin===undefined?null:true}:{};
+  if(previousSourcePin!==undefined&&previousSourceFileSha256!==previousSourcePin)
+   throw Error('REPLAY_PREVIOUS_SOURCE_SHA256_MISMATCH');
+  const previousDesign=base?.value??null;
   if(previousSource&&(!previousDesign||typeof previousDesign!=='object'||Array.isArray(previousDesign)))
    throw Error('REPLAY_PREVIOUS_SOURCE_FILE');
   const {scene,responseSha256,revisionDelta}=replayGenericReviewResponse(content,{finishReason,boundsLimit,previousDesign,editBox});
   if(revisionDelta?.outsideChanges>0){
-   out({status:'HOLD',reason:'V46_GENERIC_REPLAY_OUTSIDE_EDIT_BOX',envelopeSha256,responseSha256,revisionDelta});
+   out({status:'HOLD',reason:'V46_GENERIC_REPLAY_OUTSIDE_EDIT_BOX',envelopeSha256,responseSha256,...revisionBase,revisionDelta});
    process.exitCode=2;
    return;
   }
   out({status:'REPLAY_VALID_REVIEW_ONLY',envelopeSha256,responseSha256,
-   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,
+   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,...revisionBase,
    ...(revisionDelta?{revisionDelta}:{})});
  }catch(error){
   const code=error?.message;
   // Do not echo JSON parse exceptions, paths, error details, or model text.
-  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE)|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
+  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH)|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
    ?code:'REPLAY_UNCLASSIFIED';
-  out({status:'HOLD',reason,...(envelopeSha256?{envelopeSha256}:{})});
+  out({status:'HOLD',reason,...(envelopeSha256?{envelopeSha256}:{}),
+   ...(previousSourceFileSha256?{previousSourceFileSha256}:{}),
+   ...(reason==='REPLAY_PREVIOUS_SOURCE_SHA256_MISMATCH'?{previousSourcePinMatched:false}:{})});
   process.exitCode=reason==='REPLAY_USAGE'?64:2;
  }
 }

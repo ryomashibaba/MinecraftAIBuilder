@@ -144,3 +144,27 @@ test('CLI edit box is explicit and never implies an omitted previous source or m
    exercise([...base,'--edit-box',box],{expectStatus:2,reason:'V46_GENERIC_REPLAY_EDIT_BOX'});
  });
 });
+
+test('CLI pins exact previous SOURCE bytes, separately from the B143 canonical hash',()=>{
+ withInput(wire(response(design),'stop'),(file,dir)=>{
+  const previous=path.join(dir,'previous.json'),raw=JSON.stringify(design,null,2)+'\n';
+  fs.writeFileSync(previous,raw);
+  const base=[...args(file),'--previous-source',previous];
+  const pinned=[...base,'--previous-source-sha256',sha(raw).toUpperCase(),'--edit-box','0,0,0:7,7,7'];
+  const good=exercise(pinned,{expectStatus:0});
+  assert.equal(good.previousSourceFileSha256,sha(raw));
+  assert.equal(good.previousSourcePinMatched,true);
+  assert.equal(good.revisionDelta.previousSourceSha256,compileDesign(design).sourceSha256);
+  fs.writeFileSync(previous,raw+'\n');
+  const hold=exercise(pinned,{expectStatus:2,reason:'REPLAY_PREVIOUS_SOURCE_SHA256_MISMATCH'});
+  assert.equal(hold.previousSourceFileSha256,sha(raw+'\n'));
+  assert.equal(hold.previousSourcePinMatched,false);
+  assert.equal('revisionDelta' in hold,false);
+  assert.equal('sourceSha256' in hold,false);
+  const unpinned=exercise(base,{expectStatus:0});
+  assert.equal(unpinned.previousSourcePinMatched,null);
+  assert.equal(unpinned.revisionDelta.previousSourceSha256,good.revisionDelta.previousSourceSha256);
+  exercise([...args(file),'--previous-source-sha256',sha(raw)],{expectStatus:64,reason:'REPLAY_USAGE'});
+  exercise([...base,'--previous-source-sha256','x'.repeat(64)],{expectStatus:64,reason:'REPLAY_USAGE'});
+ });
+});
