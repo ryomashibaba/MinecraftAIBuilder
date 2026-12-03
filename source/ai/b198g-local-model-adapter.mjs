@@ -11,6 +11,7 @@ import {prepareR125BlockPaletteRequest,constrainR125RoofSurfaceChoices} from './
  */
 import {readR190ModelProposal} from './r190-model-proposal.mjs';
 import {readModelProposal} from './b198-natural-language-design.mjs';
+import {parseUnambiguousJson} from './v46-unambiguous-json.mjs';
 import {readR4PlannedProposal,R4_PLANNING_GUIDE}
  from './b198zr4-planned-source.mjs';
 export const DEFAULT_LOCAL_ENDPOINT='http://127.0.0.1:11434/v1/chat/completions';
@@ -70,7 +71,10 @@ export function effectiveB143Bounds(limit){
 // Shared by live generic review and offline replay. Never repair model-authored
 // dimensions or geometry: B143 must validate the original parsed proposal.
 export function readGenericB143Proposal(raw, effectiveBoundsLimit){
- const proposal=readModelProposal(raw);
+ if(typeof raw!=='string'||raw.length<1||raw.length>60000)throw Error('B198A_MODEL_RESPONSE_SIZE');
+ let parsed;
+ try{parsed=parseUnambiguousJson(raw);}catch{throw Error('B198A_MODEL_RESPONSE_NOT_JSON');}
+ const proposal=readModelProposal(parsed);
  if(Object.keys(effectiveBoundsLimit).some(k=>proposal.design.bounds[k]>effectiveBoundsLimit[k]))
   refuse('B143_BOUNDS_LIMIT_EXCEEDED');
  return proposal;

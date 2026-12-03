@@ -428,3 +428,21 @@ test('generic model response with a null choice fails with a stable content erro
   ok:true,json:async()=>({choices:[null]})
  })}),/B198G_LOCAL_INVALID_MODEL_CONTENT/);
 });
+
+test('generic authoring and offline replay agree on invalid or ambiguous authored JSON',async()=>{
+ const {generateGenericReview,replayGenericReviewResponse}=await import('../source/ai/v46-generic-review.mjs');
+ const boundsLimit={width:40,height:20,depth:50};
+ const body=JSON.stringify({design,explanation:'Ring geometry.',assumptions:[]});
+ for(const content of [body.slice(0,-1),body.slice(0,-1)+',"explanation":"Other annotation"}']){
+  let posts=0,captures=0;
+  const fetcher=async()=>{
+   posts++;
+   return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content}}]})};
+  };
+  await assert.rejects(generateGenericReview({model:'test-local',prompt,boundsLimit,fetcher,
+   onRawModelResponse:value=>{assert.equal(value,content);captures++;}}),/B198A_MODEL_RESPONSE_NOT_JSON/);
+  assert.equal(posts,1);
+  assert.equal(captures,1);
+  assert.throws(()=>replayGenericReviewResponse(content,{finishReason:'stop',boundsLimit}),/B198A_MODEL_RESPONSE_NOT_JSON/);
+ }
+});
