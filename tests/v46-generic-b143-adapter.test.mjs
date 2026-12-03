@@ -221,7 +221,7 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-v46-owned-generic-')),outDir=path.join(root,'run');
  const scoped=scenario.startsWith('scoped-');
  const socketFault=scenario.startsWith('socket-');
- const box={min:[1,1,1],max:[2,2,2]};
+ const box={min:scenario==='scoped-pass'?[0,0,0]:[1,1,1],max:[2,2,2]};
  const editOptions=scoped?{previousDesign:design,editBox:box}:{};
  const request=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:32,height:20,depth:32},outDir,...editOptions});
  let seq=0,posts=0,approvals=0,stops=0,loaded=false,observedResolve;
@@ -331,6 +331,16 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
    assert.equal(receipt.revisionDelta.outsideChanges,0);
    assert.equal(receipt.revisionDelta.scopeChecked,true);
    assert.doesNotThrow(()=>verifyOwnedGenericReviewArtifact(request,result,outDir));
+   const studioDir=process.env.MAB_SYNTHETIC_STUDIO_ROOT;
+   if(studioDir){
+    fs.writeFileSync(path.join(outDir,'BOUNDED_OWNED_RESULT.json'),JSON.stringify(receipt,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
+    const {execFileSync}=await import('node:child_process');
+    const {fileURLToPath}=await import('node:url');
+    const studioFixture=fileURLToPath(new URL('./verify_studio_scoped_draft.py',import.meta.url));
+    const verified=execFileSync('python',['-B',studioFixture,outDir],
+      {cwd:studioDir,env:{...process.env,PYTHONPATH:[studioDir,path.join(studioDir,'tests')].join(path.delimiter)},encoding:'utf8',timeout:12000});
+    assert.match(verified,/tampered receipt rejected/);
+   }
    const prior=path.join(outDir,'PREVIOUS_SOURCE.json');
    fs.writeFileSync(prior,JSON.stringify({...design,title:'different prior design'}));
    assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_REVISION_SCOPE_UNVERIFIED/);
