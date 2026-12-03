@@ -15,6 +15,7 @@ import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirec
 import {createR125ArchitecturePlanLocalAdapter} from '../source/ai/b198g-local-model-adapter.mjs';
 import {generateGenericReview,inspectScopedGenericRevision,prepareGenericReviewRequest} from '../source/ai/v46-generic-review.mjs';
 import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
+import {parseUnambiguousJson} from '../source/ai/v46-unambiguous-json.mjs';
 import {checkExactHeadCi} from './r125-v4j-safe-ci-gate.mjs';
 import {createStudioBoundedPolicy} from './r125-studio-bounded-policy.mjs';
 
@@ -40,8 +41,9 @@ function transportFailureCode(error){
 }
 const BOUNDED_RESPONSE_MAX_BYTES=4*1024*1024;
 const BOUNDED_RESPONSE_TOO_LARGE=Symbol('bounded response too large');
+const BOUNDED_RESPONSE_INVALID_UTF8=Symbol('bounded response is not UTF-8');
 
-async function readBoundedResponse(response){
+async function readBoundedResponse(response,{strictUtf8=false}={}){
  // Injected legacy fixture transports expose text(), whereas native Fetch
  // exposes a byte stream; enforce the cap on actual bytes before decoding.
  if(typeof response.body?.getReader!=='function'){
@@ -49,7 +51,11 @@ async function readBoundedResponse(response){
   if(Buffer.byteLength(raw,'utf8')>BOUNDED_RESPONSE_MAX_BYTES)throw BOUNDED_RESPONSE_TOO_LARGE;
   return raw;
  }
- const reader=response.body.getReader(),decoder=new TextDecoder();
+ const reader=response.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:strictUtf8,ignoreBOM:strictUtf8});
+ const decode=(value,stream)=>{
+  try{return decoder.decode(value,{stream});}
+  catch{void reader.cancel().catch(()=>{});throw BOUNDED_RESPONSE_INVALID_UTF8;}
+ };
  const parts=[];
  let bytes=0;
  try{
@@ -62,9 +68,9 @@ async function readBoundedResponse(response){
     void reader.cancel().catch(()=>{});
     throw BOUNDED_RESPONSE_TOO_LARGE;
    }
-   parts.push(decoder.decode(value,{stream:true}));
+   parts.push(decode(value,true));
   }
-  parts.push(decoder.decode());
+  parts.push(decode(undefined,false));
   return parts.join('');
  }finally{reader.releaseLock();}
 }
@@ -893,7 +899,7 @@ const GENERIC_SOURCE_FAILURE_CODES=new Set([
  'B198A_MODEL_RESPONSE_NOT_JSON','B198A_UNTRUSTED_MODEL_PROPOSAL_FIELDS',
  'B198A_MISSING_DESIGN_OBJECT','B198A_EXPLANATION_MISSING','B198A_UNTRUSTED_ASSUMPTIONS',
  'B198G_LOCAL_B143_BOUNDS_LIMIT_EXCEEDED','B198G_LOCAL_TRUNCATED_MODEL_RESPONSE',
- 'B198G_LOCAL_GENERIC_RESPONSE_NOT_COMPLETE',
+ 'B198G_LOCAL_GENERIC_RESPONSE_NOT_COMPLETE','GENERIC_PROVIDER_RESPONSE_JSON_INVALID',
  'V46_GENERIC_REVISION_ID_CHANGED','V46_GENERIC_REVISION_BOUNDS_CHANGED','V46_GENERIC_REVISION_OUTSIDE_EDIT_BOX'
 ]);
 export function summarizeR125StudioRun(request,result,runPath,lockReleased){
@@ -1295,8 +1301,12 @@ export async function runR125ArchitecturePlanOwned(args,{
    if(!studio)return response;
    // Fetch resolves at headers. Keep the EXISTING monitor alive until the
    // entire response body has arrived, not just until headers are returned.
-   let raw;try{raw=await (bounded?readBoundedResponse(response):response.text());}catch(error){
+   let raw;try{raw=await (bounded?readBoundedResponse(response,{strictUtf8:generic}):response.text());}catch(error){
     if(error===BOUNDED_RESPONSE_TOO_LARGE)throw Error('BOUNDED_RESPONSE_CAPTURE_TOO_LARGE');
+    if(error===BOUNDED_RESPONSE_INVALID_UTF8){
+     transportCode='INVALID_UTF8';transportPhase='BODY';transportFailureAtEpochMs=Date.now();
+     throw Error('BOUNDED_RESPONSE_INVALID_UTF8');
+    }
     transportCode=transportFailureCode(error);transportPhase='BODY';transportFailureAtEpochMs=Date.now();throw error;
    }
    // Full body arrival is independent of whether SOURCE validation succeeds.
@@ -1314,8 +1324,14 @@ export async function runR125ArchitecturePlanOwned(args,{
    if(pending)await pending;
    if(await projectLease.assertHeld()!==true)fault('PROJECT_LEASE_LOST');
    if(monitorFault||signal.aborted)throw Error('OWNED_MODEL_RESPONSE_INTERRUPTED');
+   let genericEnvelope;
+   if(generic&&response.ok){
+    try{genericEnvelope=parseUnambiguousJson(raw);}
+    catch{throw Error('GENERIC_PROVIDER_RESPONSE_JSON_INVALID');}
+   }
    if(bounded&&response.ok){
-    let value;try{value=JSON.parse(raw);}catch{}
+    let value=genericEnvelope;
+    if(!generic)try{value=JSON.parse(raw);}catch{}
     boundedUsage=value===undefined?{status:'HOLD',reason:'INVALID_PROVIDER_JSON',allow:false,usageVerified:false}:boundedPolicy.assessResponseUsage(value);
     fs.writeFileSync(path.join(args.outDir,'BOUNDED_RESPONSE_USAGE.json'),JSON.stringify({
      schema:'r125-bounded-response-usage-v1',requestSha256:expectedRequest,
@@ -1323,7 +1339,7 @@ export async function runR125ArchitecturePlanOwned(args,{
     },null,2),{encoding:'utf8',flag:'wx',mode:0o600});
     if(!boundedUsage.allow)throw Error('BOUNDED_ACTUAL_TOKEN_USAGE_UNVERIFIED');
    }
-   return {ok:response.ok,status:response.status,json:async()=>JSON.parse(raw)};
+   return {ok:response.ok,status:response.status,json:async()=>genericEnvelope??JSON.parse(raw)};
   }finally{
    clearInterval(pulse);
    if(studio&&pending)await pending;

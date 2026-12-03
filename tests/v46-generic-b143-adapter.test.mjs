@@ -187,7 +187,7 @@ test('owned generic runner stops before transport for mismatched request or leas
  assert.equal(stops,2);
 });
 
-for(const scenario of ['success','array-bounds','missing-finish','content-filter','length','scoped-pass','scoped-outside','scoped-bounds','socket-before-headers','socket-during-body'])
+for(const scenario of ['success','array-bounds','missing-finish','content-filter','length','scoped-pass','scoped-outside','scoped-bounds','socket-before-headers','socket-during-body','stream-japanese','invalid-utf8','ambiguous-provider'])
 test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, async()=>{
  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
  const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun,verifyOwnedGenericReviewArtifact}=
@@ -218,6 +218,21 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
     return {ok:true,status:200,async text(){throw disconnected;}};
    }
    loaded=true;
+   if(['stream-japanese','invalid-utf8','ambiguous-provider'].includes(scenario)){
+    const body=JSON.stringify({choices:[{message:{content:JSON.stringify({design,explanation:'日本語の石造形です。',assumptions:[]})},
+     finish_reason:'stop'}],usage:{prompt_tokens:4000,completion_tokens:1000}});
+    const text=scenario==='ambiguous-provider'?body.slice(0,-1)+',"metadata":{},"metadata":{}}':body;
+    const bytes=Buffer.from(text);
+    const i=bytes.indexOf(Buffer.from('日'));
+    if(scenario==='invalid-utf8')bytes[i+1]=0xff;
+    return {ok:true,status:200,body:new ReadableStream({async start(stream){
+     let timer;try{await Promise.race([observed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_NOT_OBSERVED')),4000);})]);}finally{clearTimeout(timer);}
+     loaded=false;
+     stream.enqueue(bytes.subarray(0,i+1));
+     stream.enqueue(bytes.subarray(i+1));
+     stream.close();
+    }})};
+   }
    const scopedFill={id:'accent',shape:'box',mode:'add',material:'glass',origin:scenario==='scoped-outside'?[3,1,1]:[1,1,1],size:[1,1,1]};
    const input=JSON.parse(JSON.parse(init.body).messages[1].content);
    if(scoped)assert.deepEqual(input.editBox,box); else assert.equal(Object.hasOwn(input,'editBox'),false);
@@ -235,12 +250,12 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
  };
  try{
   const result=await runR125ArchitecturePlanOwned({model,prompt,outDir,boundsLimit:request.effectiveBoundsLimit,...editOptions},{controller,studioRequest:request,projectLease:{assertHeld:async()=>true},boundedStudio,fetcher});
-  if(socketFault){
+  if(socketFault||scenario==='invalid-utf8'){
    const receipt=summarizeR125StudioRun(request,result,outDir,false);
    assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);
    assert.equal(receipt.status,'HOLD');
    assert.equal(receipt.reason,'MODEL_UNLOAD_UNCONFIRMED');
-   assert.equal(receipt.transportFailureCode,'ECONNRESET');
+   assert.equal(receipt.transportFailureCode,scenario==='invalid-utf8'?'INVALID_UTF8':'ECONNRESET');
    assert.equal(receipt.transportFailurePhase,scenario==='socket-before-headers'?'HEADERS':'BODY');
    assert.equal(receipt.unloadConfirmed,false);
    assert.equal(receipt.ownedServiceStopConfirmed,true);
@@ -251,7 +266,16 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
    return;
   }
   assert.equal(result.modelPostCount,1);assert.equal(result.unloadConfirmed,true);assert.equal(result.ownedServiceStopConfirmed,true);assert.equal(result.monitorStopConfirmed,true);assert.equal(result.loadedModelObserved,true);assert.equal(result.resourceSafetyCertified,false);assert.equal(result.inferenceMemoryPeakCalibrated,false);
-  if(scenario!=='success'&&scenario!=='scoped-pass'){
+  if(scenario==='ambiguous-provider'){
+   const receipt=summarizeR125StudioRun(request,result,outDir,true);
+   assert.equal(receipt.status,'HOLD');
+   assert.equal(receipt.sourceFailureCode,'GENERIC_PROVIDER_RESPONSE_JSON_INVALID');
+   assert.equal(fs.existsSync(path.join(outDir,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json')),true);
+   assert.equal(fs.existsSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')),false);
+   assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);
+   return;
+  }
+  if(scenario!=='success'&&scenario!=='scoped-pass'&&scenario!=='stream-japanese'){
    const receipt=summarizeR125StudioRun(request,result,outDir,true);
    const reason={'array-bounds':'B143_BOUNDS_FIELDS',length:'B198G_LOCAL_TRUNCATED_MODEL_RESPONSE','scoped-outside':'V46_GENERIC_REVISION_OUTSIDE_EDIT_BOX','scoped-bounds':'V46_GENERIC_REVISION_BOUNDS_CHANGED'}[scenario]??
     'B198G_LOCAL_GENERIC_RESPONSE_NOT_COMPLETE';
