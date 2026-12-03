@@ -323,6 +323,26 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),'utf8')).id,design.id);
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8')).design.id,design.id);
   const receipt=summarizeR125StudioRun(request,result,outDir,true);
+  const {publishBoundedStudioReceipt}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
+  const receiptPath=path.join(outDir,'BOUNDED_OWNED_RESULT.json');
+  assert.deepEqual(publishBoundedStudioReceipt(outDir,receipt),receipt);
+  const readyBytes=fs.readFileSync(receiptPath,'utf8');
+  assert.deepEqual(JSON.parse(readyBytes),receipt);
+  const saveHold=publishBoundedStudioReceipt(outDir,receipt);
+  assert.equal(saveHold.status,'HOLD');
+  assert.equal(saveHold.reason,'STUDIO_RECEIPT_SAVE_FAILED');
+  assert.equal(saveHold.modelPostCount,1);
+  assert.equal(saveHold.automaticRetries,0);
+  assert.equal(saveHold.sourceVerified,false);
+  assert.equal(saveHold.runPath,null);
+  assert.equal(saveHold.sourceSha256,null);
+  assert.equal(saveHold.geometrySha256,null);
+  assert.equal(saveHold.revisionDelta,undefined);
+  assert.equal(fs.readFileSync(receiptPath,'utf8'),readyBytes);
+  assert.equal(publishBoundedStudioReceipt(path.join(root,'missing'),receipt).status,'HOLD');
+  const priorHold={...saveHold,reason:'MONITOR_INTERRUPTED',status:'INTERRUPTED'};
+  assert.deepEqual(publishBoundedStudioReceipt(outDir,priorHold),priorHold);
+  assert.equal(posts,1);
   if(scoped){
    assert.equal(receipt.mode,'generic-revision');
    assert.equal(receipt.status,'SOURCE_READY_REVIEW_ONLY');
@@ -333,7 +353,6 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
    assert.doesNotThrow(()=>verifyOwnedGenericReviewArtifact(request,result,outDir));
    const studioDir=process.env.MAB_SYNTHETIC_STUDIO_ROOT;
    if(studioDir){
-    fs.writeFileSync(path.join(outDir,'BOUNDED_OWNED_RESULT.json'),JSON.stringify(receipt,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
     const {execFileSync}=await import('node:child_process');
     const {fileURLToPath}=await import('node:url');
     const studioFixture=fileURLToPath(new URL('./verify_studio_scoped_draft.py',import.meta.url));

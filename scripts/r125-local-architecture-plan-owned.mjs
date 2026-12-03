@@ -937,6 +937,24 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   executionAllowed:false,BuildPlan:{operations:[]},gates:Array(9).fill('BLOCKED')};
 }
 
+/** Only announce readiness if the exact reviewed receipt was stored.
+ * An existing (even stale or empty) receipt is never overwritten. */
+export function publishBoundedStudioReceipt(outDir,receipt){
+ try{
+  if(!fs.lstatSync(outDir).isDirectory())throw Error('RUN_DIRECTORY_NOT_REGULAR');
+  const text=JSON.stringify(receipt,null,2);
+  fs.writeFileSync(path.join(outDir,'BOUNDED_OWNED_RESULT.json'),text,
+   {encoding:'utf8',flag:'wx',mode:0o600});
+  return receipt;
+ }catch{
+  // Never hide the earlier true failure or retry the model because disk handoff failed.
+  if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')return receipt;
+  const {revisionDelta:discard,...held}=receipt;
+  return {...held,status:'HOLD',reason:'STUDIO_RECEIPT_SAVE_FAILED',sourceVerified:false,
+   sourceSha256:null,geometrySha256:null,runPath:null};
+ }
+}
+
 function readStudioGenericArtifact(file,maxBytes){
  let fd;
  try{
@@ -1658,13 +1676,8 @@ async function runOwnedCli(argv){
     throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
    if(generic)verifyOwnedGenericReviewArtifact(request,result,args.outDir);
   }catch{result={...result,sourceVerified:false,reason:'STUDIO_RUN_ARTIFACT_MISMATCH'};}
-  const receipt={...summarizeR125StudioRun(request,result,args.outDir,released),...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,resourceEvidenceSha256:result.resourceEvidenceSha256??null,responseFormatScope:result.responseFormatScope??null,boundedUsageStatus:result.boundedUsageStatus??null,actualTokenUsageVerified:result.actualTokenUsageVerified===true}:{})};
-  // The GUI consumes stdout and shows only the HOLD reason. Preserve the
-  // sanitized settlement receipt locally so the next attempt is informed.
-  if(bounded&&result.modelPostCount===1)try{
-   if(!fs.lstatSync(args.outDir).isSymbolicLink()&&fs.statSync(args.outDir).isDirectory())
-    fs.writeFileSync(path.join(args.outDir,'BOUNDED_OWNED_RESULT.json'),JSON.stringify(receipt,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
-  }catch{/* Never mask a completed SOURCE or its original failure. */}
+  let receipt={...summarizeR125StudioRun(request,result,args.outDir,released),...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,resourceEvidenceSha256:result.resourceEvidenceSha256??null,responseFormatScope:result.responseFormatScope??null,boundedUsageStatus:result.boundedUsageStatus??null,actualTokenUsageVerified:result.actualTokenUsageVerified===true}:{})};
+  if(bounded&&result.modelPostCount===1)receipt=publishBoundedStudioReceipt(args.outDir,receipt);
   console.log(JSON.stringify(receipt));if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')process.exitCode=2;
   return;
  }
