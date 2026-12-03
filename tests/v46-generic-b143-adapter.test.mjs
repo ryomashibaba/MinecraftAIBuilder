@@ -351,6 +351,30 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
    fs.writeFileSync(sourcePath,JSON.stringify({...design,title:'Substituted title'}));
    assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
   }finally{fs.writeFileSync(sourcePath,canonical);}
+  for(const name of ['RUN_REPORT.json','B143_SOURCE_REVIEW_ONLY.json','MODEL_RESPONSE_ORIGINAL.txt']){
+   const file=path.join(outDir,name),original=fs.readFileSync(file);
+   const value=JSON.parse(original.toString('utf8'));
+   const initial=Object.keys(value)[0];
+   try {
+    fs.writeFileSync(file,'{'+JSON.stringify(initial)+':null,'+original.toString('utf8').slice(1));
+    assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
+    fs.writeFileSync(file,Buffer.concat([original,Buffer.from([0xff])]));
+    assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
+   }finally{fs.writeFileSync(file,original);}
+  }
+  const rawFile=path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),raw=fs.readFileSync(rawFile);
+  try {
+   const altered=JSON.parse(raw.toString('utf8'));
+   altered.design.title='Different model capture';
+   fs.writeFileSync(rawFile,JSON.stringify(altered));
+   assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
+   const reordered=JSON.parse(raw.toString('utf8'));
+   reordered.design=Object.fromEntries(Object.entries(reordered.design).reverse());
+   fs.writeFileSync(rawFile,JSON.stringify(reordered));
+   assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
+   fs.writeFileSync(rawFile,raw.toString('utf8').replace('"origin":[0,0,0]','"origin":[-0,0,0]'));
+   assert.doesNotThrow(()=>verifyOwnedGenericReviewArtifact(request,result,outDir));
+  }finally{fs.writeFileSync(rawFile,raw);}
   assert.throws(()=>verifyOwnedGenericReviewArtifact(alternate,result,outDir),/STUDIO_WIRE_REQUEST_MISMATCH/);
   for(const [label,verifyApproval,reason] of [
    ['denied',async value=>{assert.equal(value.inputTokens,tokenObservation.inputUpperBound);return false;},'GENERIC_APPROVAL_DENIED'],

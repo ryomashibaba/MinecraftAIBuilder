@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {spawn,spawnSync,execFileSync} from 'node:child_process';
 import {createInterface} from 'node:readline';
+import {isDeepStrictEqual} from 'node:util';
 import {randomBytes,createHash} from 'node:crypto';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {runR125LocalArchitecturePlan,acquireLocalTrialLock,ensurePrivateNewDirectory} from './r125-local-architecture-plan-run.mjs';
@@ -936,28 +937,61 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   executionAllowed:false,BuildPlan:{operations:[]},gates:Array(9).fill('BLOCKED')};
 }
 
+function readStudioGenericArtifact(file,maxBytes){
+ let fd;
+ try{
+  if(!fs.lstatSync(file).isFile())throw Error();
+  fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NONBLOCK??0)|(fs.constants.O_NOFOLLOW??0));
+  const stat=fs.fstatSync(fd);
+  if(!stat.isFile()||stat.size===0||stat.size>maxBytes)throw Error();
+  const bytes=Buffer.alloc(stat.size+1);
+  let size=0;
+  while(size<bytes.length){
+   const n=fs.readSync(fd,bytes,size,bytes.length-size,null);
+   if(n===0)break;
+   size+=n;
+  }
+  if(size!==stat.size)throw Error();
+  const parsed=parseUnambiguousJson(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,size)));
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error();
+  return parsed;
+ }catch{throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');}
+ finally{if(fd!==undefined)fs.closeSync(fd);}
+}
+
 // Re-read the exact artifact Studio will import. A missing, altered or
 // substituted SOURCE is not ready merely because the earlier compile passed.
 export function verifyOwnedGenericReviewArtifact(request,result,outDir){
- const saved=readJson(path.join(outDir,'RUN_REPORT.json'),1000000);
+ const saved=readStudioGenericArtifact(path.join(outDir,'RUN_REPORT.json'),300000);
  if(!SHA256_RE.test(request.requestSha256??'')||
     saved.dispatchedRequestSha256!==request.requestSha256||
     result.dispatchedRequestSha256!==request.requestSha256)
   throw Error('STUDIO_WIRE_REQUEST_MISMATCH');
- const source=readJson(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),1000000);
+ const source=readStudioGenericArtifact(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),1024*1024);
+ const original=readStudioGenericArtifact(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),300000);
+ // Match Studio's ordered JSON identity. JSON serialization treats -0
+ // like 0, but must never silently turn a non-finite number into null.
+ const canonical=value=>JSON.stringify(value,(_key,item)=>{
+  if(typeof item==='number'&&!Number.isFinite(item))throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
+  return item;
+ });
+ if(canonical(original.design)!==canonical(source))throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
  const scene=compileDesign(source);
  if(scene.sourceSha256!==saved.sourceSha256||scene.sourceSha256!==result.sourceSha256||
     scene.geometrySha256!==saved.geometrySha256||scene.geometrySha256!==result.geometrySha256)
   throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
- if(request.editBox){
-  const previous=readJson(path.join(outDir,'PREVIOUS_SOURCE.json'),1000000);
+ if(request.mode==='revision'||request.editBox){
+  const previous=readStudioGenericArtifact(path.join(outDir,'PREVIOUS_SOURCE.json'),1024*1024);
   const before=compileDesign(previous);
-  if(before.sourceSha256!==request.previousSourceSha256||before.geometrySha256!==request.previousGeometrySha256||
-     JSON.stringify(saved.editBox)!==JSON.stringify(request.editBox)||JSON.stringify(result.editBox)!==JSON.stringify(request.editBox))
+  if(before.sourceSha256!==request.previousSourceSha256||before.geometrySha256!==request.previousGeometrySha256)
    throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
-  const delta=inspectScopedGenericRevision(previous,source,request.editBox);
-  if(JSON.stringify(delta)!==JSON.stringify(saved.revisionDelta)||JSON.stringify(delta)!==JSON.stringify(result.revisionDelta))
-   throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
+  if(request.editBox){
+   if(!isDeepStrictEqual(saved.editBox,request.editBox)||!isDeepStrictEqual(result.editBox,request.editBox))
+    throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
+   const delta=inspectScopedGenericRevision(previous,source,request.editBox);
+   if(!isDeepStrictEqual(delta,saved.revisionDelta)||!isDeepStrictEqual(delta,result.revisionDelta))
+    throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
+  }
  }
 }
 
