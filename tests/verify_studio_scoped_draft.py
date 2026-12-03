@@ -87,6 +87,33 @@ with tempfile.TemporaryDirectory() as td:
         studioPrompt=bindings['expected_prompt'],studioExpectedHead=original['revisionId'],
         studioParentId=original['revisionId'],studioEditScope=scope,
         studioExpectedHeadSnapshotSha256=original['snapshotSha256'])
+    prepared=copy.deepcopy(studio._generic_prepared_request)
+    studio.edit_scope=dict(selected=[2,2,2],radius=1,min=[1,1,1],max=[3,3,3])
+    assert studio.accept_prepared_generic() is False
+    assert studio.pending_revision is None
+    assert c.store.head()==original
+    messagebox.showwarning.assert_called_once()
+
+    studio.edit_scope=scope
+    bad_scope=(dict(selected=[2,2,2],radius=1,min=[1,1,1],max=[3,3,3]))
+    start=studio._start
+    def change_scope_after_validation(label, work, done):
+        result=work()
+        studio.edit_scope=bad_scope
+        done(result)
+    studio._start=change_scope_after_validation
+    try:
+        studio.accept_prepared_generic()
+    except StudioError as exc:
+        assert '3D修正範囲が変わりました' in str(exc), str(exc)
+    else:
+        raise AssertionError('Studio attached a result to a changed selection')
+    assert studio.pending_revision is None
+    assert studio._generic_prepared_request==prepared
+    assert c.store.head()==original
+
+    studio.edit_scope=scope
+    studio._start=start
     assert studio.accept_prepared_generic() is True
     assert studio.pending_revision['scene']==verified['scene']
     studio.export_draft_source()
