@@ -323,17 +323,64 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),'utf8')).id,design.id);
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8')).design.id,design.id);
   const handoff=reviewStudioRunForHandoff(request,result,outDir);
-  assert.equal(handoff,result);
+  assert.equal(handoff.sourceVerified,true);
+  assert.equal(handoff.boundedReplayEvidence.schema,'mab-bounded-offline-replay-evidence-v1');
   if(scenario==='usage-unverified'){
    assert.equal(result.actualTokenUsageVerified,false);
    assert.equal(result.boundedUsageStatus,'USAGE_UNVERIFIED');
   }
-  const receipt=summarizeR125StudioRun(request,handoff,outDir,true);
+  const receipt={...summarizeR125StudioRun(request,handoff,outDir,true),resourceMode:handoff.resourceMode};
   const {publishBoundedStudioReceipt}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
   const receiptPath=path.join(outDir,'BOUNDED_OWNED_RESULT.json');
   assert.deepEqual(publishBoundedStudioReceipt(outDir,receipt),receipt);
   const readyBytes=fs.readFileSync(receiptPath,'utf8');
   assert.deepEqual(JSON.parse(readyBytes),receipt);
+  const {spawnSync}=await import('node:child_process');
+  const {fileURLToPath:toPath}=await import('node:url');
+  const replayScript=toPath(new URL('../scripts/v46-generic-replay.mjs',import.meta.url));
+  const pin=createHash('sha256').update(readyBytes).digest('hex');
+  const replay=(runFolder=outDir,receiptPin=pin,wirePin=request.requestSha256)=>
+   spawnSync(process.execPath,[replayScript,'--settled-run',runFolder,
+    '--receipt-sha256',receiptPin,'--request-sha256',wirePin],{encoding:'utf8',timeout:5000});
+  const replayResult=replay();
+  assert.equal(replayResult.status,0,replayResult.stdout+replayResult.stderr);
+  assert.doesNotMatch(replayResult.stdout,/freestanding|square sculpture|bounded-provider|mab-v46-owned-generic/i);
+  const replayRecord=JSON.parse(replayResult.stdout);
+  assert.equal(replayRecord.verification,'PINNED_SETTLED_RUN');
+  assert.equal(replayRecord.requestSha256,request.requestSha256);
+  assert.equal(replayRecord.sourceSha256,saved.sourceSha256);
+  assert.equal(replayRecord.geometrySha256,saved.geometrySha256);
+  assert.equal(replayRecord.voxels,saved.voxels);
+  assert.equal(replayRecord.modelPostCount,0);
+  assert.equal(replayRecord.worldWrites,0);
+  if(scoped)assert.deepEqual(replayRecord.revisionDelta,receipt.revisionDelta);
+  const wrongReceipt=replay(outDir,'0'.repeat(64));
+  assert.equal(wrongReceipt.status,2);
+  assert.equal(JSON.parse(wrongReceipt.stdout).reason,'REPLAY_SETTLED_RECEIPT_SHA256_MISMATCH');
+  const wrongRequest=replay(outDir,pin,'f'.repeat(64));
+  assert.equal(wrongRequest.status,2);
+  assert.equal(JSON.parse(wrongRequest.stdout).reason,'REPLAY_SETTLED_REQUEST_SHA256_MISMATCH');
+  if(scenario==='success'){
+   // Portability is the point of review-only replay: the complete, trusted
+   // bundle may be moved, but any substituted bytes are rejected.
+   const recoveryCopy=path.join(root,'portable-recovery-copy');
+   fs.cpSync(outDir,recoveryCopy,{recursive:true});
+   const readBefore=Object.fromEntries(fs.readdirSync(recoveryCopy).map(name=>
+    [name,fs.readFileSync(path.join(recoveryCopy,name))]));
+   assert.equal(replay(recoveryCopy).status,0);
+   for(const [name,bytes] of Object.entries(readBefore))
+    assert.deepEqual(fs.readFileSync(path.join(recoveryCopy,name)),bytes);
+   const provider=path.join(recoveryCopy,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json');
+   fs.appendFileSync(provider,' '); // equivalent JSON but no longer the captured bytes
+   const altered=replay(recoveryCopy);
+   assert.equal(altered.status,2);
+   assert.equal(JSON.parse(altered.stdout).reason,'REPLAY_SETTLED_ARTIFACT_MISMATCH');
+   fs.writeFileSync(provider,readBefore['BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json']);
+   fs.unlinkSync(path.join(recoveryCopy,'MODEL_RESPONSE_ORIGINAL.txt'));
+   const incomplete=replay(recoveryCopy);
+   assert.equal(incomplete.status,2);
+   assert.equal(JSON.parse(incomplete.stdout).sourceSha256,undefined);
+  }
   const saveHold=publishBoundedStudioReceipt(outDir,receipt);
   assert.equal(saveHold.status,'HOLD');
   assert.equal(saveHold.reason,'STUDIO_RECEIPT_SAVE_FAILED');
@@ -344,6 +391,7 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   assert.equal(saveHold.sourceSha256,null);
   assert.equal(saveHold.geometrySha256,null);
   assert.equal(saveHold.revisionDelta,undefined);
+  assert.equal(saveHold.boundedReplayEvidence,undefined);
   assert.equal(fs.readFileSync(receiptPath,'utf8'),readyBytes);
   assert.equal(publishBoundedStudioReceipt(path.join(root,'missing'),receipt).status,'HOLD');
   const priorHold={...saveHold,reason:'MONITOR_INTERRUPTED',status:'INTERRUPTED'};

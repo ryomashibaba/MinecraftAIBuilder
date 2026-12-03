@@ -217,3 +217,15 @@ test('CLI rejects an ambiguous previous SOURCE even when its bytes match the sup
   assert.equal('sourceSha256' in held,false);
  });
 });
+
+test('settled replay requires both independent pins and refuses raw-mode overrides',()=>{
+ const dir='secret-artifact-path',pin='a'.repeat(64);
+ const complete=['--settled-run',dir,'--receipt-sha256',pin,'--request-sha256',pin];
+ for(const invalid of [complete.slice(0,4),complete.slice(0,2),
+  complete.map(val=>val===pin?'bad':val),
+  [...complete,'--bounds','8,8,8'],
+  [...complete,'--envelope','secret-artifact-path.json'],
+  [...complete,'--receipt-sha256',pin]]){
+  exercise(invalid,{expectStatus:64,reason:'REPLAY_USAGE'});
+ }
+});

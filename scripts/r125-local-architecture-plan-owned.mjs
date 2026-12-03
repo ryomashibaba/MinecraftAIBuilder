@@ -926,6 +926,7 @@ export function summarizeR125StudioRun(request,result,runPath,lockReleased){
   briefSha256:request.briefSha256,requestSha256:request.requestSha256,
   ...(request.mode==='revision'?{previousSourceSha256:request.previousSourceSha256,previousGeometrySha256:request.previousGeometrySha256}:{}),
   ...(request.editBox?{editBox:request.editBox,...(ready?{revisionDelta:result.revisionDelta}:{})}:{}),
+  ...(ready&&generic&&result.boundedReplayEvidence?{boundedReplayEvidence:result.boundedReplayEvidence}:{}),
   runPath:ready?runPath:null,sourceVerified:ready,
   sourceSha256:ready?result.sourceSha256:null,geometrySha256:ready?result.geometrySha256:null,
   modelPostCount:result?.modelPostCount??0,automaticRetries:0,
@@ -949,7 +950,7 @@ export function publishBoundedStudioReceipt(outDir,receipt){
  }catch{
   // Never hide the earlier true failure or retry the model because disk handoff failed.
   if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')return receipt;
-  const {revisionDelta:discard,...held}=receipt;
+  const {revisionDelta:discard,boundedReplayEvidence:discardReplay,...held}=receipt;
   return {...held,status:'HOLD',reason:'STUDIO_RECEIPT_SAVE_FAILED',sourceVerified:false,
    sourceSha256:null,geometrySha256:null,runPath:null};
  }
@@ -982,15 +983,20 @@ function parseStudioArtifact(text){
   return parsed;
  }catch{throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');}
 }
-const readStudioGenericArtifact=(file,maxBytes)=>parseStudioArtifact(readStudioArtifactText(file,maxBytes));
 
 // Re-read the exact artifact Studio will import. A missing, altered or
 // substituted SOURCE is not ready merely because the earlier compile passed.
 export function verifyOwnedGenericReviewArtifact(request,result,outDir){
  if(typeof request.outDir!=='string'||path.resolve(outDir)!==request.outDir||
     !fs.lstatSync(outDir).isDirectory())throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
- const saved=readStudioGenericArtifact(path.join(outDir,'RUN_REPORT.json'),300000);
- const brief=readStudioArtifactText(path.join(outDir,'REQUEST_ORIGINAL.txt'),1024*1024);
+ const digests={};
+ const read=(name,maxBytes)=>{
+  const text=readStudioArtifactText(path.join(outDir,name),maxBytes);
+  digests[name]=shaText(text);
+  return text;
+ };
+ const saved=parseStudioArtifact(read('RUN_REPORT.json',300000));
+ const brief=read('REQUEST_ORIGINAL.txt',1024*1024);
  if(!SHA256_RE.test(request.requestSha256??'')||
     saved.dispatchedRequestSha256!==request.requestSha256||
     result.dispatchedRequestSha256!==request.requestSha256)
@@ -1003,12 +1009,12 @@ export function verifyOwnedGenericReviewArtifact(request,result,outDir){
     !Object.entries(reportFields).every(([key,value])=>
      isDeepStrictEqual(saved[key],value)&&isDeepStrictEqual(result[key],value)))
   throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
- const source=readStudioGenericArtifact(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),1024*1024);
- const originalText=readStudioArtifactText(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),300000);
+ const source=parseStudioArtifact(read('B143_SOURCE_REVIEW_ONLY.json',1024*1024));
+ const originalText=read('MODEL_RESPONSE_ORIGINAL.txt',300000);
  const original=parseStudioArtifact(originalText);
  if(result.resourceMode==='BOUNDED_REAL_REQUEST_TRIAL'){
-  const provider=readStudioArtifactText(path.join(outDir,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'),BOUNDED_RESPONSE_MAX_BYTES);
-  const usage=readStudioGenericArtifact(path.join(outDir,'BOUNDED_RESPONSE_USAGE.json'),300000);
+  const provider=read('BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json',BOUNDED_RESPONSE_MAX_BYTES);
+  const usage=parseStudioArtifact(read('BOUNDED_RESPONSE_USAGE.json',300000));
   const envelope=parseStudioArtifact(provider),choice=envelope.choices?.[0];
   // The in-memory observation was made by the monitored single-POST
   // transport. Files from another run cannot authenticate one another.
@@ -1032,7 +1038,7 @@ export function verifyOwnedGenericReviewArtifact(request,result,outDir){
     scene.stats.voxels!==saved.voxels||scene.stats.voxels!==result.voxels)
   throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
  if(request.mode==='revision'||request.editBox){
-  const previous=readStudioGenericArtifact(path.join(outDir,'PREVIOUS_SOURCE.json'),1024*1024);
+  const previous=parseStudioArtifact(read('PREVIOUS_SOURCE.json',1024*1024));
   const before=compileDesign(previous);
   if(before.sourceSha256!==request.previousSourceSha256||before.geometrySha256!==request.previousGeometrySha256||
      ![saved,result].every(item=>item.generationMode==='revision'&&
@@ -1051,6 +1057,9 @@ export function verifyOwnedGenericReviewArtifact(request,result,outDir){
  }
  if(request.mode==='revision'&&!request.editBox&&[saved,result].some(item=>
   Object.hasOwn(item,'editBox')||Object.hasOwn(item,'revisionDelta')))throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
+ if(result.resourceMode==='BOUNDED_REAL_REQUEST_TRIAL')
+  return {schema:'mab-bounded-offline-replay-evidence-v1',artifacts:digests,
+   effectiveBoundsLimit:{...request.effectiveBoundsLimit}};
 }
 
 // Actual CLI and offline fixtures use one decision boundary. Preserve leader
@@ -1059,7 +1068,8 @@ export function reviewStudioRunForHandoff(request,result,outDir){
  if(result.sourceVerified!==true)return result;
  try{
   if(request.schema==='mab-generic-review-request-v1'){
-   verifyOwnedGenericReviewArtifact(request,result,outDir);
+   const boundedReplayEvidence=verifyOwnedGenericReviewArtifact(request,result,outDir);
+   return boundedReplayEvidence?{...result,boundedReplayEvidence}:result;
   }else{
    const saved=readJson(path.join(outDir,'RUN_REPORT.json'),1000000);
    if(saved.sourceVerified!==true||saved.model!==request.model||saved.requestSha256!==request.briefSha256||

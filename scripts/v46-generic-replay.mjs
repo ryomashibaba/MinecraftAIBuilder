@@ -1,10 +1,15 @@
-import {closeSync,constants,fstatSync,openSync,readSync} from 'node:fs';
+import {closeSync,constants,fstatSync,lstatSync,openSync,readSync} from 'node:fs';
+import {join} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
 import {parseUnambiguousJson} from '../source/ai/v46-unambiguous-json.mjs';
+import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
 import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 
 const MAX_ENVELOPE_BYTES=4*1024*1024;
 const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
+const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256>';
+const SETTLED_HELP='Keep the receipt file SHA-256 separately at capture time; a digest from the recovered bundle is not an independent pin. This mode is read-only and does not authorize a model or world action.';
 const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
 
 function options(argv){
@@ -33,12 +38,13 @@ function options(argv){
  return {envelope:values.get('--envelope'),previousSource,previousSourcePin:previousSourcePin?.toLowerCase(),boundsLimit:{width,height,depth},editBox};
 }
 
-function readJson(file,code){
+function readText(file,code,maxBytes=MAX_ENVELOPE_BYTES,regular=false){
  let fd;
  try{
-  fd=openSync(file,constants.O_RDONLY|(constants.O_NONBLOCK??0));
+  if(regular&&!lstatSync(file).isFile())throw Error();
+  fd=openSync(file,constants.O_RDONLY|(constants.O_NONBLOCK??0)|(regular?(constants.O_NOFOLLOW??0):0));
   const stat=fstatSync(fd);
-  if(!stat.isFile()||stat.size<1||stat.size>MAX_ENVELOPE_BYTES)throw Error();
+  if(!stat.isFile()||stat.size<1||stat.size>maxBytes)throw Error();
   const raw=Buffer.alloc(stat.size+1);
   let size=0;
   while(size<raw.length){
@@ -49,20 +55,119 @@ function readJson(file,code){
   if(size!==stat.size)throw Error();
   const bytes=raw.subarray(0,size);
   const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
-  const value=parseUnambiguousJson(text);
-  return {value,sha256:createHash('sha256').update(bytes).digest('hex')};
+  return {text,sha256:createHash('sha256').update(bytes).digest('hex')};
  }catch{throw Error(code);}
  finally{if(fd!==undefined)closeSync(fd);}
+}
+
+function parse(text,code){
+ try{return parseUnambiguousJson(text);}catch{throw Error(code);}
+}
+function readJson(file,code){
+ const {text,sha256}=readText(file,code);
+ return {value:parse(text,code),sha256};
+}
+const PIN=/^[a-f0-9]{64}$/i;
+const SETTLED_ARTIFACTS={
+ 'RUN_REPORT.json':300000,'REQUEST_ORIGINAL.txt':1024*1024,
+ 'B143_SOURCE_REVIEW_ONLY.json':1024*1024,'MODEL_RESPONSE_ORIGINAL.txt':300000,
+ 'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json':MAX_ENVELOPE_BYTES,'BOUNDED_RESPONSE_USAGE.json':300000,
+};
+function settledReplay(argv){
+ const values=new Map();
+ for(let i=0;i<argv.length;i+=2){
+  const flag=argv[i],value=argv[i+1];
+  if(!['--settled-run','--receipt-sha256','--request-sha256'].includes(flag)||
+     !value||value.startsWith('--')||values.has(flag))throw Error('REPLAY_USAGE');
+  values.set(flag,value);
+ }
+ const dir=values.get('--settled-run'),receiptPin=values.get('--receipt-sha256'),requestPin=values.get('--request-sha256');
+ if(!dir||!PIN.test(receiptPin??'')||!PIN.test(requestPin??''))throw Error('REPLAY_USAGE');
+ const receiptError='REPLAY_SETTLED_RECEIPT_INVALID',artifactError='REPLAY_SETTLED_ARTIFACT_MISMATCH';
+ try{if(!lstatSync(dir).isDirectory())throw Error();}catch{throw Error(receiptError);}
+ const rec=readText(join(dir,'BOUNDED_OWNED_RESULT.json'),receiptError,300000,true);
+ if(rec.sha256!==receiptPin.toLowerCase())throw Error('REPLAY_SETTLED_RECEIPT_SHA256_MISMATCH');
+ const receipt=parse(rec.text,receiptError);
+ if(receipt?.requestSha256!==requestPin.toLowerCase())throw Error('REPLAY_SETTLED_REQUEST_SHA256_MISMATCH');
+ const revision=receipt.mode==='generic-revision',evidence=receipt.boundedReplayEvidence;
+ const ready=receipt.schema==='r125-studio-owned-result-v1'&&
+  (revision||receipt.mode==='generic-review')&&receipt.status==='SOURCE_READY_REVIEW_ONLY'&&receipt.reason===null&&
+  receipt.resourceMode==='BOUNDED_REAL_REQUEST_TRIAL'&&receipt.sourceVerified===true&&
+  receipt.modelPostCount===1&&receipt.automaticRetries===0&&
+  receipt.worldContacts===0&&receipt.worldWrites===0&&receipt.constructionApproved===false&&
+  receipt.executionAllowed===false&&receipt.artStatus==='NOT_REVIEWED'&&
+  isDeepStrictEqual(receipt.BuildPlan,{operations:[]})&&isDeepStrictEqual(receipt.gates,Array(9).fill('BLOCKED'))&&
+  ['loadedModelObserved','unloadConfirmed','ownedServiceStopConfirmed','monitorStopConfirmed',
+   'projectLockReleased'].every(key=>receipt[key]===true);
+ const boxCaps=evidence?.effectiveBoundsLimit;
+ if(!ready||evidence?.schema!=='mab-bounded-offline-replay-evidence-v1'||
+    !boxCaps||Object.keys(boxCaps).length!==3||
+    ![['width',128],['height',96],['depth',128]].every(([key,max])=>
+     Number.isSafeInteger(boxCaps[key])&&boxCaps[key]>0&&boxCaps[key]<=max))
+  throw Error(receiptError);
+ const limits={...SETTLED_ARTIFACTS,...(revision?{'PREVIOUS_SOURCE.json':1024*1024}:{})};
+ if(!evidence.artifacts||Object.keys(evidence.artifacts).length!==Object.keys(limits).length||
+    !Object.keys(limits).every(name=>Object.hasOwn(evidence.artifacts,name)&&
+      typeof evidence.artifacts[name]==='string'&&PIN.test(evidence.artifacts[name])))
+  throw Error(receiptError);
+ const artifacts={};
+ for(const [name,maxBytes] of Object.entries(limits)){
+  const item=readText(join(dir,name),artifactError,maxBytes,true);
+  if(item.sha256!==evidence.artifacts[name])throw Error(artifactError);
+  artifacts[name]=item;
+ }
+ const json=name=>parse(artifacts[name].text,artifactError);
+ const report=json('RUN_REPORT.json'),usage=json('BOUNDED_RESPONSE_USAGE.json');
+ const envelope=json('BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'),choices=envelope?.choices;
+ const {text:content,sha256:contentSha}=artifacts['MODEL_RESPONSE_ORIGINAL.txt'];
+ const envelopeSha=artifacts['BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'].sha256;
+ const reportFields={schema:'mab-generic-review-run-v1',status:receipt.status,
+  sourceVerified:true,model:receipt.model,worldContacts:0,worldWrites:0,constructionApproved:false,
+  executionAllowed:false,artStatus:'NOT_REVIEWED',BuildPlan:{operations:[]}};
+ if(!report||!Object.entries(reportFields).every(([key,val])=>isDeepStrictEqual(report[key],val))||
+    !usage||!Array.isArray(choices)||choices.length!==1||
+    choices[0]?.message?.content!==content||report.dispatchedRequestSha256!==receipt.requestSha256||
+    report.requestSha256!==receipt.briefSha256||artifacts['REQUEST_ORIGINAL.txt'].sha256!==receipt.briefSha256||
+    usage.requestSha256!==receipt.requestSha256||usage.responseSha256!==envelopeSha||
+    usage.schema!=='r125-bounded-response-usage-v1'||usage.allow!==true||usage.finishReason!=='stop')
+  throw Error(artifactError);
+ const previous=revision?json('PREVIOUS_SOURCE.json'):null;
+ if(revision){
+  const prevScene=compileDesign(previous);
+  if(report.generationMode!=='revision'||![report,receipt].every(record=>
+    prevScene.sourceSha256===record.previousSourceSha256&&prevScene.geometrySha256===record.previousGeometrySha256)||
+    !isDeepStrictEqual(report.editBox,receipt.editBox)||!isDeepStrictEqual(report.revisionDelta,receipt.revisionDelta))
+   throw Error(artifactError);
+ }else if([report,receipt].some(record=>['previousSourceSha256','previousGeometrySha256','editBox','revisionDelta']
+   .some(key=>Object.hasOwn(record,key)))||Object.hasOwn(report,'generationMode')){
+  throw Error(artifactError);
+ }
+ const {scene,responseSha256,revisionDelta}=replayGenericReviewResponse(content,
+  {finishReason:choices[0]?.finish_reason,boundsLimit:evidence.effectiveBoundsLimit,
+   previousDesign:previous,editBox:receipt.editBox??null});
+ const saved=compileDesign(json('B143_SOURCE_REVIEW_ONLY.json'));
+ if(responseSha256!==contentSha||scene.sourceSha256!==saved.sourceSha256||
+    scene.geometrySha256!==saved.geometrySha256||scene.sourceSha256!==receipt.sourceSha256||
+    scene.geometrySha256!==receipt.geometrySha256||scene.sourceSha256!==report.sourceSha256||
+    scene.geometrySha256!==report.geometrySha256||scene.stats.voxels!==report.voxels||
+    (receipt.editBox&&!isDeepStrictEqual(revisionDelta,receipt.revisionDelta))||revisionDelta?.outsideChanges>0)
+  throw Error(artifactError);
+ return {status:'REPLAY_VALID_REVIEW_ONLY',verification:'PINNED_SETTLED_RUN',receiptSha256:rec.sha256,
+  requestSha256:receipt.requestSha256,envelopeSha256:envelopeSha,responseSha256,
+  sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,
+  ...(revisionDelta?{revisionDelta}:{})};
 }
 
 const schema='mab-generic-offline-replay-v1';
 const safety={reviewOnly:true,modelPostCount:0,worldContacts:0,worldWrites:0};
 function out(record){console.log(JSON.stringify({schema,...safety,...record}));}
 function run(){
- if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SCOPE_HELP);return;}
+ if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SETTLED_USAGE+'\n'+SCOPE_HELP+'\n'+SETTLED_HELP);return;}
  let envelopeSha256,previousSourceFileSha256;
  try{
-  const {envelope,previousSource,previousSourcePin,boundsLimit,editBox}=options(process.argv.slice(2));
+  const argv=process.argv.slice(2);
+  if(argv.includes('--settled-run')){out(settledReplay(argv));return;}
+  const {envelope,previousSource,previousSourcePin,boundsLimit,editBox}=options(argv);
   const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE');
   envelopeSha256=sha256;
   const choices=value?.choices;
@@ -89,7 +194,7 @@ function run(){
  }catch(error){
   const code=error?.message;
   // Do not echo JSON parse exceptions, paths, error details, or model text.
-  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH)|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
+  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH|SETTLED_(?:RECEIPT_INVALID|RECEIPT_SHA256_MISMATCH|REQUEST_SHA256_MISMATCH|ARTIFACT_MISMATCH))|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
    ?code:'REPLAY_UNCLASSIFIED';
   out({status:'HOLD',reason,...(envelopeSha256?{envelopeSha256}:{}),
    ...(previousSourceFileSha256?{previousSourceFileSha256}:{}),
