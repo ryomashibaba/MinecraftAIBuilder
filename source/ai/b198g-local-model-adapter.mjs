@@ -135,7 +135,7 @@ export function createB198GLocalModelAdapter({
    const data=await response.json();
    if(!Array.isArray(data?.choices)||data.choices.length!==1)
     refuse('INVALID_RESPONSE_CHOICES');
-   const choice=data.choices[0],raw=choice.message?.content;
+   const choice=data.choices[0],raw=choice?.message?.content;
    if(typeof raw!=='string'||raw.length<10||raw.length>60000)
     refuse('INVALID_MODEL_CONTENT');
    // Preserve exact provider content BEFORE JSON/source checks or truncation HOLD.
@@ -143,6 +143,8 @@ export function createB198GLocalModelAdapter({
    // generating a second expensive model response or changing source bytes.
    if(onRawModelResponse)onRawModelResponse(raw,{finishReason:choice.finish_reason??null});
    if(choice.finish_reason==='length')refuse('TRUNCATED_MODEL_RESPONSE');
+   // A parseable generic design is not complete unless the provider says so.
+   if(effectiveBoundsLimit&&choice.finish_reason!=='stop')refuse('GENERIC_RESPONSE_NOT_COMPLETE');
    // A local provider is never a trusted source. Reuse the real strict adapter
    // grammar, and let B198A/B143 independently compile every proposed design.
    if(effectiveBoundsLimit)return readGenericB143Proposal(raw,effectiveBoundsLimit);

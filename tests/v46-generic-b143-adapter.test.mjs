@@ -187,7 +187,8 @@ test('owned generic runner stops before transport for mismatched request or leas
  assert.equal(stops,2);
 });
 
-test('owned generic lifecycle approves, monitors one POST, compiles, saves and settles', {timeout:15000}, async()=>{
+for(const scenario of ['success','array-bounds','missing-finish','content-filter','length'])
+test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, async()=>{
  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
  const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun,verifyOwnedGenericReviewArtifact}=
   await import('../scripts/r125-local-architecture-plan-owned.mjs');
@@ -207,7 +208,10 @@ test('owned generic lifecycle approves, monitors one POST, compiles, saves and s
  const fetcher=async(url,init)=>{
   if(init.method==='POST'){
    assert.equal(url,request.endpoint);assert.equal(createHash('sha256').update(init.body).digest('hex'),request.requestSha256);assert.equal(JSON.parse(init.body).response_format.type,'json_object');posts++;loaded=true;
-   return {ok:true,status:200,async text(){let timer;try{await Promise.race([observed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_NOT_OBSERVED')),4000);})]);}finally{clearTimeout(timer);}loaded=false;return JSON.stringify({choices:[{message:{content:JSON.stringify({design,explanation:'A stone sculpture.',assumptions:[]})},finish_reason:'stop'}]});}};
+   const offeredDesign=scenario==='array-bounds'?{...design,bounds:[8,8,8]}:design;
+   const finishReason={length:'length','content-filter':'content_filter'}[scenario]??
+    (scenario==='missing-finish'?undefined:'stop');
+   return {ok:true,status:200,async text(){let timer;try{await Promise.race([observed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_NOT_OBSERVED')),4000);})]);}finally{clearTimeout(timer);}loaded=false;return JSON.stringify({choices:[{message:{content:JSON.stringify({design:offeredDesign,explanation:'A stone sculpture.',assumptions:[]})},finish_reason:finishReason}],usage:{prompt_tokens:4000,completion_tokens:1000}});}};
   }
   assert.equal(init.method,'GET');
   if(url.endsWith('/api/tags'))return {ok:true,json:async()=>({models:[{name:model,digest,size:9276198565,details:{quantization_level:'Q4_K_M'}}]})};
@@ -216,7 +220,26 @@ test('owned generic lifecycle approves, monitors one POST, compiles, saves and s
  };
  try{
   const result=await runR125ArchitecturePlanOwned({model,prompt,outDir,boundsLimit:request.effectiveBoundsLimit},{controller,studioRequest:request,projectLease:{assertHeld:async()=>true},boundedStudio,fetcher});
-  assert.equal(result.sourceVerified,true,JSON.stringify(result));assert.equal(result.modelPostCount,1);assert.equal(result.unloadConfirmed,true);assert.equal(result.ownedServiceStopConfirmed,true);assert.equal(result.monitorStopConfirmed,true);assert.equal(result.loadedModelObserved,true);assert.equal(result.resourceSafetyCertified,false);assert.equal(result.inferenceMemoryPeakCalibrated,false);
+  assert.equal(result.modelPostCount,1);assert.equal(result.unloadConfirmed,true);assert.equal(result.ownedServiceStopConfirmed,true);assert.equal(result.monitorStopConfirmed,true);assert.equal(result.loadedModelObserved,true);assert.equal(result.resourceSafetyCertified,false);assert.equal(result.inferenceMemoryPeakCalibrated,false);
+  if(scenario!=='success'){
+   const receipt=summarizeR125StudioRun(request,result,outDir,true);
+   const reason={'array-bounds':'B143_BOUNDS_FIELDS',length:'B198G_LOCAL_TRUNCATED_MODEL_RESPONSE'}[scenario]??
+    'B198G_LOCAL_GENERIC_RESPONSE_NOT_COMPLETE';
+   assert.equal(receipt.status,'HOLD');
+   assert.equal(receipt.reason,'ARCHITECTURE_PLAN_RUN_FAILED');
+   assert.equal(receipt.sourceFailureCode,reason);
+   assert.equal(receipt.runPath,null);assert.equal(receipt.sourceSha256,null);
+   assert.equal(receipt.sourceVerified,false);assert.equal(receipt.worldWrites,0);
+   assert.equal(receipt.automaticRetries,0);assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);
+   const captured=JSON.parse(fs.readFileSync(path.join(outDir,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'),'utf8'));
+   const preserved=fs.readFileSync(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8');
+   assert.equal(captured.choices[0].message.content,preserved);
+   assert.equal(fs.existsSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')),false);
+   assert.equal(fs.existsSync(path.join(outDir,'RUN_REPORT.json')),false);
+   assert.equal(JSON.stringify(receipt).includes('stone sculpture'),false);
+   return;
+  }
+  assert.equal(result.sourceVerified,true,JSON.stringify(result));
   assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);assert.ok(seq>=3);
   const saved=JSON.parse(fs.readFileSync(path.join(outDir,'RUN_REPORT.json'),'utf8'));
   assert.equal(saved.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(saved.worldWrites,0);assert.equal(saved.voxels,64);
@@ -397,4 +420,11 @@ test('Array bounds and an extra volume field stay rejected, with raw evidence an
   assert.equal(captured,raw);
   assert.throws(()=>replayGenericReviewResponse(raw,{finishReason:'stop'}),/B143_BOUNDS_FIELDS/);
  }
+});
+
+test('generic model response with a null choice fails with a stable content error',async()=>{
+ const {generateGenericReview}=await import('../source/ai/v46-generic-review.mjs');
+ await assert.rejects(generateGenericReview({model:'test-local',prompt,fetcher:async()=>({
+  ok:true,json:async()=>({choices:[null]})
+ })}),/B198G_LOCAL_INVALID_MODEL_CONTENT/);
 });
