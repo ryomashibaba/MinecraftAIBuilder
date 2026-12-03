@@ -955,7 +955,7 @@ export function publishBoundedStudioReceipt(outDir,receipt){
  }
 }
 
-function readStudioGenericArtifact(file,maxBytes){
+function readStudioArtifactText(file,maxBytes){
  let fd;
  try{
   if(!fs.lstatSync(file).isFile())throw Error();
@@ -970,23 +970,55 @@ function readStudioGenericArtifact(file,maxBytes){
    size+=n;
   }
   if(size!==stat.size)throw Error();
-  const parsed=parseUnambiguousJson(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,size)));
-  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error();
-  return parsed;
+  return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(0,size));
  }catch{throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');}
  finally{if(fd!==undefined)fs.closeSync(fd);}
 }
 
+function parseStudioArtifact(text){
+ try{
+  const parsed=parseUnambiguousJson(text);
+  if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error();
+  return parsed;
+ }catch{throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');}
+}
+const readStudioGenericArtifact=(file,maxBytes)=>parseStudioArtifact(readStudioArtifactText(file,maxBytes));
+
 // Re-read the exact artifact Studio will import. A missing, altered or
 // substituted SOURCE is not ready merely because the earlier compile passed.
 export function verifyOwnedGenericReviewArtifact(request,result,outDir){
+ if(typeof request.outDir!=='string'||path.resolve(outDir)!==request.outDir||
+    !fs.lstatSync(outDir).isDirectory())throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
  const saved=readStudioGenericArtifact(path.join(outDir,'RUN_REPORT.json'),300000);
+ const brief=readStudioArtifactText(path.join(outDir,'REQUEST_ORIGINAL.txt'),1024*1024);
  if(!SHA256_RE.test(request.requestSha256??'')||
     saved.dispatchedRequestSha256!==request.requestSha256||
     result.dispatchedRequestSha256!==request.requestSha256)
   throw Error('STUDIO_WIRE_REQUEST_MISMATCH');
+ const reportFields={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',
+  sourceVerified:true,model:request.model,requestSha256:request.briefSha256,
+  worldContacts:0,worldWrites:0,constructionApproved:false,executionAllowed:false,
+  artStatus:'NOT_REVIEWED',BuildPlan:{operations:[]}};
+ if(shaText(brief)!==request.briefSha256||
+    !Object.entries(reportFields).every(([key,value])=>
+     isDeepStrictEqual(saved[key],value)&&isDeepStrictEqual(result[key],value)))
+  throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
  const source=readStudioGenericArtifact(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),1024*1024);
- const original=readStudioGenericArtifact(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),300000);
+ const originalText=readStudioArtifactText(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),300000);
+ const original=parseStudioArtifact(originalText);
+ if(result.resourceMode==='BOUNDED_REAL_REQUEST_TRIAL'){
+  const provider=readStudioArtifactText(path.join(outDir,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json'),BOUNDED_RESPONSE_MAX_BYTES);
+  const usage=readStudioGenericArtifact(path.join(outDir,'BOUNDED_RESPONSE_USAGE.json'),300000);
+  const envelope=parseStudioArtifact(provider),choice=envelope.choices?.[0];
+  // The in-memory observation was made by the monitored single-POST
+  // transport. Files from another run cannot authenticate one another.
+  if(!isDeepStrictEqual(usage,result.boundedResponseUsageEvidence)||
+     usage.schema!=='r125-bounded-response-usage-v1'||usage.requestSha256!==request.requestSha256||
+     usage.responseSha256!==shaText(provider)||usage.allow!==true||usage.finishReason!=='stop'||
+     !Array.isArray(envelope.choices)||envelope.choices.length!==1||
+     choice?.finish_reason!=='stop'||choice.message?.content!==originalText)
+   throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
+ }
  // Match Studio's ordered JSON identity. JSON serialization treats -0
  // like 0, but must never silently turn a non-finite number into null.
  const canonical=value=>JSON.stringify(value,(_key,item)=>{
@@ -996,12 +1028,15 @@ export function verifyOwnedGenericReviewArtifact(request,result,outDir){
  if(canonical(original.design)!==canonical(source))throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
  const scene=compileDesign(source);
  if(scene.sourceSha256!==saved.sourceSha256||scene.sourceSha256!==result.sourceSha256||
-    scene.geometrySha256!==saved.geometrySha256||scene.geometrySha256!==result.geometrySha256)
+    scene.geometrySha256!==saved.geometrySha256||scene.geometrySha256!==result.geometrySha256||
+    scene.stats.voxels!==saved.voxels||scene.stats.voxels!==result.voxels)
   throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
  if(request.mode==='revision'||request.editBox){
   const previous=readStudioGenericArtifact(path.join(outDir,'PREVIOUS_SOURCE.json'),1024*1024);
   const before=compileDesign(previous);
-  if(before.sourceSha256!==request.previousSourceSha256||before.geometrySha256!==request.previousGeometrySha256)
+  if(before.sourceSha256!==request.previousSourceSha256||before.geometrySha256!==request.previousGeometrySha256||
+     ![saved,result].every(item=>item.generationMode==='revision'&&
+      item.previousSourceSha256===before.sourceSha256&&item.previousGeometrySha256===before.geometrySha256))
    throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
   if(request.editBox){
    if(!isDeepStrictEqual(saved.editBox,request.editBox)||!isDeepStrictEqual(result.editBox,request.editBox))
@@ -1010,7 +1045,31 @@ export function verifyOwnedGenericReviewArtifact(request,result,outDir){
    if(!isDeepStrictEqual(delta,saved.revisionDelta)||!isDeepStrictEqual(delta,result.revisionDelta))
     throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
   }
+ }else if([saved,result].some(item=>['generationMode','previousSourceSha256','previousGeometrySha256',
+   'editBox','revisionDelta'].some(key=>Object.hasOwn(item,key)))){
+  throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
  }
+ if(request.mode==='revision'&&!request.editBox&&[saved,result].some(item=>
+  Object.hasOwn(item,'editBox')||Object.hasOwn(item,'revisionDelta')))throw Error('STUDIO_REVISION_SCOPE_UNVERIFIED');
+}
+
+// Actual CLI and offline fixtures use one decision boundary. Preserve leader
+// settlement and POST accounting, but retract readiness on any broken handoff.
+export function reviewStudioRunForHandoff(request,result,outDir){
+ if(result.sourceVerified!==true)return result;
+ try{
+  if(request.schema==='mab-generic-review-request-v1'){
+   verifyOwnedGenericReviewArtifact(request,result,outDir);
+  }else{
+   const saved=readJson(path.join(outDir,'RUN_REPORT.json'),1000000);
+   if(saved.sourceVerified!==true||saved.model!==request.model||saved.requestSha256!==request.briefSha256||
+      saved.sourceSha256!==result.sourceSha256||saved.geometrySha256!==result.geometrySha256||
+      shaText(fs.readFileSync(path.join(outDir,'REQUEST_ORIGINAL.txt'),'utf8'))!==request.briefSha256||
+      !fs.statSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')).isFile())
+    throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
+  }
+  return result;
+ }catch{return {...result,sourceVerified:false,reason:'STUDIO_RUN_ARTIFACT_MISMATCH'};}
 }
 
 export async function runR125ArchitecturePlanOwned(args,{
@@ -1203,7 +1262,7 @@ export async function runR125ArchitecturePlanOwned(args,{
    monitorStopConfirmed:stopped?.monitorStopConfirmed===true,
    ...(bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stopped?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stopped?.providerStopReason)}:{})});
  }
- let posts=0,monitorFault=false,previous=pre,loadedSeen=false,faultStop=null,attempted=false,boundedUsage=null,transportCode=null,transportPhase=null,transportFailureAtEpochMs=null,monitorStopReason=null,monitorFailureDetail=null;
+ let posts=0,monitorFault=false,previous=pre,loadedSeen=false,faultStop=null,attempted=false,boundedUsage=null,boundedResponseUsageEvidence=null,transportCode=null,transportPhase=null,transportFailureAtEpochMs=null,monitorStopReason=null,monitorFailureDetail=null;
  let providerBodyComplete=false;
  const monitoredFetch=async(url,init={})=>{
   if(url!=='http://127.0.0.1:11435/v1/chat/completions'||
@@ -1385,10 +1444,10 @@ export async function runR125ArchitecturePlanOwned(args,{
     let value=genericEnvelope;
     if(!generic)try{value=JSON.parse(raw);}catch{}
     boundedUsage=value===undefined?{status:'HOLD',reason:'INVALID_PROVIDER_JSON',allow:false,usageVerified:false}:boundedPolicy.assessResponseUsage(value);
-    fs.writeFileSync(path.join(args.outDir,'BOUNDED_RESPONSE_USAGE.json'),JSON.stringify({
-     schema:'r125-bounded-response-usage-v1',requestSha256:expectedRequest,
-     responseSha256:createHash('sha256').update(raw).digest('hex'),...boundedUsage
-    },null,2),{encoding:'utf8',flag:'wx',mode:0o600});
+    boundedResponseUsageEvidence={schema:'r125-bounded-response-usage-v1',requestSha256:expectedRequest,
+     responseSha256:shaText(raw),...boundedUsage};
+    fs.writeFileSync(path.join(args.outDir,'BOUNDED_RESPONSE_USAGE.json'),
+     JSON.stringify(boundedResponseUsageEvidence,null,2),{encoding:'utf8',flag:'wx',mode:0o600});
     if(!boundedUsage.allow)throw Error('BOUNDED_ACTUAL_TOKEN_USAGE_UNVERIFIED');
    }
    return {ok:response.ok,status:response.status,json:async()=>genericEnvelope??JSON.parse(raw)};
@@ -1447,7 +1506,7 @@ export async function runR125ArchitecturePlanOwned(args,{
  }
  if(studio){
   if(!loadedSeen)return hold('ACTUAL_LOADED_MODEL_NOT_OBSERVED',{modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,sourceStatus:result?.status??null,...failureDetails});
-  return {...result,modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,loadedModelObserved:true,...failureDetails,...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceEvidenceSha256:boundedPolicy.evidenceSha256,responseFormatScope:boundedPolicy.evaluate(pre.observedResourcesMiB).responseFormatScope,boundedUsageStatus:boundedUsage?.status??null,actualTokenUsageVerified:boundedUsage?.usageVerified===true,resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false}:{})};
+  return {...result,modelPostCount:posts,unloadConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true,loadedModelObserved:true,...failureDetails,...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceEvidenceSha256:boundedPolicy.evidenceSha256,responseFormatScope:boundedPolicy.evaluate(pre.observedResourcesMiB).responseFormatScope,boundedResponseUsageEvidence,boundedUsageStatus:boundedUsage?.status??null,actualTokenUsageVerified:boundedUsage?.usageVerified===true,resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false}:{})};
  }
  try{
   const raw=fs.readFileSync(path.join(args.outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8');
@@ -1666,16 +1725,7 @@ async function runOwnedCli(argv){
     }
    }catch{/* Recovery evidence remains conservative if settlement writing fails. */}
   }
-  // Confirm the actual completed runner artifact, not a fabricated receipt.
-  if(result.sourceVerified===true)try{
-   const saved=readJson(path.join(args.outDir,'RUN_REPORT.json'),1000000);
-   if(saved.sourceVerified!==true||saved.model!==request.model||saved.requestSha256!==request.briefSha256||
-      saved.sourceSha256!==result.sourceSha256||saved.geometrySha256!==result.geometrySha256||
-      shaText(fs.readFileSync(path.join(args.outDir,'REQUEST_ORIGINAL.txt'),'utf8'))!==request.briefSha256||
-      !fs.statSync(path.join(args.outDir,'B143_SOURCE_REVIEW_ONLY.json')).isFile())
-    throw Error('STUDIO_RUN_ARTIFACT_MISMATCH');
-   if(generic)verifyOwnedGenericReviewArtifact(request,result,args.outDir);
-  }catch{result={...result,sourceVerified:false,reason:'STUDIO_RUN_ARTIFACT_MISMATCH'};}
+  result=reviewStudioRunForHandoff(request,result,args.outDir);
   let receipt={...summarizeR125StudioRun(request,result,args.outDir,released),...(bounded?{resourceMode:'BOUNDED_REAL_REQUEST_TRIAL',resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false,resourceEvidenceSha256:result.resourceEvidenceSha256??null,responseFormatScope:result.responseFormatScope??null,boundedUsageStatus:result.boundedUsageStatus??null,actualTokenUsageVerified:result.actualTokenUsageVerified===true}:{})};
   if(bounded&&result.modelPostCount===1)receipt=publishBoundedStudioReceipt(args.outDir,receipt);
   console.log(JSON.stringify(receipt));if(receipt.status!=='SOURCE_READY_REVIEW_ONLY')process.exitCode=2;

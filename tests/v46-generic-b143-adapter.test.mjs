@@ -210,10 +210,10 @@ test('owned generic runner stops before transport for mismatched request or leas
  assert.equal(stops,2);
 });
 
-for(const scenario of ['success','array-bounds','missing-finish','content-filter','length','scoped-pass','scoped-outside','scoped-bounds','socket-before-headers','socket-during-body','stream-japanese','invalid-utf8','ambiguous-provider'])
+for(const scenario of ['success','usage-unverified','array-bounds','missing-finish','content-filter','length','scoped-pass','scoped-outside','scoped-bounds','socket-before-headers','socket-during-body','stream-japanese','invalid-utf8','ambiguous-provider'])
 test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, async()=>{
  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
- const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun,verifyOwnedGenericReviewArtifact}=
+ const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun,verifyOwnedGenericReviewArtifact,reviewStudioRunForHandoff}=
   await import('../scripts/r125-local-architecture-plan-owned.mjs');
  const prompt='Create a freestanding stone sculpture with a square base.';
  const headSha='a'.repeat(40),model='qwen3:14b',digest='bdbd181c33f2ed1b31c972991882db3cf4d192569092138a7d29e973cd9debe8';
@@ -264,7 +264,7 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
     scoped?{...design,elements:[...design.elements,scopedFill]}:design;
    const finishReason={length:'length','content-filter':'content_filter'}[scenario]??
     (scenario==='missing-finish'?undefined:'stop');
-   return {ok:true,status:200,async text(){let timer;try{await Promise.race([observed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_NOT_OBSERVED')),4000);})]);}finally{clearTimeout(timer);}loaded=false;return JSON.stringify({choices:[{message:{content:JSON.stringify({design:offeredDesign,explanation:'A stone sculpture.',assumptions:[]})},finish_reason:finishReason}],usage:{prompt_tokens:4000,completion_tokens:1000}});}};
+   return {ok:true,status:200,async text(){let timer;try{await Promise.race([observed,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('TEST_MONITOR_NOT_OBSERVED')),4000);})]);}finally{clearTimeout(timer);}loaded=false;return JSON.stringify({choices:[{message:{content:JSON.stringify({design:offeredDesign,explanation:'A stone sculpture.',assumptions:[]})},finish_reason:finishReason}],...(scenario==='usage-unverified'?{}:{usage:{prompt_tokens:4000,completion_tokens:1000}})});}};
   }
   assert.equal(init.method,'GET');
   if(url.endsWith('/api/tags'))return {ok:true,json:async()=>({models:[{name:model,digest,size:9276198565,details:{quantization_level:'Q4_K_M'}}]})};
@@ -298,7 +298,7 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
    assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);
    return;
   }
-  if(scenario!=='success'&&scenario!=='scoped-pass'&&scenario!=='stream-japanese'){
+  if(!['success','usage-unverified','scoped-pass','stream-japanese'].includes(scenario)){
    const receipt=summarizeR125StudioRun(request,result,outDir,true);
    const reason={'array-bounds':'B143_BOUNDS_FIELDS',length:'B198G_LOCAL_TRUNCATED_MODEL_RESPONSE','scoped-outside':'V46_GENERIC_REVISION_OUTSIDE_EDIT_BOX','scoped-bounds':'V46_GENERIC_REVISION_BOUNDS_CHANGED'}[scenario]??
     'B198G_LOCAL_GENERIC_RESPONSE_NOT_COMPLETE';
@@ -322,7 +322,13 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   assert.equal(saved.status,'SOURCE_READY_REVIEW_ONLY');assert.equal(saved.worldWrites,0);assert.equal(saved.voxels,scoped?65:64);
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json'),'utf8')).id,design.id);
   assert.equal(JSON.parse(fs.readFileSync(path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt'),'utf8')).design.id,design.id);
-  const receipt=summarizeR125StudioRun(request,result,outDir,true);
+  const handoff=reviewStudioRunForHandoff(request,result,outDir);
+  assert.equal(handoff,result);
+  if(scenario==='usage-unverified'){
+   assert.equal(result.actualTokenUsageVerified,false);
+   assert.equal(result.boundedUsageStatus,'USAGE_UNVERIFIED');
+  }
+  const receipt=summarizeR125StudioRun(request,handoff,outDir,true);
   const {publishBoundedStudioReceipt}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
   const receiptPath=path.join(outDir,'BOUNDED_OWNED_RESULT.json');
   assert.deepEqual(publishBoundedStudioReceipt(outDir,receipt),receipt);
@@ -374,6 +380,58 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
   assert.equal(mismatched.status,'HOLD');assert.equal(mismatched.reason,'STUDIO_WIRE_REQUEST_MISMATCH');assert.equal(mismatched.runPath,null);
   assert.doesNotThrow(()=>verifyOwnedGenericReviewArtifact(request,result,outDir));
   const sourcePath=path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json');
+  const reportPath=path.join(outDir,'RUN_REPORT.json');
+  const providerPath=path.join(outDir,'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json');
+  const usagePath=path.join(outDir,'BOUNDED_RESPONSE_USAGE.json');
+  const rawPath=path.join(outDir,'MODEL_RESPONSE_ORIGINAL.txt');
+  const briefPath=path.join(outDir,'REQUEST_ORIGINAL.txt');
+  const files=[reportPath,providerPath,usagePath,rawPath,briefPath];
+  const initial=files.map(file=>fs.readFileSync(file));
+  const writeJson=(file,value)=>fs.writeFileSync(file,JSON.stringify(value));
+  const holdMutations=[
+   ()=>fs.unlinkSync(providerPath),
+   ()=>fs.truncateSync(providerPath,13),
+   ()=>fs.writeFileSync(briefPath,'Synthetic substituted brief'),
+   ()=>writeJson(reportPath,{...saved,status:'HOLD'}),
+   ()=>writeJson(reportPath,{...saved,constructionApproved:true}),
+   ()=>writeJson(reportPath,{...saved,voxels:saved.voxels+1}),
+   ()=>writeJson(reportPath,{...saved,generationMode:'revision'}),
+   ()=>writeJson(usagePath,{...JSON.parse(initial[2]),requestSha256:'f'.repeat(64)}),
+   ()=>{const originalUsage=JSON.parse(initial[2]);writeJson(usagePath,{...originalUsage,usageVerified:!originalUsage.usageVerified});},
+   ()=>{
+    const envelope=JSON.parse(initial[1]);
+    envelope.choices[0].finish_reason='length';
+    writeJson(providerPath,envelope);
+    writeJson(usagePath,{...JSON.parse(initial[2]),responseSha256:createHash('sha256').update(fs.readFileSync(providerPath)).digest('hex')});
+   },
+   ()=>{
+    const envelope=JSON.parse(initial[1]);
+    const alternateCapture={...JSON.parse(initial[3]),explanation:'A different capture with the same SOURCE.'};
+    envelope.choices[0].message.content=JSON.stringify(alternateCapture);
+    fs.writeFileSync(rawPath,envelope.choices[0].message.content);
+    writeJson(providerPath,envelope);
+    writeJson(usagePath,{...JSON.parse(initial[2]),responseSha256:createHash('sha256').update(fs.readFileSync(providerPath)).digest('hex')});
+   }
+  ];
+  for(const mutate of holdMutations){
+   try{
+    mutate();
+    const held=reviewStudioRunForHandoff(request,result,outDir);
+    const rejected=summarizeR125StudioRun(request,held,outDir,true);
+    assert.equal(rejected.status,'HOLD');
+    assert.equal(rejected.reason,'STUDIO_RUN_ARTIFACT_MISMATCH');
+    assert.equal(rejected.runPath,null);
+    assert.equal(rejected.sourceVerified,false);
+    assert.equal(rejected.sourceSha256,null);
+    assert.equal(rejected.modelPostCount,1);
+    assert.equal(rejected.automaticRetries,0);
+   }finally{files.forEach((file,i)=>fs.writeFileSync(file,initial[i]));}
+  }
+  const staleCopy=path.join(root,'another-run-directory');
+  fs.cpSync(outDir,staleCopy,{recursive:true});
+  const stale=reviewStudioRunForHandoff(request,result,staleCopy);
+  assert.equal(summarizeR125StudioRun(request,stale,staleCopy,true).status,'HOLD');
+  assert.equal(posts,1);
   const canonical=fs.readFileSync(sourcePath,'utf8');
   try {
    // A valid SOURCE with the same voxels with a different identity must still fail.
@@ -402,7 +460,7 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
    fs.writeFileSync(rawFile,JSON.stringify(reordered));
    assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
    fs.writeFileSync(rawFile,raw.toString('utf8').replace('"origin":[0,0,0]','"origin":[-0,0,0]'));
-   assert.doesNotThrow(()=>verifyOwnedGenericReviewArtifact(request,result,outDir));
+   assert.throws(()=>verifyOwnedGenericReviewArtifact(request,result,outDir),/STUDIO_RUN_ARTIFACT_MISMATCH/);
   }finally{fs.writeFileSync(rawFile,raw);}
   assert.throws(()=>verifyOwnedGenericReviewArtifact(alternate,result,outDir),/STUDIO_WIRE_REQUEST_MISMATCH/);
   for(const [label,verifyApproval,reason] of [
