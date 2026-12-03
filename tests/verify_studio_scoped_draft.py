@@ -30,7 +30,9 @@ def ui_callbacks():
     tree=ast.parse(path.read_text(encoding='utf-8-sig'),filename=str(path))
     cls=next(node for node in tree.body if isinstance(node,ast.ClassDef) and node.name=='Studio')
     names={'_open_saved_unapproved_filename','accept_prepared_generic','_import_generic_run',
-           '_check_generic_terrain_context','_check_generic_scope','export_draft_source'}
+           '_check_generic_terrain_context','_check_generic_scope','export_draft_source',
+           '_is_generic_new_draft','_check_generic_draft_base','_import_generic_draft_run',
+           'undo_unapproved_draft'}
     methods=[node for node in cls.body if isinstance(node,ast.FunctionDef) and node.name in names]
     assert {node.name for node in methods}==names
     mock=ast.ClassDef(name='Callbacks',bases=[],keywords=[],body=methods,decorator_list=[])
@@ -123,6 +125,31 @@ with tempfile.TemporaryDirectory() as td:
     assert reopened._open_saved_unapproved_filename(saved)
     assert reopened.pending_revision['scene']==studio.pending_revision['scene']
     assert reopened.pending_revision['editScope']==scope
+
+    # The same genuine *program* output, still synthetic model input,
+    # must also travel the distinct unapproved-base path and preserve Undo.
+    unapproved=init_studio(callbacks,compiler,original,RevisionStore(c.root/'draft-history'))
+    unapproved.edit_scope=scope
+    unapproved.pending_revision=dict(kind='new',design=copy.deepcopy(previous),
+        scene=copy.deepcopy(before),expectedHead=original['revisionId'],
+        engineSha=V11_ENGINE_SHA,provider='OFFLINE_COMPOSITION',model='',editScope=scope)
+    unapproved._generic_prepared_request=dict(prepared,studioDraftRevision=True,
+        previousSourceSha256=before['sourceSha256'],previousGeometrySha256=before['geometrySha256'])
+    assert unapproved.accept_prepared_generic() is True
+    assert unapproved.pending_revision['kind']=='new'
+    assert unapproved.pending_revision['scene']==verified['scene']
+    assert unapproved.pending_revision['previousDraft']['scene']==before
+    unapproved.export_draft_source()
+    saved_with_undo=Path(unapproved.pending_revision['savedDraftPaths'][0])
+    assert saved_with_undo!=saved
+    undo_session=init_studio(callbacks,compiler,original,RevisionStore(c.root/'draft-history'))
+    assert undo_session._open_saved_unapproved_filename(saved_with_undo) is True
+    assert undo_session.pending_revision['previousDraft']['scene']==before
+    undo_session.undo_unapproved_draft()
+    assert undo_session.pending_revision['scene']==before
+    assert undo_session.pending_revision['provider']=='OFFLINE_COMPOSITION'
+    assert 'previousDraft' not in undo_session.pending_revision
+    assert undo_session.history.head()==original
     compiled=reopened.pending_revision['scene']
     delta=assert_changes_within_scope(before,compiled,scope)
     assert {k:delta['counts'][k] for k in ('added','removed','replaced')}==dict(added=1,removed=0,replaced=0)
