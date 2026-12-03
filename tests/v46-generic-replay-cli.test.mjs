@@ -333,9 +333,18 @@ test('settled replay proves exact pinned predecessor across create, scoped edit,
   }
   exercise([...edit.opts(),'--prior-settled-run',base.folder],{expectStatus:64,reason:'REPLAY_USAGE'});
   const wrongPin=lineage(edit,base);wrongPin[9]='0'.repeat(64);
-  exercise(wrongPin,{expectStatus:2,reason:'REPLAY_SETTLED_RECEIPT_SHA256_MISMATCH'});
+  const pinHold=exercise(wrongPin,{expectStatus:2,reason:'REPLAY_SETTLED_RECEIPT_SHA256_MISMATCH'});
+  assert.deepEqual(pinHold.diagnostic,{run:'prior',stage:'receipt-pin',artifact:'BOUNDED_OWNED_RESULT.json'});
+  const approvalMismatch=[...edit.opts()];approvalMismatch[5]='0'.repeat(64);
+  const approvalHold=exercise(approvalMismatch,{expectStatus:2,reason:'REPLAY_SETTLED_REQUEST_SHA256_MISMATCH'});
+  assert.deepEqual(approvalHold.diagnostic,{run:'current',stage:'request-pin'});
   // Verify that a failed prior-artifact check withholds current-run success.
   fs.appendFileSync(path.join(base.folder,'RUN_REPORT.json'),' ');
-  exercise(lineage(edit,base),{expectStatus:2,reason:'REPLAY_SETTLED_ARTIFACT_MISMATCH'});
+  const priorHold=exercise(lineage(edit,base),{expectStatus:2,reason:'REPLAY_SETTLED_ARTIFACT_MISMATCH'});
+  assert.deepEqual(priorHold.diagnostic,{run:'prior',stage:'artifact-pin',artifact:'RUN_REPORT.json'});
+  assert.equal(Object.hasOwn(priorHold,'sourceSha256'),false);
+  fs.unlinkSync(path.join(edit.folder,'MODEL_RESPONSE_ORIGINAL.txt'));
+  const bodyHold=exercise(edit.opts(),{expectStatus:2,reason:'REPLAY_SETTLED_ARTIFACT_MISMATCH'});
+  assert.deepEqual(bodyHold.diagnostic,{run:'current',stage:'artifact-file',artifact:'MODEL_RESPONSE_ORIGINAL.txt'});
  }finally{clean();}
 });
