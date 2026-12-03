@@ -1146,6 +1146,7 @@ export async function runR125ArchitecturePlanOwned(args,{
    ...(bounded?{ownedProviderDiagnostics:safeProviderDiagnostics(stopped?.providerDiagnostics),ownedProviderStopReason:safeStopReason(stopped?.providerStopReason)}:{})});
  }
  let posts=0,monitorFault=false,previous=pre,loadedSeen=false,faultStop=null,attempted=false,boundedUsage=null,transportCode=null,transportPhase=null,transportFailureAtEpochMs=null,monitorStopReason=null,monitorFailureDetail=null;
+ let providerBodyComplete=false;
  const monitoredFetch=async(url,init={})=>{
   if(url!=='http://127.0.0.1:11435/v1/chat/completions'||
      init.method!=='POST'||posts!==0||(bounded&&attempted)){
@@ -1298,6 +1299,8 @@ export async function runR125ArchitecturePlanOwned(args,{
     if(error===BOUNDED_RESPONSE_TOO_LARGE)throw Error('BOUNDED_RESPONSE_CAPTURE_TOO_LARGE');
     transportCode=transportFailureCode(error);transportPhase='BODY';transportFailureAtEpochMs=Date.now();throw error;
    }
+   // Full body arrival is independent of whether SOURCE validation succeeds.
+   providerBodyComplete=true;
    // Persist the received envelope before any post-response policy can reject it.
    // It is private diagnostic evidence, not an accepted SOURCE or calibration.
    if(bounded){
@@ -1345,7 +1348,9 @@ export async function runR125ArchitecturePlanOwned(args,{
  }
  if(faultStop)await faultStop;
  let unloadConfirmed=false;
- if(posts===1&&!monitorFault){
+ if(posts===1&&!monitorFault&&(!studio||providerBodyComplete)){
+  // After a failed or interrupted Studio response, an empty model list by
+  // itself is not evidence that the request has settled and its slot is safe.
   try{
    const response=await fetcher('http://127.0.0.1:11435/api/ps',
     {method:'GET',redirect:'error',signal:AbortSignal.timeout(5000)});

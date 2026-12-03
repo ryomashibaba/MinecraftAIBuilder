@@ -187,7 +187,7 @@ test('owned generic runner stops before transport for mismatched request or leas
  assert.equal(stops,2);
 });
 
-for(const scenario of ['success','array-bounds','missing-finish','content-filter','length','scoped-pass','scoped-outside','scoped-bounds'])
+for(const scenario of ['success','array-bounds','missing-finish','content-filter','length','scoped-pass','scoped-outside','scoped-bounds','socket-before-headers','socket-during-body'])
 test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, async()=>{
  const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path');
  const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned,summarizeR125StudioRun,verifyOwnedGenericReviewArtifact}=
@@ -197,6 +197,7 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
  const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'square-sculpture',title:'Square sculpture',brief:'A square stone sculpture.',bounds:{width:8,height:8,depth:8},elements:[{id:'base',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[8,1,8]}],designOnly:true};
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'mab-v46-owned-generic-')),outDir=path.join(root,'run');
  const scoped=scenario.startsWith('scoped-');
+ const socketFault=scenario.startsWith('socket-');
  const box={min:[1,1,1],max:[2,2,2]};
  const editOptions=scoped?{previousDesign:design,editBox:box}:{};
  const request=await prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit:{width:32,height:20,depth:32},outDir,...editOptions});
@@ -210,7 +211,13 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
  const boundedStudio={async loadEvidence({request:boundRequest,wireBody,modelDigest,runtimeSha256,contextLength,maxOutputTokens,responseFormat}){assert.equal(boundRequest.requestSha256,request.requestSha256);assert.equal(createHash('sha256').update(wireBody).digest('hex'),request.requestSha256);assert.equal(modelDigest,digest);assert.equal(runtimeSha256,controller.ollamaExecutableSha256);assert.equal(contextLength,16384);assert.equal(maxOutputTokens,4096);assert.equal(responseFormat,'json_object');return {schema:'r125-studio-bounded-private-evidence-v1',provenanceVerified:true,headSha,requestSha256:request.requestSha256,history,tokenObservation,responseFormatScope:'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED'};},async verifyApproval(value){approvals++;assert.equal(value.purpose,'GENERIC_B143_REVIEW');assert.equal(value.mode,scoped?'revision':'creation');assert.equal(value.responseFormat,'json_object');assert.equal(value.responseFormatScope,'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED');assert.equal(value.requestSha256,request.requestSha256);assert.equal(value.inputTokens,tokenObservation.inputUpperBound);assert.equal(value.headSha,headSha);assert.equal(value.outDir,outDir);assert.equal(value.model,model);assert.equal(value.modelDigest,digest);assert.equal(value.endpoint,request.endpoint);assert.equal(value.briefSha256,request.briefSha256);assert.equal(value.ollamaExecutableSha256,controller.ollamaExecutableSha256);assert.equal(value.contextLength,16384);assert.equal(value.maxOutputTokens,4096);assert.equal(value.maxPosts,1);assert.equal(value.automaticRetries,0);assert.deepEqual(value.effectiveBoundsLimit,request.effectiveBoundsLimit);assert.equal(createHash('sha256').update(value.wireBody).digest('hex'),request.requestSha256);assert.equal(value.resourceBudgetMiB.gpuFree,15425);assert.equal(value.inferenceMemoryPeakCalibrated,false);return true;}};
  const fetcher=async(url,init)=>{
   if(init.method==='POST'){
-   assert.equal(url,request.endpoint);assert.equal(createHash('sha256').update(init.body).digest('hex'),request.requestSha256);assert.equal(JSON.parse(init.body).response_format.type,'json_object');posts++;loaded=true;
+   assert.equal(url,request.endpoint);assert.equal(createHash('sha256').update(init.body).digest('hex'),request.requestSha256);assert.equal(JSON.parse(init.body).response_format.type,'json_object');posts++;
+   if(socketFault){
+    const disconnected=Object.assign(Error('synthetic disconnected transport'),{code:'ECONNRESET'});
+    if(scenario==='socket-before-headers')throw disconnected;
+    return {ok:true,status:200,async text(){throw disconnected;}};
+   }
+   loaded=true;
    const scopedFill={id:'accent',shape:'box',mode:'add',material:'glass',origin:scenario==='scoped-outside'?[3,1,1]:[1,1,1],size:[1,1,1]};
    const input=JSON.parse(JSON.parse(init.body).messages[1].content);
    if(scoped)assert.deepEqual(input.editBox,box); else assert.equal(Object.hasOwn(input,'editBox'),false);
@@ -228,6 +235,21 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
  };
  try{
   const result=await runR125ArchitecturePlanOwned({model,prompt,outDir,boundsLimit:request.effectiveBoundsLimit,...editOptions},{controller,studioRequest:request,projectLease:{assertHeld:async()=>true},boundedStudio,fetcher});
+  if(socketFault){
+   const receipt=summarizeR125StudioRun(request,result,outDir,false);
+   assert.equal(posts,1);assert.equal(approvals,1);assert.equal(stops,1);
+   assert.equal(receipt.status,'HOLD');
+   assert.equal(receipt.reason,'MODEL_UNLOAD_UNCONFIRMED');
+   assert.equal(receipt.transportFailureCode,'ECONNRESET');
+   assert.equal(receipt.transportFailurePhase,scenario==='socket-before-headers'?'HEADERS':'BODY');
+   assert.equal(receipt.unloadConfirmed,false);
+   assert.equal(receipt.ownedServiceStopConfirmed,true);
+   assert.equal(receipt.monitorStopConfirmed,true);
+   assert.equal(receipt.projectLockReleased,false);
+   assert.equal(receipt.sourceVerified,false);
+   assert.equal(fs.existsSync(path.join(outDir,'B143_SOURCE_REVIEW_ONLY.json')),false);
+   return;
+  }
   assert.equal(result.modelPostCount,1);assert.equal(result.unloadConfirmed,true);assert.equal(result.ownedServiceStopConfirmed,true);assert.equal(result.monitorStopConfirmed,true);assert.equal(result.loadedModelObserved,true);assert.equal(result.resourceSafetyCertified,false);assert.equal(result.inferenceMemoryPeakCalibrated,false);
   if(scenario!=='success'&&scenario!=='scoped-pass'){
    const receipt=summarizeR125StudioRun(request,result,outDir,true);
