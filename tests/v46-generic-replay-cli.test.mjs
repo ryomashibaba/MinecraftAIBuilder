@@ -90,3 +90,57 @@ test('CLI optional previous source enforces revision identity',()=>{
   exercise([...args(file),'--previous-source',previous],{expectStatus:2,reason:'V46_GENERIC_REVISION_ID_CHANGED'});
  });
 });
+
+test('CLI compares actual occupied blocks, including replacement and cut, inside an inclusive edit box',()=>{
+ const revised={...design,elements:[...design.elements,
+  {id:'remove',shape:'box',mode:'cut',origin:[1,0,1],size:[1,1,1]},
+  {id:'change',shape:'box',mode:'add',material:'glass',origin:[2,0,2],size:[1,1,1]},
+  {id:'add',shape:'box',mode:'add',material:'wood',origin:[3,1,3],size:[1,1,1]}]};
+ withInput(wire(response(revised),'stop'),(file,dir)=>{
+  const previous=path.join(dir,'previous-only.json');
+  fs.writeFileSync(previous,JSON.stringify(design));
+  const base=[...args(file),'--previous-source',previous];
+  const unconstrained=exercise(base,{expectStatus:0});
+  assert.equal(unconstrained.revisionDelta.outsideChanges,null);
+  assert.equal(unconstrained.revisionDelta.scopeChecked,false);
+  const inScope=exercise([...base,'--edit-box','1,0,1:3,1,3'],{expectStatus:0});
+  assert.equal(inScope.voxels,64);
+  assert.deepEqual(inScope.revisionDelta,{previousSourceSha256:compileDesign(design).sourceSha256,
+   counts:{added:1,removed:1,replaced:1,unchanged:62},sourceChanged:true,voxelChanged:true,
+   scopeChecked:true,outsideChanges:0});
+  const held=exercise([...base,'--edit-box','2,0,2:2,0,2'],{
+   expectStatus:2,reason:'V46_GENERIC_REPLAY_OUTSIDE_EDIT_BOX'});
+  assert.equal(held.revisionDelta.outsideChanges,2);
+  assert.equal('sourceSha256' in held,false);
+  assert.equal('geometrySha256' in held,false);
+  assert.deepEqual(fs.readdirSync(dir).sort(),[path.basename(file),path.basename(previous)].sort());
+ });
+});
+
+test('CLI distinguishes a metadata-only revision from changed voxel geometry',()=>{
+ const metadataOnly={...design,title:'Another title'};
+ assert.notEqual(compileDesign(metadataOnly).geometrySha256,compileDesign(design).geometrySha256);
+ withInput(wire(response(metadataOnly),'stop'),(file,dir)=>{
+  const previous=path.join(dir,'previous.json');
+  fs.writeFileSync(previous,JSON.stringify(design));
+  const r=exercise([...args(file),'--previous-source',previous,'--edit-box','7,7,7:7,7,7'],
+   {expectStatus:0});
+  assert.equal(r.revisionDelta.sourceChanged,true);
+  assert.equal(r.revisionDelta.voxelChanged,false);
+  assert.deepEqual(r.revisionDelta.counts,{added:0,removed:0,replaced:0,unchanged:64});
+  assert.equal(r.revisionDelta.outsideChanges,0);
+ });
+});
+
+test('CLI edit box is explicit and never implies an omitted previous source or malformed coordinates',()=>{
+ withInput(wire(response(design),'stop'),(file,dir)=>{
+  const previous=path.join(dir,'previous.json');
+  fs.writeFileSync(previous,JSON.stringify(design));
+  exercise([...args(file),'--edit-box','0,0,0:1,1,1'],{expectStatus:64,reason:'REPLAY_USAGE'});
+  const base=[...args(file),'--previous-source',previous];
+  for(const box of ['0,0:1,1,1','0, 0,0:1,1,1','-1,0,0:1,1,1'])
+   exercise([...base,'--edit-box',box],{expectStatus:64,reason:'REPLAY_USAGE'});
+  for(const box of ['1,0,0:0,1,1','0,0,0:128,1,1','0,0,0:1,96,1'])
+   exercise([...base,'--edit-box',box],{expectStatus:2,reason:'V46_GENERIC_REPLAY_EDIT_BOX'});
+ });
+});

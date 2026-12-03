@@ -42,19 +42,60 @@ function compileGenericProposal(proposal,previousDesign){
  return {...proposal,scene};
 }
 
+function validEditBox(box){
+ const maxCoord=[127,95,127];
+ const point=p=>Array.isArray(p)&&p.length===3&&
+  maxCoord.every((max,i)=>Number.isSafeInteger(p[i])&&p[i]>=0&&p[i]<=max);
+ return box&&typeof box==='object'&&Object.keys(box).length===2&&
+  Object.hasOwn(box,'min')&&Object.hasOwn(box,'max')&&point(box.min)&&
+  point(box.max)&&maxCoord.every((_,i)=>box.min[i]<=box.max[i]);
+}
+
+// The pinned B143 compiler emits unique cells in Y, Z, X order. Merge the
+// two sorted streams without copying cells, and compare material, not just
+// total volume or geometry hashes (which also bind source metadata).
+function revisionVoxelDelta(previous,scene,box){
+ const old=previous.primitives,next=scene.primitives;
+ const counts={added:0,removed:0,replaced:0,unchanged:0};
+ let outsideChanges=0,i=0,j=0;
+ const change=(kind,cell)=>{
+  counts[kind]++;
+  if(box&&box.min.some((min,axis)=>cell[axis]<min||cell[axis]>box.max[axis]))outsideChanges++;
+ };
+ while(i<old.length||j<next.length){
+  const a=old[i],b=next[j];
+  const cmp=!a?1:!b?-1:a[1]-b[1]||a[2]-b[2]||a[0]-b[0];
+  if(cmp<0){change('removed',a);i++;}
+  else if(cmp>0){change('added',b);j++;}
+  else{
+   if(a[3]===b[3])counts.unchanged++;
+   else change('replaced',b);
+   i++;j++;
+  }
+ }
+ return {previousSourceSha256:previous.sourceSha256,counts,
+  sourceChanged:previous.sourceSha256!==scene.sourceSha256,
+  voxelChanged:counts.added+counts.removed+counts.replaced>0,
+  scopeChecked:box!==null,outsideChanges:box?outsideChanges:null};
+}
+
 
 /**
  * Inspect exact, complete model text without a new inference. Useful for
  * diagnosing saved responses. Not a Studio receipt or provenance proof.
  * No caller transport, approvals, files, model or world access.
  */
-export function replayGenericReviewResponse(raw,{finishReason,boundsLimit,previousDesign=null}={}){
+export function replayGenericReviewResponse(raw,{finishReason,boundsLimit,previousDesign=null,editBox=null}={}){
  if(typeof raw!=='string'||raw.length<10||raw.length>60000)
   throw Error('V46_GENERIC_REPLAY_CONTENT');
  if(finishReason!=='stop')throw Error('V46_GENERIC_REPLAY_NOT_COMPLETE');
- if(previousDesign!==null)compileDesign(previousDesign);
+ if(editBox!==null&&(previousDesign===null||!validEditBox(editBox)))
+  throw Error('V46_GENERIC_REPLAY_EDIT_BOX');
+ const previous=previousDesign===null?null:compileDesign(previousDesign);
  const proposal=readGenericB143Proposal(raw,effectiveB143Bounds(boundsLimit));
- return {...compileGenericProposal(proposal,previousDesign),mode:'offline-replay',
+ const result=compileGenericProposal(proposal,previousDesign);
+ const revisionDelta=previous?revisionVoxelDelta(previous,result.scene,editBox):null;
+ return {...result,...(revisionDelta?{revisionDelta}:{}),mode:'offline-replay',
   responseSha256:createHash('sha256').update(raw).digest('hex'),modelPostCount:0,
   worldWrites:0,reviewOnly:true};
 }

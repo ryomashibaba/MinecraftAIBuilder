@@ -3,21 +3,30 @@ import {createHash} from 'node:crypto';
 import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 
 const MAX_ENVELOPE_BYTES=4*1024*1024;
-const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json>]';
+const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json> [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
+const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
 
 function options(argv){
  const values=new Map();
  for(let i=0;i<argv.length;i+=2){
   const flag=argv[i],value=argv[i+1];
-  if(!['--envelope','--bounds','--previous-source'].includes(flag)||
+  if(!['--envelope','--bounds','--previous-source','--edit-box'].includes(flag)||
      !value||value.startsWith('--')||values.has(flag))throw Error('REPLAY_USAGE');
   values.set(flag,value);
  }
  const sizes=values.get('--bounds')?.split(',');
  if(!values.has('--envelope')||sizes?.length!==3||!sizes.every(n=>/^[1-9][0-9]{0,14}$/.test(n)))
   throw Error('REPLAY_USAGE');
- const [width,height,depth]=sizes.map(Number);
- return {envelope:values.get('--envelope'),previousSource:values.get('--previous-source'),boundsLimit:{width,height,depth}};
+ const [width,height,depth]=sizes.map(Number),previousSource=values.get('--previous-source');
+ const box=values.get('--edit-box');
+ let editBox=null;
+ if(box!==undefined){
+  const points=box.split(':').map(p=>p.split(','));
+  if(!previousSource||points.length!==2||points.some(p=>p.length!==3||
+     !p.every(n=>/^(?:0|[1-9][0-9]{0,2})$/.test(n))))throw Error('REPLAY_USAGE');
+  editBox={min:points[0].map(Number),max:points[1].map(Number)};
+ }
+ return {envelope:values.get('--envelope'),previousSource,boundsLimit:{width,height,depth},editBox};
 }
 
 function readJson(file,code){
@@ -45,10 +54,10 @@ const schema='mab-generic-offline-replay-v1';
 const safety={reviewOnly:true,modelPostCount:0,worldContacts:0,worldWrites:0};
 function out(record){console.log(JSON.stringify({schema,...safety,...record}));}
 function run(){
- if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE);return;}
+ if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SCOPE_HELP);return;}
  let envelopeSha256;
  try{
-  const {envelope,previousSource,boundsLimit}=options(process.argv.slice(2));
+  const {envelope,previousSource,boundsLimit,editBox}=options(process.argv.slice(2));
   const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE');
   envelopeSha256=sha256;
   const choices=value?.choices;
@@ -58,9 +67,15 @@ function run(){
   const previousDesign=previousSource?readJson(previousSource,'REPLAY_PREVIOUS_SOURCE_FILE').value:null;
   if(previousSource&&(!previousDesign||typeof previousDesign!=='object'||Array.isArray(previousDesign)))
    throw Error('REPLAY_PREVIOUS_SOURCE_FILE');
-  const {scene,responseSha256}=replayGenericReviewResponse(content,{finishReason,boundsLimit,previousDesign});
+  const {scene,responseSha256,revisionDelta}=replayGenericReviewResponse(content,{finishReason,boundsLimit,previousDesign,editBox});
+  if(revisionDelta?.outsideChanges>0){
+   out({status:'HOLD',reason:'V46_GENERIC_REPLAY_OUTSIDE_EDIT_BOX',envelopeSha256,responseSha256,revisionDelta});
+   process.exitCode=2;
+   return;
+  }
   out({status:'REPLAY_VALID_REVIEW_ONLY',envelopeSha256,responseSha256,
-   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels});
+   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,
+   ...(revisionDelta?{revisionDelta}:{})});
  }catch(error){
   const code=error?.message;
   // Do not echo JSON parse exceptions, paths, error details, or model text.
