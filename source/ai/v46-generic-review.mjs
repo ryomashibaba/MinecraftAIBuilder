@@ -119,12 +119,16 @@ export function replayGenericReviewResponse(raw,{finishReason,boundsLimit,previo
  if(typeof raw!=='string'||raw.length<10||raw.length>60000)
   throw Error('V46_GENERIC_REPLAY_CONTENT');
  if(finishReason!=='stop')throw Error('V46_GENERIC_REPLAY_NOT_COMPLETE');
- if(editBox!==null&&(previousDesign===null||!validEditBox(editBox)))
-  throw Error('V46_GENERIC_REPLAY_EDIT_BOX');
- const previous=previousDesign===null?null:compileDesign(previousDesign);
+ // Replay must use the same original/cap checks as the owned request.
+ // Keep the outside-delta available for offline HOLD diagnostics.
+ const scope=editBox===null?null:scopedEditContext(previousDesign,editBox,boundsLimit);
+ if(scope)previousDesign=scope.previousDesign;
+ const previous=scope?.previous??(previousDesign===null?null:compileDesign(previousDesign));
  const proposal=readGenericB143Proposal(raw,effectiveB143Bounds(boundsLimit));
  const result=compileGenericProposal(proposal,previousDesign);
- const revisionDelta=previous?revisionVoxelDelta(previous,result.scene,editBox):null;
+ if(scope&&orderedAxes.some(key=>result.design.bounds[key]!==scope.previousDesign.bounds[key]))
+  throw Error('V46_GENERIC_REVISION_BOUNDS_CHANGED');
+ const revisionDelta=previous?revisionVoxelDelta(previous,result.scene,scope?.editBox??null):null;
  return {...result,...(revisionDelta?{revisionDelta}:{}),mode:'offline-replay',
   responseSha256:createHash('sha256').update(raw).digest('hex'),modelPostCount:0,
   worldWrites:0,reviewOnly:true};

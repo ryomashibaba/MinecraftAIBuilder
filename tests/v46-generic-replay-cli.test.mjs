@@ -138,6 +138,21 @@ test('CLI compares actual occupied blocks, including replacement and cut, inside
  });
 });
 
+test('CLI requires scoped replay to keep original dimensions and physically legal box',()=>{
+ const grown={...design,bounds:{...design.bounds,width:9}};
+ withInput(wire(response(grown),'stop'),(file,dir)=>{
+  const previous=path.join(dir,'previous-only.json');
+  fs.writeFileSync(previous,JSON.stringify(design));
+  const base=[...args(file),'--previous-source',previous];
+  const bounds=base.indexOf('--bounds');
+  assert.notEqual(bounds,-1);
+  base[bounds+1]='12,12,12';
+  const held=exercise([...base,'--edit-box','1,0,1:3,1,3'],{expectStatus:2,reason:'V46_GENERIC_REVISION_BOUNDS_CHANGED'});
+  assert.equal('sourceSha256' in held,false);
+  exercise([...base,'--edit-box','2,0,2:8,1,3'],{expectStatus:2,reason:'V46_GENERIC_REPLAY_EDIT_BOX'});
+ });
+});
+
 test('CLI distinguishes a metadata-only revision from changed voxel geometry',()=>{
  const metadataOnly={...design,title:'Another title'};
  assert.notEqual(compileDesign(metadataOnly).geometrySha256,compileDesign(design).geometrySha256);
