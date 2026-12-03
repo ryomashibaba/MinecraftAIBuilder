@@ -204,3 +204,16 @@ test('CLI pins exact previous SOURCE bytes, separately from the B143 canonical h
   exercise([...base,'--previous-source-sha256','x'.repeat(64)],{expectStatus:64,reason:'REPLAY_USAGE'});
  });
 });
+
+
+test('CLI rejects an ambiguous previous SOURCE even when its bytes match the supplied pin',()=>{
+ withInput(wire(response(design),'stop'),(file,dir)=>{
+  const previous=path.join(dir,'previous-only.json');
+  const raw='{"id":"ambiguous-id",'+JSON.stringify(design).slice(1);
+  fs.writeFileSync(previous,raw);
+  const hash=createHash('sha256').update(raw).digest('hex');
+  const held=exercise([...args(file),'--previous-source',previous,'--previous-source-sha256',hash],
+    {expectStatus:2,reason:'REPLAY_PREVIOUS_SOURCE_FILE'});
+  assert.equal('sourceSha256' in held,false);
+ });
+});

@@ -33,7 +33,7 @@ function options(argv){
  return {envelope:values.get('--envelope'),previousSource,previousSourcePin:previousSourcePin?.toLowerCase(),boundsLimit:{width,height,depth},editBox};
 }
 
-function readJson(file,code,{strictEnvelope=false}={}){
+function readJson(file,code){
  let fd;
  try{
   fd=openSync(file,constants.O_RDONLY|(constants.O_NONBLOCK??0));
@@ -49,7 +49,7 @@ function readJson(file,code,{strictEnvelope=false}={}){
   if(size!==stat.size)throw Error();
   const bytes=raw.subarray(0,size);
   const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
-  const value=strictEnvelope?parseUnambiguousJson(text):JSON.parse(text);
+  const value=parseUnambiguousJson(text);
   return {value,sha256:createHash('sha256').update(bytes).digest('hex')};
  }catch{throw Error(code);}
  finally{if(fd!==undefined)closeSync(fd);}
@@ -63,7 +63,7 @@ function run(){
  let envelopeSha256,previousSourceFileSha256;
  try{
   const {envelope,previousSource,previousSourcePin,boundsLimit,editBox}=options(process.argv.slice(2));
-  const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE',{strictEnvelope:true});
+  const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE');
   envelopeSha256=sha256;
   const choices=value?.choices;
   if(!Array.isArray(choices)||choices.length!==1||

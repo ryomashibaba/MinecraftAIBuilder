@@ -392,6 +392,11 @@ test('owned revision CLI reads the source only for the generic runner',async()=>
   assert.throws(()=>parseOwnedArgs([...args.slice(0,8),'--edit-box','1,2,3:4,5,6'],{generic:true}),/GENERIC_EDIT_BOX_INVALID/);
   assert.throws(()=>parseOwnedArgs([...args,'--edit-box','1,2,3:4,5,-6'],{generic:true}),/GENERIC_EDIT_BOX_INVALID/);
   assert.throws(()=>parseOwnedArgs(args));
+  const duplicate='{"id":"another-ring",'+JSON.stringify(design).slice(1);
+  fs.writeFileSync(file,duplicate);
+  assert.throws(()=>parseOwnedArgs(args,{generic:true}),/GENERIC_PREVIOUS_SOURCE_INVALID/);
+  fs.writeFileSync(file,Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),Buffer.from(JSON.stringify(design))]));
+  assert.throws(()=>parseOwnedArgs(args,{generic:true}),/GENERIC_PREVIOUS_SOURCE_INVALID/);
   fs.writeFileSync(file,'{}');
   assert.throws(()=>parseOwnedArgs(args,{generic:true}));
   fs.writeFileSync(file,Buffer.alloc(1024*1024+1));

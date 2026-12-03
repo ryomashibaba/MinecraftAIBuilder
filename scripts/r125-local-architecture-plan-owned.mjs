@@ -1442,7 +1442,8 @@ export function parseOwnedArgs(argv,{generic=false}={}){
    const buffer=Buffer.alloc(1024*1024+1);
    const length=fs.readSync(fd,buffer,0,buffer.length,0);
    if(length===buffer.length)throw Error('GENERIC_PREVIOUS_SOURCE_TOO_LARGE');
-   previousDesign=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(buffer.subarray(0,length)));
+   try{previousDesign=parseUnambiguousJson(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(buffer.subarray(0,length)));}
+   catch{throw Error('GENERIC_PREVIOUS_SOURCE_INVALID');}
    compileDesign(previousDesign);
   }finally{fs.closeSync(fd);}
  }
