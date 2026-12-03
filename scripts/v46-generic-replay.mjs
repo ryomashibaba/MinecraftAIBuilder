@@ -32,7 +32,27 @@ function options(argv){
  return {envelope:values.get('--envelope'),previousSource,previousSourcePin:previousSourcePin?.toLowerCase(),boundsLimit:{width,height,depth},editBox};
 }
 
-function readJson(file,code){
+function parseUnambiguousEnvelope(text){
+ const value=JSON.parse(text);
+ // Once syntax is known to be valid, inspect member names before returning
+ // the object: JSON.parse alone silently overwrites earlier members.
+ const tokens=/("(?:[^"\\]|\\[\s\S])*")([\t\r\n ]*:)?|[{}\[\]]/g;
+ const scopes=[];
+ for(let match;(match=tokens.exec(text))!==null;){
+  if(match[1]!==undefined){
+   if(match[2]===undefined)continue;
+   const key=JSON.parse(match[1]);
+   const i=scopes.length-1;
+   const keys=scopes[i]??(scopes[i]=new Set());
+   if(keys.has(key))throw Error('Duplicate envelope member');
+   keys.add(key);
+  }else if(match[0]==='{'||match[0]==='[')scopes.push(null);
+  else scopes.pop();
+ }
+ return value;
+}
+
+function readJson(file,code,{strictEnvelope=false}={}){
  let fd;
  try{
   fd=openSync(file,constants.O_RDONLY|(constants.O_NONBLOCK??0));
@@ -47,7 +67,8 @@ function readJson(file,code){
   }
   if(size!==stat.size)throw Error();
   const bytes=raw.subarray(0,size);
-  const value=JSON.parse(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes));
+  const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+  const value=strictEnvelope?parseUnambiguousEnvelope(text):JSON.parse(text);
   return {value,sha256:createHash('sha256').update(bytes).digest('hex')};
  }catch{throw Error(code);}
  finally{if(fd!==undefined)closeSync(fd);}
@@ -61,7 +82,7 @@ function run(){
  let envelopeSha256,previousSourceFileSha256;
  try{
   const {envelope,previousSource,previousSourcePin,boundsLimit,editBox}=options(process.argv.slice(2));
-  const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE');
+  const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE',{strictEnvelope:true});
   envelopeSha256=sha256;
   const choices=value?.choices;
   if(!Array.isArray(choices)||choices.length!==1||

@@ -66,6 +66,27 @@ test('CLI rejects a missing or non-stop provider finish reason',()=>{
  }
 });
 
+test('CLI refuses envelopes with ambiguous JSON object members',()=>{
+ const raw=JSON.stringify(response(design));
+ for(const metadata of ['{"label":"one","label":"two"}',String.raw`{"label":"one","l\u0061bel":"two"}`]){
+  const envelope='{"choices":[{"message":{"content":'+raw+'},"finish_reason":"stop"}],"metadata":'+metadata+'}';
+  withInput(envelope,file=>{
+   const result=exercise(args(file),{expectStatus:2,reason:'REPLAY_ENVELOPE_FILE'});
+   assert.equal('sourceSha256' in result,false);
+  });
+ }
+});
+
+test('CLI allows repeated member names in separate scopes and punctuation in strings',()=>{
+ const envelope=JSON.stringify({choices:[{message:{content:response(design)},finish_reason:'stop'}],
+  metadata:[{label:'Quote: "opening{" and [closing]',nested:{label:'same name'}},{label:'separate object'}]});
+ withInput(envelope,file=>{
+  const result=exercise(args(file),{expectStatus:0});
+  assert.equal(result.voxels,64);
+  assert.equal(result.envelopeSha256,sha(envelope));
+ });
+});
+
 test('CLI requires explicit XYZ limits and enforces them without accepting an alternate SOURCE',()=>{
  withInput(wire(response({...design,bounds:{width:9,height:8,depth:8}}),'stop'),file=>{
   exercise(['--envelope',file],{expectStatus:64,reason:'REPLAY_USAGE'});
