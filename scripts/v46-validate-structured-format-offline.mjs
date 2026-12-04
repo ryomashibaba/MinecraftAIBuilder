@@ -6,11 +6,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {SCHEMA,compileDesign} from '../source/ai/b143-building-dsl.mjs';
-import {genericB143ResponseSchema} from '../source/ai/v46-generic-structured-format-candidate.mjs';
+import {prepareGenericStructuredFormatCandidate} from '../source/ai/v46-generic-structured-format-candidate.mjs';
 
 const [converter,validator]=process.argv.slice(2);
 if(!converter||!validator)throw Error('Usage: node v46-validate-structured-format-offline.mjs CONVERTER GBNF_VALIDATOR');
 const bounds={width:40,height:24,depth:40};
+const prepareSchema=async cap=>{
+ const draft=await prepareGenericStructuredFormatCandidate({model:'qwen3:14b',
+  prompt:'試験用の湖畔施設。案に入る実寸を検証する。',boundsLimit:cap,
+  endpoint:'http://127.0.0.1:11435/v1/chat/completions',maxOutputTokens:4096});
+ assert.equal(draft.dispatchAllowed,false);
+ assert.equal(draft.modelPostCount,0);
+ const payload=JSON.parse(draft.body);
+ assert.equal(payload.response_format.type,'json_schema');
+ return payload.response_format.json_schema.schema;
+};
 const source={design:{schema:SCHEMA,id:'format-fixture',title:'湖畔の試験',brief:'Synthetic Japanese fixture.',
  bounds,elements:[
   {id:'floor',shape:'box',mode:'add',material:'wood',origin:[0,0,0],size:[16,1,16]},
@@ -31,6 +41,25 @@ assert.throws(()=>compileDesign(cutMaterial.design),/B143_MATERIAL/);
 assert.throws(()=>compileDesign(stairY.design),/B143_STAIRCASE_FIELDS/);
 assert.throws(()=>compileDesign(beam.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
 assert.throws(()=>compileDesign(smaller.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
+
+// These tuples were accepted by the previous grammar even though no
+// choice of design.bounds within the requested maximum can make them fit.
+const impossible=[
+ ['boxWidth',{shape:'box',origin:[0,0,0],size:[41,1,1]}],
+ ['ellipsoidCenter',{shape:'ellipsoid',center:[5,0,5],radii:[1,1,1]}],
+ ['ellipsoidRadius',{shape:'ellipsoid',center:[10,12,10],radii:[1,12,1]}],
+ ['cylinderRadius',{shape:'cylinder',origin:[4,12,10],axis:'x',radius:12,length:1}],
+ ['cylinderLength',{shape:'cylinder',origin:[10,0,10],axis:'y',radius:2,length:25}],
+ ['torusCenter',{shape:'torus',center:[3,5,7],axis:'y',majorRadius:3,tubeRadius:1}],
+ ['stairsTop',{shape:'staircase',origin:[7,23,7],axis:'z',direction:1,width:2,steps:2,treadDepth:1}],
+ ['stairsBackwardEdge',{shape:'staircase',origin:[0,0,7],axis:'x',direction:-1,width:2,steps:2,treadDepth:1}]
+].map(([name,shape])=>{
+ const fixture=clone(source);
+ fixture.design.elements.push({id:'invalid',shape:shape.shape,mode:'add',material:'wood',
+  ...Object.fromEntries(Object.entries(shape).filter(([key])=>key!=='shape'))});
+ assert.throws(()=>compileDesign(fixture.design),/B143_OUTSIDE_LOCAL_BOUNDS/,name);
+ return [name,fixture,false];
+});
 
 // Every supported shape/mode combination gets an admissible fixture. This
 // guards against a narrowing grammar silently losing a valid V11 feature.
@@ -60,26 +89,57 @@ const grammarFile=path.join(directory,'format.gbnf');
 const fixtureFile=path.join(directory,'fixture.json');
 const invoke=(binary,args,input)=>spawnSync(binary,args,{input,encoding:'utf8',timeout:15000,maxBuffer:1024*1024});
 try {
- const compiled=invoke(converter,[],JSON.stringify(genericB143ResponseSchema(bounds)));
- assert.equal(compiled.status,0,compiled.stderr);
- assert.match(compiled.stdout,/^root\s*::=/m);
- fs.writeFileSync(grammarFile,compiled.stdout);
+ const makeGrammar=async cap=>{
+  const compiled=invoke(converter,[],JSON.stringify(await prepareSchema(cap)));
+  assert.equal(compiled.status,0,compiled.stderr);
+  assert.match(compiled.stdout,/^root\s*::=/m);
+  fs.writeFileSync(grammarFile,compiled.stdout);
+  return Buffer.byteLength(compiled.stdout);
+ };
+ const grammarBytes=await makeGrammar(bounds);
  const checks=[
    ['legal',source,true],['cutMaterial',cutMaterial,false],['stairY',stairY,false],
    ['requestedHeight',high,false],['groundBeamBoundary',beam,false],['dynamicBeamBoundary',smaller,true],
-   ...allVariants
+   ...allVariants,...impossible
  ];
- for(const [name,fixture,expected] of checks){
+ const accepts=([name,fixture,expected])=>{
   fs.writeFileSync(fixtureFile,JSON.stringify(fixture));
   const validated=invoke(validator,[grammarFile,fixtureFile]);
   assert.equal(validated.status,0,name);
   // The upstream utility exits zero for both valid and invalid documents.
   assert.match(validated.stdout,expected?/^Input string is valid according to the grammar\./m:
    /^Input string is invalid according to the grammar\./m,name);
+ };
+ checks.forEach(accepts);
+ // With the minimum envelope no torus fits. Increasing the two transverse
+ // dimensions by one enables a minimum ring on exactly one axis.
+ const minimalFixtures=[];
+ for(const [restricted,axis] of ['x','y','z'].entries()){
+  const dimensions=[9,9,9]; dimensions[restricted]=8;
+  const [width,height,depth]=dimensions;
+  const candidate=clone(source);
+  candidate.design.bounds={width,height,depth};
+  candidate.design.elements=[
+   {id:'floor',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[width,1,depth]},
+   {id:'ring',shape:'torus',mode:'add',material:'wood',center:[4,4,4],axis,majorRadius:3,tubeRadius:1}
+  ];
+  assert(compileDesign(candidate.design).stats.voxels>0);
+  const wrongAxis=clone(candidate);
+  wrongAxis.design.elements[1].axis=axis==='x'?'y':'x';
+  assert.throws(()=>compileDesign(wrongAxis.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
+  await makeGrammar(candidate.design.bounds);
+  accepts(['minimum-ring-'+axis,candidate,true]);
+  accepts(['wrong-ring-axis-'+axis,wrongAxis,false]);
+  minimalFixtures.push(axis);
  }
- console.log(JSON.stringify({grammarBytes:Buffer.byteLength(compiled.stdout),
+ // Also exercise the global requested maxima even though the selected
+ // safe design is smaller and the fixed compiler still owns volume.
+ const maximumBytes=await makeGrammar({width:128,height:96,depth:128});
+ accepts(['maximum-request',source,true]);
+ console.log(JSON.stringify({grammarBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
-  legalShapeVariantsAccepted:allVariants.length,fixedCompilerRejectedBoundaryBeam:true,modelPosts:0}));
+  legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
+  fixedCompilerRejectedBoundaryBeam:true,modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);
  fs.rmdirSync(directory);

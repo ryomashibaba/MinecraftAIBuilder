@@ -8,6 +8,11 @@ const values=(...valid)=>({enum:valid});
 const text=(minLength,maxLength,pattern)=>({type:'string',minLength,maxLength,...(pattern?{pattern}:{})});
 const array=(items,minItems,maxItems)=>({type:'array',items,minItems,maxItems});
 const xyz=(min,max)=>array(integer(min,max),3,3);
+const tuple=items=>({type:'array',prefixItems:items,minItems:3,maxItems:3});
+const point=(caps,margin)=>tuple(caps.map((n,i)=>{
+ const [before,after]=margin(i);
+ return integer(before,n-1-after);
+}));
 const object=(properties,optional=[])=>({type:'object',properties,
  required:Object.keys(properties).filter(key=>!optional.includes(key)),additionalProperties:false});
 
@@ -15,32 +20,54 @@ const object=(properties,optional=[])=>({type:'object',properties,
 // references. This does not establish which keywords Ollama's grammar honors.
 export function genericB143ResponseSchema(boundsLimit){
  const {width,height,depth}=effectiveB143Bounds(boundsLimit);
- const origin=xyz(0,128),center=origin,axis=values('x','y','z');
- const forms={
-  box:{origin,size:xyz(1,128)},
-  ellipsoid:{center,radii:xyz(1,64)},
-  cylinder:{origin,axis,radius:integer(1,64),length:integer(1,128)},
-  torus:{center,axis,majorRadius:integer(3,45),tubeRadius:integer(1,9)},
-  staircase:{origin,axis:values('x','z'),direction:values(-1,1),width:integer(2,12),
-    steps:integer(2,32),treadDepth:integer(1,3)}
- };
+ const caps=[width,height,depth];
+ const axes=['x','y','z'];
+ const origin=point(caps,()=>[0,0]);
+ const forms=[
+  ['box',{origin,size:tuple(caps.map(n=>integer(1,n)))}],
+  ['ellipsoid',{center:point(caps,()=>[1,1]),radii:tuple(caps.map(n=>integer(1,Math.floor((n-1)/2))))}]
+ ];
+ // Each bound is necessary, not sufficient, against the requested envelope.
+ // The smallest permitted radius/flight supplies the positional margin, not
+ // a fixed placement. The compiler still checks all actual dimensions together.
+ for(const [along,axis] of axes.entries()){
+  const transverse=Math.min(...caps.filter((_,i)=>i!==along));
+  forms.push(['cylinder',{
+   origin:point(caps,i=>i===along?[0,0]:[1,1]),axis:values(axis),
+   radius:integer(1,Math.floor((transverse-1)/2)),length:integer(1,caps[along])
+  }]);
+  const radialSpan=Math.floor((transverse-1)/2);
+  if(radialSpan>=4)forms.push(['torus',{
+   center:point(caps,i=>i===along?[1,1]:[4,4]),axis:values(axis),
+   majorRadius:integer(3,Math.min(45,radialSpan-1)),
+   tubeRadius:integer(1,Math.min(9,Math.floor((radialSpan-2)/2),Math.floor((caps[along]-1)/2)))
+  }]);
+  if(along!==1){
+   const across=along===0?2:0;
+   for(const direction of [1,-1])forms.push(['staircase',{
+    origin:point(caps,i=>i===along?direction===1?[0,1]:[1,0]:[0,1]),
+    axis:values(axis),direction:values(direction),
+    width:integer(2,Math.min(12,caps[across])),
+    steps:integer(2,Math.min(32,height,caps[along])),treadDepth:integer(1,3)
+   }]);
+  }
+ }
  const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
  const repeat=object({count:integer(2,32),offset:xyz(-128,128)});
  const material=values(...MATERIALS);
  const variant=(shape,mode,fields,hasShell=false)=>object({
    id,shape:values(shape),mode:values(mode),...(mode==='add'?{material}:{}),...fields,
    ...(hasShell?{shell:integer(0,4)}:{}),repeat},['shell','repeat']);
- const variants=Object.entries(forms).flatMap(([shape,fields])=>
+ const variants=forms.flatMap(([shape,fields])=>
   (shape==='staircase'?['add']:['add','cut']).map(mode=>
    variant(shape,mode,fields,mode==='add'&&shape!=='staircase')));
  // Every beam is thick in all three axes even when both endpoints appear
  // legal. Request maxima are safe *outer* caps; the selected design can be
  // smaller and repeats can still change extents. B143 checks both exactly.
  for(const thickness of [1,2,3]){
-  const point={type:'array',prefixItems:[width,height,depth].map(n=>integer(thickness,n-1-thickness)),
-   minItems:3,maxItems:3};
+  const endpoints=point(caps,()=>[thickness,thickness]);
   for(const mode of ['add','cut'])variants.push(variant('beam',mode,
-   {start:point,end:point,thickness:values(thickness)}));
+   {start:endpoints,end:endpoints,thickness:values(thickness)}));
  }
  // Compiler remains authoritative on coordinate arithmetic, repeat offsets,
  // thickness margins, occupied cells and work budgets. These constraints only
