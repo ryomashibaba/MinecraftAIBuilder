@@ -131,6 +131,36 @@ try {
  // A minimum 8-cell envelope can still fit 8 translated copies of one
  // cell, but permits no nonzero placement when nine copies are requested.
  const minEnvelope={width:8,height:8,depth:8};
+ const minimumStairChecks=[];
+ for(const axis of ['x','z'])for(const direction of [1,-1])for(const treadDepth of [1,2,3]){
+  const along=axis==='x'?0:2,across=along===0?2:0;
+  const origin=[0,6,0];
+  origin[along]=direction===1?8-2*treadDepth:2*treadDepth-1;
+  origin[across]=6;
+  const fixture=clone(source);
+  fixture.design.bounds=minEnvelope;
+  fixture.design.elements=[
+   {id:'edgeStairs',shape:'staircase',mode:'add',material:'wood',
+    origin,axis,direction,width:2,steps:2,treadDepth}
+  ];
+  const impossibleOrigin=clone(fixture);
+  impossibleOrigin.design.elements[0].origin[along]+=direction;
+  const maxFlight=clone(fixture);
+  maxFlight.design.elements[0].origin[along]=direction===1?0:7;
+  maxFlight.design.elements[0].origin[1]=0;
+  maxFlight.design.elements[0].steps=Math.floor(8/treadDepth);
+  const impossibleCount=clone(maxFlight);
+  impossibleCount.design.elements[0].steps++;
+  const prefix=axis+'-'+direction+'-'+treadDepth;
+  for(const [label,row,expected] of [
+   ['edge-origin',fixture,true],['one-past-edge',impossibleOrigin,false],
+   ['max-flight',maxFlight,true],['one-step-over',impossibleCount,false]
+  ]){
+   if(expected)assert(compileDesign(row.design).stats.voxels>0,prefix+'-'+label);
+   else assert.throws(()=>compileDesign(row.design),/B143_OUTSIDE_LOCAL_BOUNDS/,prefix+'-'+label);
+   minimumStairChecks.push([prefix+'-'+label,row,expected]);
+  }
+ }
  const minRepeat=clone(source);
  minRepeat.design.bounds=minEnvelope;
  minRepeat.design.elements=[{
@@ -142,6 +172,7 @@ try {
  assert.equal(compileDesign(minRepeat.design).stats.voxels,8);
  assert.throws(()=>compileDesign(tooMany.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
  await makeGrammar(minEnvelope);
+ minimumStairChecks.forEach(accepts);
  accepts(['minimum-legal-repeat',minRepeat,true]);
  accepts(['minimum-impossible-repeat-count',tooMany,false]);
  // With the minimum envelope no torus fits. Increasing the two transverse
@@ -202,7 +233,7 @@ try {
  console.log(JSON.stringify({grammarBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
-  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,
+  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,minimumStairChecks:minimumStairChecks.length,
   scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);

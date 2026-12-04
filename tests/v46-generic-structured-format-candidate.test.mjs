@@ -36,7 +36,13 @@ test('structured candidate SHA cannot pass the current owner and makes zero tran
 test('shape, material and beam thickness rules reflect declared request limits',()=>{
  const schema=genericB143ResponseSchema(options.boundsLimit);
  const branches=schema.properties.design.properties.elements.items.anyOf;
- assert.equal(branches.length,26);
+ const stairs=branches.filter(v=>v.properties.shape.enum[0]==='staircase');
+ assert.equal(stairs.length,12);
+ assert.equal(branches.length-stairs.length,22);
+ const depth3=stairs.find(v=>v.properties.axis.enum[0]==='z'&&
+  v.properties.direction.enum[0]===1&&v.properties.treadDepth.enum[0]===3);
+ assert.equal(depth3?.properties.origin.prefixItems[2].maximum,34);
+ assert.equal(depth3?.properties.steps.maximum,13);
  const select=(s,m)=>branches.find(v=>v.properties.shape.enum[0]===s&&v.properties.mode.enum[0]===m);
  for(const v of branches){
   assert.equal(v.additionalProperties,false);

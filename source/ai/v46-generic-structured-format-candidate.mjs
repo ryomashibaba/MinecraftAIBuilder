@@ -73,12 +73,19 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
   }]);
   if(along!==1){
    const across=along===0?2:0;
-   for(const direction of [1,-1])forms.push(['staircase',{
-    origin:point(caps,i=>i===along?direction===1?[0,1]:[1,0]:[0,1]),
-    axis:values(axis),direction:values(direction),
-    width:integer(2,Math.min(12,caps[across])),
-    steps:integer(2,Math.min(32,height,caps[along])),treadDepth:integer(1,3)
-   }]);
+   // Two is the minimum step count. Tie each tread depth to its
+   // minimum flight margin and maximum feasible number of steps.
+   for(const direction of [1,-1])for(const treadDepth of [1,2,3]){
+    const minRun=2*treadDepth-1;
+    const maxSteps=Math.min(32,height,Math.floor(caps[along]/treadDepth));
+    if(maxSteps<2)continue;
+    forms.push(['staircase',{
+     origin:point(caps,i=>i===along?(direction===1?[0,minRun]:[minRun,0]):[0,1]),
+     axis:values(axis),direction:values(direction),
+     width:integer(2,Math.min(12,caps[across])),
+     steps:integer(2,maxSteps),treadDepth:values(treadDepth)
+    }]);
+   }
   }
  }
  const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
