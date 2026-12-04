@@ -19,9 +19,9 @@ const object=(properties,optional=[])=>({type:'object',properties,
 // shallow local refs for the large unions and share identical field rules.
 // Keep every alternative's property order and required keys intact: the
 // converter emits ordered object syntax even though JSON Schema does not.
-function compactAlternatives(variants,repeat){
- const definitions={repeat};
- const alternatives=[...variants,...repeat.anyOf];
+function compactAlternatives(variants,repeats){
+ const definitions={};
+ const alternatives=[...variants,...Object.values(repeats).flatMap(rule=>rule.anyOf)];
  const refTo=(key,value)=>{
   definitions[key]=value;
   return {$ref:'#/$defs/'+key};
@@ -30,22 +30,37 @@ function compactAlternatives(variants,repeat){
  const factoredKey=field=>
   field.type==='array'||field.type==='string'||field.type==='integer'||
    field.enum?.length>1||field.anyOf ? JSON.stringify(field) : null;
- for(const {properties} of alternatives)for(const field of Object.values(properties)){
+ // Intern sub-rules as well as whole tuple/union rules. Children strictly
+ // descend in the schema tree, so local references cannot introduce cycles.
+ const visit=(field,fn)=>{
+  let out=field;
+  for(const key of ['anyOf','prefixItems'])if(field[key])out={...out,[key]:field[key].map(fn)};
+  return out;
+ };
+ const count=field=>{
   const key=factoredKey(field);
   if(key!==null)keys.set(key,(keys.get(key)??0)+1);
- }
+  visit(field,count);
+ };
+ for(const {properties} of alternatives)Object.values(properties).forEach(count);
  const shared=new Map();
+ const factor=field=>{
+  const signature=factoredKey(field);
+  if((keys.get(signature)??0)<2)return visit(field,factor);
+  if(!shared.has(signature)){
+   const value=visit(field,factor);
+   shared.set(signature,refTo('f'+shared.size,value));
+  }
+  return shared.get(signature);
+ };
  const compact=(branch,index)=>{
-  const properties=Object.fromEntries(Object.entries(branch.properties).map(([key,field])=>{
-   const signature=factoredKey(field);
-   if((keys.get(signature)??0)<2)return [key,field];
-   if(!shared.has(signature))shared.set(signature,refTo('f'+shared.size,field));
-   return [key,shared.get(signature)];
-  }));
+  const properties=Object.fromEntries(Object.entries(branch.properties).map(([key,field])=>[key,factor(field)]));
   return refTo('e'+index,{...branch,properties});
  };
  const compactVariants=variants.map(compact);
- definitions.repeat={anyOf:repeat.anyOf.map((branch,i)=>compact(branch,variants.length+i))};
+ let index=variants.length;
+ for(const [name,rule] of Object.entries(repeats))
+  definitions[name]={anyOf:rule.anyOf.map(branch=>compact(branch,index++))};
  return {compactVariants,definitions};
 }
 
@@ -153,10 +168,12 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
  const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
  const repeat={$ref:'#/$defs/repeat'};
  const material=values(...MATERIALS);
+ const minThreeRepeat={$ref:'#/$defs/br'};
  const variant=(shape,mode,fields,maxShell=null,exactShell=null)=>object({
    id,shape:values(shape),mode:values(mode),...(mode==='add'?{material}:{}),...fields,
    ...(exactShell!==null?{shell:values(exactShell)}:
-    maxShell===null?{}:{shell:integer(0,maxShell)}),repeat},
+    maxShell===null?{}:{shell:integer(0,maxShell)}),
+   repeat:['beam','ellipsoid','torus'].includes(shape)||shape==='box'&&exactShell!==null?minThreeRepeat:repeat},
    exactShell!==null?['repeat']:['shell','repeat']);
  const variants=forms.flatMap(([shape,fields,maxShell=4])=>
   (shape==='staircase'?['add']:['add','cut']).map(mode=>
@@ -170,7 +187,12 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
   for(const mode of ['add','cut'])variants.push(variant('beam',mode,
    {start:endpoints,end:endpoints,thickness:values(thickness)}));
  }
- const {compactVariants,definitions}=compactAlternatives(variants,repeatWithin(caps));
+ // Beams, ellipsoids, tori and positive box shells each occupy at least
+ // three cells on every axis, before their first repeated translation.
+ // Reserve this minimum envelope before admitting repeated translations.
+ const {compactVariants,definitions}=compactAlternatives(variants,{
+  repeat:repeatWithin(caps),br:repeatWithin(caps.map(n=>n-2))
+ });
  // Compiler remains authoritative on coordinate arithmetic, repeat offsets,
  // thickness margins, occupied cells and work budgets. These constraints only
  // shape the model output; do not use them for source acceptance or repair.

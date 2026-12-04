@@ -248,6 +248,43 @@ try {
  minimumStairChecks.forEach(accepts);
  accepts(['minimum-legal-repeat',minRepeat,true]);
  accepts(['minimum-impossible-repeat-count',tooMany,false]);
+ const beamRepeatChecks=[];
+ for(const axis of [0,1,2])for(const sign of [1,-1])for(const beyond of [false,true]){
+  const fixture=clone(source);
+  fixture.design.bounds=minEnvelope;
+  const start=[2,2,2],offset=[0,0,0];
+  start[axis]=sign===1?1:6;
+  const end=start.slice();end[(axis+1)%3]++;
+  offset[axis]=sign*(beyond?6:5);
+  fixture.design.elements=[{id:'beam',shape:'beam',mode:'add',material:'wood',
+   start,end,thickness:1,repeat:{count:2,offset}}];
+  if(beyond)assert.throws(()=>compileDesign(fixture.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
+  else assert(compileDesign(fixture.design).stats.voxels>0);
+  beamRepeatChecks.push(['minimum-repeat-beam-'+axis+'-'+sign+'-'+beyond,fixture,!beyond]);
+ }
+ beamRepeatChecks.forEach(accepts);
+ const additionalRepeatChecks=[];
+ for(const [shape,n,fields] of [
+  ['box',8,{origin:[0,1,1],size:[3,3,3],shell:1}],
+  ['ellipsoid',8,{center:[1,2,2],radii:[1,1,1]}],
+  ['torus',12,{center:[1,4,4],axis:'x',majorRadius:3,tubeRadius:1}]
+ ]){
+  const cap={width:n,height:n,depth:n};
+  await makeGrammar(cap);
+  for(const beyond of [false,true]){
+   const fixture=clone(source);
+   fixture.design.bounds=cap;
+   fixture.design.elements=[{id:'probe',shape,mode:'add',material:'wood',...fields,
+    repeat:{count:2,offset:[n-3+(beyond?1:0),0,0]}}];
+   if(beyond)assert.throws(()=>compileDesign(fixture.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
+   else assert(compileDesign(fixture.design).stats.voxels>0);
+   const check=[shape+'-min-repeat-'+beyond,fixture,!beyond];
+   accepts(check);
+   additionalRepeatChecks.push(check[0]);
+  }
+ }
+
+
  // With the minimum envelope no torus fits. Increasing the two transverse
  // dimensions by one enables a minimum ring on exactly one axis.
  const minimalFixtures=[];
@@ -307,7 +344,7 @@ try {
  console.log(JSON.stringify({grammarBytes,minimumBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
-  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,hollowCases:hollowCases.length,
+  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,beamRepeatChecks:beamRepeatChecks.length,additionalRepeatChecks:additionalRepeatChecks.length,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,hollowCases:hollowCases.length,
   scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0,...(thinkingFraming?{thinkingFraming}:{})}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);
