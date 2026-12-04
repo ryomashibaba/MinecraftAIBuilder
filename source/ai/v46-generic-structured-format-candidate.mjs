@@ -20,17 +20,21 @@ const object=(properties,optional=[])=>({type:'object',properties,
 // shallow local refs for the large unions and share identical field rules.
 // Keep every alternative's property order and required keys intact: the
 // converter emits ordered object syntax even though JSON Schema does not.
-function compactAlternatives(variants,repeats){
+function compactAlternatives(variants,repeats,bounds){
  const definitions={};
- const alternatives=[...variants,...Object.values(repeats).flatMap(rule=>rule.anyOf)];
+ const alternatives=[...variants,...Object.values(repeats).flatMap(rule=>rule.anyOf),...(bounds.anyOf??[])];
  const refTo=(key,value)=>{
   definitions[key]=value;
   return {$ref:'#/$defs/'+key};
  };
  const keys=new Map();
+ // Short integer literals are smaller inline than converter ref aliases.
+ // Frequently repeated shape names benefit from the same factoring as enum sets.
  const factoredKey=field=>
-  field.type==='array'||field.type==='string'||field.type==='integer'||
-   field.enum?.length>1||field.anyOf ? JSON.stringify(field) : null;
+  field.type==='array'||field.type==='string'||
+   (field.type==='integer'&&(field.minimum<=-10||field.maximum>=10))||
+   field.enum?.length>1||(typeof field.enum?.[0]==='string'&&field.enum[0].length>=5)||
+   field.anyOf ? JSON.stringify(field) : null;
  // Intern sub-rules as well as whole tuple/union rules. Children strictly
  // descend in the schema tree, so local references cannot introduce cycles.
  const visit=(field,fn)=>{
@@ -67,6 +71,14 @@ function compactAlternatives(variants,repeats){
  let index=variants.length;
  for(const [name,rule] of Object.entries(repeats))
   definitions[name]={anyOf:rule.anyOf.map(branch=>compact(branch,index++))};
+ // Converter emits aliases for every union member. Inlining this union
+ // gives each alias a long "design-elements-item-N" path, even though
+ // the individual element rules have short local names.
+ definitions.elements={anyOf:compactVariants};
+ if(bounds.anyOf){
+  definitions.bounds={anyOf:bounds.anyOf.map(branch=>compact(branch,index++))};
+ }
+
  // llama.cpp repeats each $defs name in all rules under that schema.
  // Give the busiest definitions the shortest collision-free names. This
  // changes references only, not property order or the admitted JSON.
@@ -96,7 +108,8 @@ function compactAlternatives(variants,repeats){
   if(node.$ref)return {$ref:'#/$defs/'+renames.get(node.$ref.slice('#/$defs/'.length))};
   return Object.fromEntries(Object.entries(node).map(([key,value])=>[key,rewire(value)]));
  };
- return {compactVariants:rewire(compactVariants),definitions:Object.fromEntries(
+ return {elementVariants:rewire({$ref:'#/$defs/elements'}),
+  bounds:bounds.anyOf?rewire({$ref:'#/$defs/bounds'}):bounds,definitions:Object.fromEntries(
   Object.entries(definitions).map(([key,value])=>[renames.get(key),rewire(value)]))};
 }
 
@@ -260,17 +273,17 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
  // Beams, ellipsoids, tori and positive box shells each occupy at least
  // three cells on every axis, before their first repeated translation.
  // Reserve this minimum envelope before admitting repeated translations.
- const {compactVariants,definitions}=compactAlternatives(variants,{
+ const {elementVariants,bounds,definitions}=compactAlternatives(variants,{
   repeat:repeatWithin(caps),br:repeatWithin(caps.map(n=>n-2))
- });
+ },structuredBounds(caps,fixedBounds!==null));
  // Compiler remains authoritative on coordinate arithmetic, repeat offsets,
  // thickness margins, occupied cells and work budgets. These constraints only
  // shape the model output; do not use them for source acceptance or repair.
  return {...object({design:object({
    schema:values(SCHEMA),id:revisionId===null?text(3,48,'^[a-z][a-z0-9-]{2,47}$'):values(revisionId),
    title:text(1,100),brief:text(1,500),
-   bounds:structuredBounds(caps,fixedBounds!==null),
-   elements:array({anyOf:compactVariants},1,160),designOnly:values(true)
+   bounds,
+   elements:array(elementVariants,1,160),designOnly:values(true)
   }),explanation:text(3,800),assumptions:array(text(0,250),0,12)}),$defs:definitions};
 }
 

@@ -131,7 +131,10 @@ test('torus wire variants couple major radius, center margin and optional shell 
 
 test('wide structured bounds reject impossible volume buckets without excluding legal dimensions',()=>{
  const cap={width:128,height:96,depth:128};
- const rule=genericB143ResponseSchema(cap).properties.design.properties.bounds;
+ const schema=genericB143ResponseSchema(cap);
+ assert.match(schema.properties.design.properties.elements.items.$ref,/^#\/\$defs\//);
+ assert.match(schema.properties.design.properties.bounds.$ref,/^#\/\$defs\//);
+ const rule=expandedSchema(schema).properties.design.properties.bounds;
  assert.ok(rule.anyOf.length>=2&&rule.anyOf.length<=8);
  const allows=(w,h,d)=>rule.anyOf.some(({properties})=>
   [[w,properties.width],[h,properties.height],[d,properties.depth]].every(([n,r])=>n>=r.minimum&&n<=r.maximum));

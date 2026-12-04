@@ -313,7 +313,10 @@ try {
  accepts(['maximum-request',source,true]);
  const asymmetricCases=[];
  for(const limits of [{width:118,height:93,depth:127},{width:118,height:84,depth:127},
-  {width:127,height:95,depth:117},{width:128,height:95,depth:117}]){
+  {width:127,height:95,depth:117},{width:128,height:95,depth:117},
+  // Cases found above the grammar budget even after first-pass ref shortening.
+  {width:128,height:89,depth:121},{width:127,height:89,depth:121},
+  {width:121,height:89,depth:127},{width:128,height:93,depth:121}]){
   const bytes=await makeGrammar(limits);
   assert.ok(bytes<=225000,`asymmetric-request grammar grew to ${bytes} bytes for ${JSON.stringify(limits)}`);
   const closeToLimit=clone(source);
