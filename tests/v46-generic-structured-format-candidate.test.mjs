@@ -129,6 +129,28 @@ test('torus wire variants couple major radius, center margin and optional shell 
  assert.ok(forms(cap,'x','cut').every(v=>!Object.hasOwn(v.properties,'shell')));
 });
 
+test('wide structured bounds reject impossible volume buckets without excluding legal dimensions',()=>{
+ const cap={width:128,height:96,depth:128};
+ const rule=genericB143ResponseSchema(cap).properties.design.properties.bounds;
+ assert.ok(rule.anyOf.length>=2&&rule.anyOf.length<=8);
+ const allows=(w,h,d)=>rule.anyOf.some(({properties})=>
+  [[w,properties.width],[h,properties.height],[d,properties.depth]].every(([n,r])=>n>=r.minimum&&n<=r.maximum));
+ assert.equal(allows(128,96,128),false);
+ assert.equal(allows(128,96,71),false);
+ assert.equal(allows(96,96,95),false);
+ assert.equal(allows(125,80,50),true);
+ assert.equal(allows(128,8,128),true);
+ assert.equal(allows(8,96,128),true);
+ // For every width/height there is a continuous depth interval starting at 8.
+ // Proving that its upper B143-valid endpoint remains proves all valid depths.
+ for(let w=8;w<=128;w++)for(let h=8;h<=96;h++){
+  const highestLegalDepth=Math.min(128,Math.floor(500000/(w*h)));
+  assert.ok(allows(w,h,highestLegalDepth),`valid bounds lost: ${w},${h},${highestLegalDepth}`);
+ }
+ assert.throws(()=>genericB143ResponseSchema(cap,{revisionId:'old-building',fixedBounds:cap}),
+  /GENERIC_FORMAT_REVISION_BOUNDS_INVALID/);
+});
+
 const originalDesign={
  schema:'minecraftaibuilder-b143-building-dsl-v1',id:'old-building',title:'旧案',brief:'試験の元案',
  bounds:{width:12,height:10,depth:14},designOnly:true,elements:[

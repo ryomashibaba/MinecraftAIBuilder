@@ -311,6 +311,21 @@ try {
  const maximumBytes=await makeGrammar({width:128,height:96,depth:128});
  assert.ok(maximumBytes<=225000,`maximum-request grammar grew to ${maximumBytes} bytes`);
  accepts(['maximum-request',source,true]);
+ const volumeCases=[];
+ for(const [label,width,height,depth,expected] of [
+  ['exact-volume-budget',125,80,50,true],['large-xz-squat',128,8,128,true],
+  ['large-yz-narrow',8,96,128,true],['all-max-impossible',128,96,128,false],
+  ['tall-wide-impossible',128,96,71,false],['deep-tall-impossible',96,96,95,false]
+ ]){
+  const fixture=clone(source);
+  fixture.design.bounds={width,height,depth};
+  fixture.design.elements=[{id:'floor',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[8,1,8]}];
+  if(expected)assert.ok(compileDesign(fixture.design).stats.voxels>0,label);
+  else assert.throws(()=>compileDesign(fixture.design),/B143_BOUNDS/,label);
+  const check=[label,fixture,expected];
+  accepts(check);
+  volumeCases.push(check[0]);
+ }
  const cap={width:48,height:30,depth:44};
  const editBox={min:[2,1,1],max:[4,3,2]};
  const previousDesign=source.design;
@@ -341,7 +356,7 @@ try {
  accepts(['plain-revision-can-resize',resized,true]);
  accepts(['plain-revision-cannot-rename',renamed,false]);
  accepts(['plain-revision-accepts-new-envelope',outsideEnvelope,true]); // exact selected bounds still B143
- console.log(JSON.stringify({grammarBytes,minimumBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
+ console.log(JSON.stringify({grammarBytes,minimumBytes,maximumBytes,volumeCases,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
   fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,beamRepeatChecks:beamRepeatChecks.length,additionalRepeatChecks:additionalRepeatChecks.length,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,hollowCases:hollowCases.length,

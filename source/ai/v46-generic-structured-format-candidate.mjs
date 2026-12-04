@@ -3,6 +3,7 @@ import {SCHEMA,MATERIALS} from './b143-building-dsl.mjs';
 import {effectiveB143Bounds} from './b198g-local-model-adapter.mjs';
 import {prepareGenericReviewRequest} from './v46-generic-review.mjs';
 
+const B143_MAX_BOUNDS_VOLUME=500000;
 const integer=(minimum,maximum)=>({type:'integer',minimum,maximum});
 const values=(...valid)=>({enum:valid});
 const text=(minLength,maxLength,pattern)=>({type:'string',minLength,maxLength,...(pattern?{pattern}:{})});
@@ -64,6 +65,39 @@ function compactAlternatives(variants,repeats){
  return {compactVariants,definitions};
 }
 
+
+function structuredBounds(caps,fixed) {
+ const [w,h,d]=caps;
+ const branch=(minW,maxW,minH,maxH,minD,maxD)=>object({
+  width:integer(minW,maxW),height:integer(minH,maxH),depth:integer(minD,maxD)
+ });
+ if(fixed)return branch(w,w,h,h,d,d);
+ const volume=B143_MAX_BOUNDS_VOLUME;
+ if(w*h*d<=volume)return branch(8,w,8,h,8,d);
+ // Every width/height bucket uses its *minimum* area to derive the
+ // necessary ceiling for depth, never dropping a compiler-valid design.
+ // Coarse tiers keep llama.cpp expansion below the offline grammar budget.
+ const widths=[...new Set([60,72,96,w].map(v=>Math.min(v,w)))];
+ const heights=[...new Set([48,72,h].map(v=>Math.min(v,h)))];
+ const variants=[];
+ let minW=8;
+ for(const maxW of widths){
+  let minH=8;
+  let prior=null;
+  for(const maxH of heights){
+   const maxD=Math.min(d,Math.floor(volume/(minW*minH)));
+   if(prior?.maxD===maxD)prior.maxH=maxH;
+   else {
+    prior={minW,maxW,minH,maxH,maxD};
+    variants.push(prior);
+   }
+   minH=maxH+1;
+  }
+  minW=maxW+1;
+ }
+ return {anyOf:variants.map(({minW,maxW,minH,maxH,maxD})=>branch(minW,maxW,minH,maxH,8,maxD))};
+}
+
 // Repetitions are translations, so even a one-cell element needs the last
 // origin to be at most cap-1 cells from the first. Group adjacent counts
 // with identical limits, and require the first nonzero offset on one axis.
@@ -94,7 +128,8 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
   throw Error('GENERIC_FORMAT_REVISION_ID_INVALID');
  if(fixedBounds!==null&&(revisionId===null||!fixedBounds||typeof fixedBounds!=='object'||
     Object.keys(fixedBounds).length!==3||!Object.keys(requested).every(k=>
-      Object.hasOwn(fixedBounds,k)&&Number.isSafeInteger(fixedBounds[k])&&fixedBounds[k]>=8&&fixedBounds[k]<=requested[k])))
+      Object.hasOwn(fixedBounds,k)&&Number.isSafeInteger(fixedBounds[k])&&fixedBounds[k]>=8&&fixedBounds[k]<=requested[k])||
+    fixedBounds.width*fixedBounds.height*fixedBounds.depth>B143_MAX_BOUNDS_VOLUME))
   throw Error('GENERIC_FORMAT_REVISION_BOUNDS_INVALID');
  const {width,height,depth}=fixedBounds??requested;
  const caps=[width,height,depth];
@@ -199,8 +234,7 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
  return {...object({design:object({
    schema:values(SCHEMA),id:revisionId===null?text(3,48,'^[a-z][a-z0-9-]{2,47}$'):values(revisionId),
    title:text(1,100),brief:text(1,500),
-   bounds:object({width:integer(fixedBounds?width:8,width),height:integer(fixedBounds?height:8,height),
-     depth:integer(fixedBounds?depth:8,depth)}),
+   bounds:structuredBounds(caps,fixedBounds!==null),
    elements:array({anyOf:compactVariants},1,160),designOnly:values(true)
   }),explanation:text(3,800),assumptions:array(text(0,250),0,12)}),$defs:definitions};
 }
