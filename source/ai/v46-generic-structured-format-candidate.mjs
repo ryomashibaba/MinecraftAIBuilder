@@ -21,20 +21,27 @@ export function genericB143ResponseSchema(boundsLimit){
   ellipsoid:{center,radii:xyz(1,64)},
   cylinder:{origin,axis,radius:integer(1,64),length:integer(1,128)},
   torus:{center,axis,majorRadius:integer(3,45),tubeRadius:integer(1,9)},
-  beam:{start:origin,end:origin,thickness:integer(1,3)},
   staircase:{origin,axis:values('x','z'),direction:values(-1,1),width:integer(2,12),
     steps:integer(2,32),treadDepth:integer(1,3)}
  };
  const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
  const repeat=object({count:integer(2,32),offset:xyz(-128,128)});
  const material=values(...MATERIALS);
+ const variant=(shape,mode,fields,hasShell=false)=>object({
+   id,shape:values(shape),mode:values(mode),...(mode==='add'?{material}:{}),...fields,
+   ...(hasShell?{shell:integer(0,4)}:{}),repeat},['shell','repeat']);
  const variants=Object.entries(forms).flatMap(([shape,fields])=>
-  (shape==='staircase'?['add']:['add','cut']).map(mode=>{
-   const hasShell=mode==='add'&&(shape!=='beam'&&shape!=='staircase');
-   return object({id,shape:values(shape),mode:values(mode),
-    ...(mode==='add'?{material}:{}),...fields,
-    ...(hasShell?{shell:integer(0,4)}:{}),repeat},['shell','repeat']);
-  }));
+  (shape==='staircase'?['add']:['add','cut']).map(mode=>
+   variant(shape,mode,fields,mode==='add'&&shape!=='staircase')));
+ // Every beam is thick in all three axes even when both endpoints appear
+ // legal. Request maxima are safe *outer* caps; the selected design can be
+ // smaller and repeats can still change extents. B143 checks both exactly.
+ for(const thickness of [1,2,3]){
+  const point={type:'array',prefixItems:[width,height,depth].map(n=>integer(thickness,n-1-thickness)),
+   minItems:3,maxItems:3};
+  for(const mode of ['add','cut'])variants.push(variant('beam',mode,
+   {start:point,end:point,thickness:values(thickness)}));
+ }
  // Compiler remains authoritative on coordinate arithmetic, repeat offsets,
  // thickness margins, occupied cells and work budgets. These constraints only
  // shape the model output; do not use them for source acceptance or repair.

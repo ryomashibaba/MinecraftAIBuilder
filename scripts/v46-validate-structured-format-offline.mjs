@@ -18,16 +18,19 @@ const source={design:{schema:SCHEMA,id:'format-fixture',title:'湖畔の試験',
   {id:'stairs',shape:'staircase',mode:'add',material:'wood',origin:[8,0,12],axis:'z',direction:1,width:4,steps:2,treadDepth:2}
  ],designOnly:true},explanation:'境界の検証用',assumptions:[]};
 const clone=structuredClone;
-const cutMaterial=clone(source),stairY=clone(source),high=clone(source),beam=clone(source);
+const cutMaterial=clone(source),stairY=clone(source),high=clone(source),beam=clone(source),smaller=clone(source);
 const {origin,size}=cutMaterial.design.elements[1];
 cutMaterial.design.elements[1]={id:'cut',shape:'box',mode:'cut',material:'wood',origin,size};
 stairY.design.elements[2].axis='y';
 high.design.bounds.height=25;
 beam.design.elements.push({id:'out',shape:'beam',mode:'add',material:'wood',start:[5,0,5],end:[5,5,10],thickness:2});
+smaller.design.bounds.height=8;
+smaller.design.elements.push({id:'out',shape:'beam',mode:'add',material:'wood',start:[5,5,5],end:[5,7,10],thickness:2});
 assert(compileDesign(source.design).stats.voxels>0);
 assert.throws(()=>compileDesign(cutMaterial.design),/B143_MATERIAL/);
 assert.throws(()=>compileDesign(stairY.design),/B143_STAIRCASE_FIELDS/);
 assert.throws(()=>compileDesign(beam.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
+assert.throws(()=>compileDesign(smaller.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
 
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mab-b143-grammar-'));
 const grammarFile=path.join(directory,'format.gbnf');
@@ -40,7 +43,7 @@ try {
  fs.writeFileSync(grammarFile,compiled.stdout);
  const checks=[
    ['legal',source,true],['cutMaterial',cutMaterial,false],['stairY',stairY,false],
-   ['requestedHeight',high,false],['dynamicBeamBoundary',beam,true]
+   ['requestedHeight',high,false],['groundBeamBoundary',beam,false],['dynamicBeamBoundary',smaller,true]
  ];
  for(const [name,fixture,expected] of checks){
   fs.writeFileSync(fixtureFile,JSON.stringify(fixture));
@@ -51,7 +54,7 @@ try {
    /^Input string is invalid according to the grammar\./m,name);
  }
  console.log(JSON.stringify({grammarBytes:Buffer.byteLength(compiled.stdout),
-  grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight'],
+  grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   fixedCompilerRejectedBoundaryBeam:true,modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);

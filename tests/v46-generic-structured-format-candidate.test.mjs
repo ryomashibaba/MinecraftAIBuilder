@@ -33,10 +33,10 @@ test('structured candidate SHA cannot pass the current owner and makes zero tran
  }),/V46_GENERIC_EXACT_REQUEST_MISMATCH/);
  assert.equal(called,0);
 });
-test('only supported shapes and modes are selectable, with no material on cut',()=>{
+test('shape, material and beam thickness rules reflect declared request limits',()=>{
  const schema=genericB143ResponseSchema(options.boundsLimit);
  const branches=schema.properties.design.properties.elements.items.anyOf;
- assert.equal(branches.length,11);
+ assert.equal(branches.length,15);
  const select=(s,m)=>branches.find(v=>v.properties.shape.enum[0]===s&&v.properties.mode.enum[0]===m);
  for(const v of branches){
   assert.equal(v.additionalProperties,false);
@@ -47,4 +47,6 @@ test('only supported shapes and modes are selectable, with no material on cut',(
  assert.deepEqual(select('cylinder','add').properties.axis.enum,['x','y','z']);
  assert.equal(select('staircase','cut'),undefined);
  assert.equal(schema.properties.design.properties.bounds.properties.height.maximum,24);
+ const wide=branches.find(v=>v.properties.shape.enum[0]==='beam'&&v.properties.mode.enum[0]==='add'&&v.properties.thickness.enum[0]===2);
+ assert.deepEqual(wide?.properties.start.prefixItems.map(v=>[v.minimum,v.maximum]),[[2,37],[2,21],[2,37]]);
 });
