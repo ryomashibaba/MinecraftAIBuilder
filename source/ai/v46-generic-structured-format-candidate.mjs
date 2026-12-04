@@ -1,0 +1,68 @@
+import {createHash} from 'node:crypto';
+import {SCHEMA,MATERIALS} from './b143-building-dsl.mjs';
+import {effectiveB143Bounds} from './b198g-local-model-adapter.mjs';
+import {prepareGenericReviewRequest} from './v46-generic-review.mjs';
+
+const integer=(minimum,maximum)=>({type:'integer',minimum,maximum});
+const values=(...valid)=>({enum:valid});
+const text=(minLength,maxLength,pattern)=>({type:'string',minLength,maxLength,...(pattern?{pattern}:{})});
+const array=(items,minItems,maxItems)=>({type:'array',items,minItems,maxItems});
+const xyz=(min,max)=>array(integer(min,max),3,3);
+const object=(properties,optional=[])=>({type:'object',properties,
+ required:Object.keys(properties).filter(key=>!optional.includes(key)),additionalProperties:false});
+
+// Flat discriminated variants intentionally avoid conditional subschemas and
+// references. This does not establish which keywords Ollama's grammar honors.
+export function genericB143ResponseSchema(boundsLimit){
+ const {width,height,depth}=effectiveB143Bounds(boundsLimit);
+ const origin=xyz(0,128),center=origin,axis=values('x','y','z');
+ const forms={
+  box:{origin,size:xyz(1,128)},
+  ellipsoid:{center,radii:xyz(1,64)},
+  cylinder:{origin,axis,radius:integer(1,64),length:integer(1,128)},
+  torus:{center,axis,majorRadius:integer(3,45),tubeRadius:integer(1,9)},
+  beam:{start:origin,end:origin,thickness:integer(1,3)},
+  staircase:{origin,axis:values('x','z'),direction:values(-1,1),width:integer(2,12),
+    steps:integer(2,32),treadDepth:integer(1,3)}
+ };
+ const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
+ const repeat=object({count:integer(2,32),offset:xyz(-128,128)});
+ const material=values(...MATERIALS);
+ const variants=Object.entries(forms).flatMap(([shape,fields])=>
+  (shape==='staircase'?['add']:['add','cut']).map(mode=>{
+   const hasShell=mode==='add'&&(shape!=='beam'&&shape!=='staircase');
+   return object({id,shape:values(shape),mode:values(mode),
+    ...(mode==='add'?{material}:{}),...fields,
+    ...(hasShell?{shell:integer(0,4)}:{}),repeat},['shell','repeat']);
+  }));
+ // Compiler remains authoritative on coordinate arithmetic, repeat offsets,
+ // thickness margins, occupied cells and work budgets. These constraints only
+ // shape the model output; do not use them for source acceptance or repair.
+ return object({design:object({
+   schema:values(SCHEMA),id:text(3,48,'^[a-z][a-z0-9-]{2,47}$'),
+   title:text(1,100),brief:text(1,500),
+   bounds:object({width:integer(8,width),height:integer(8,height),depth:integer(8,depth)}),
+   elements:array({anyOf:variants},1,160),designOnly:values(true)
+  }),explanation:text(3,800),assumptions:array(text(0,250),0,12)});
+}
+
+/**
+ * Offline-only candidate bytes built from the existing request builder. Its SHA
+ * is not an approval, an accepted session scope, or a ready-to-send request.
+ * The actual owned path remains pinned to json_object until an explicit format
+ * calibration/evidence/approval protocol exists.
+ */
+export async function prepareGenericStructuredFormatCandidate(options={}){
+ let original;
+ const base=await prepareGenericReviewRequest(options,{onWireBody:bytes=>{original=bytes;}});
+ const payload=JSON.parse(original);
+ if(payload.response_format?.type!=='json_object')throw Error('GENERIC_FORMAT_BASE_UNEXPECTED');
+ payload.response_format={type:'json_schema',json_schema:{
+  name:'mab_b143_generic_review',strict:true,schema:genericB143ResponseSchema(base.effectiveBoundsLimit)
+ }};
+ const body=JSON.stringify(payload);
+ return {schema:'mab-generic-structured-format-offline-candidate-v1',
+  body,requestSha256:createHash('sha256').update(body).digest('hex'),
+  referenceRequestSha256:base.requestSha256,effectiveBoundsLimit:base.effectiveBoundsLimit,
+  modelPostCount:0,dispatchAllowed:false};
+}
