@@ -311,6 +311,20 @@ try {
  const maximumBytes=await makeGrammar({width:128,height:96,depth:128});
  assert.ok(maximumBytes<=225000,`maximum-request grammar grew to ${maximumBytes} bytes`);
  accepts(['maximum-request',source,true]);
+ const asymmetricCases=[];
+ for(const limits of [{width:118,height:93,depth:127},{width:118,height:84,depth:127},
+  {width:127,height:95,depth:117},{width:128,height:95,depth:117}]){
+  const bytes=await makeGrammar(limits);
+  assert.ok(bytes<=225000,`asymmetric-request grammar grew to ${bytes} bytes for ${JSON.stringify(limits)}`);
+  const closeToLimit=clone(source);
+  closeToLimit.design.bounds={width:117,height:82,depth:52};
+  assert.ok(compileDesign(closeToLimit.design).stats.voxels>0);
+  accepts(['asymmetric-near-volume-limit',closeToLimit,true]);
+  accepts(['asymmetric-cuts-still-reject-material',cutMaterial,false]);
+  accepts(['asymmetric-stairs-still-reject-vertical-axis',stairY,false]);
+  asymmetricCases.push({...limits,bytes});
+ }
+ await makeGrammar({width:128,height:96,depth:128});
  const volumeCases=[];
  for(const [label,width,height,depth,expected] of [
   ['exact-volume-budget',125,80,50,true],['large-xz-squat',128,8,128,true],
@@ -356,7 +370,7 @@ try {
  accepts(['plain-revision-can-resize',resized,true]);
  accepts(['plain-revision-cannot-rename',renamed,false]);
  accepts(['plain-revision-accepts-new-envelope',outsideEnvelope,true]); // exact selected bounds still B143
- console.log(JSON.stringify({grammarBytes,minimumBytes,maximumBytes,volumeCases,minimalRingAxesAccepted:minimalFixtures,
+ console.log(JSON.stringify({grammarBytes,minimumBytes,maximumBytes,asymmetricCases,volumeCases,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
   fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,beamRepeatChecks:beamRepeatChecks.length,additionalRepeatChecks:additionalRepeatChecks.length,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,hollowCases:hollowCases.length,

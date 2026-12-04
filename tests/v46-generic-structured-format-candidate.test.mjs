@@ -12,7 +12,7 @@ function expandedSchema(schema){
   if(Array.isArray(node))return node.map(expand);
   if(node&&typeof node==='object'){
    if(node.$ref){
-    assert.match(node.$ref,/^#\/\$defs\/[a-z0-9]+$/);
+    assert.match(node.$ref,/^#\/\$defs\/[a-zA-Z0-9]+$/);
     const target=schema.$defs[node.$ref.slice('#/$defs/'.length)];
     assert.ok(target,node.$ref);
     return expand(target);

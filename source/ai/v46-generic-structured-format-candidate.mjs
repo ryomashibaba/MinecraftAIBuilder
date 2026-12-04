@@ -54,15 +54,50 @@ function compactAlternatives(variants,repeats){
   }
   return shared.get(signature);
  };
+ const forms=new Map();
  const compact=(branch,index)=>{
+  const signature=JSON.stringify(branch);
+  if(forms.has(signature))return forms.get(signature);
   const properties=Object.fromEntries(Object.entries(branch.properties).map(([key,field])=>[key,factor(field)]));
-  return refTo('e'+index,{...branch,properties});
+  const rule=refTo('e'+index.toString(36),{...branch,properties});
+  forms.set(signature,rule);
+  return rule;
  };
  const compactVariants=variants.map(compact);
  let index=variants.length;
  for(const [name,rule] of Object.entries(repeats))
   definitions[name]={anyOf:rule.anyOf.map(branch=>compact(branch,index++))};
- return {compactVariants,definitions};
+ // llama.cpp repeats each $defs name in all rules under that schema.
+ // Give the busiest definitions the shortest collision-free names. This
+ // changes references only, not property order or the admitted JSON.
+ const weight=new Map(Object.keys(definitions).map(key=>[key,1]));
+ const score=node=>{
+  if(!node||typeof node!=='object')return 0;
+  if(node.$ref){
+   const key=node.$ref.slice('#/$defs/'.length);
+   weight.set(key,(weight.get(key)??0)+1);
+   return 1;
+  }
+  if(node.properties)return 2+Object.values(node.properties).reduce((sum,field)=>sum+4+score(field),0);
+  return 1+(node.anyOf??node.prefixItems??[]).reduce((sum,child)=>sum+2+score(child),0);
+ };
+ for(const [key,value] of Object.entries(definitions))weight.set(key,(weight.get(key)??0)+score(value));
+ const alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+ const compactKey=index=>{
+  let key='';
+  for(let i=index+1;i>0;i=Math.floor((i-1)/alphabet.length))
+   key=alphabet[(i-1)%alphabet.length]+key;
+  return key;
+ };
+ const renames=new Map([...weight].sort((a,b)=>b[1]-a[1]).map(([key],i)=>[key,compactKey(i)]));
+ const rewire=node=>{
+  if(!node||typeof node!=='object')return node;
+  if(Array.isArray(node))return node.map(rewire);
+  if(node.$ref)return {$ref:'#/$defs/'+renames.get(node.$ref.slice('#/$defs/'.length))};
+  return Object.fromEntries(Object.entries(node).map(([key,value])=>[key,rewire(value)]));
+ };
+ return {compactVariants:rewire(compactVariants),definitions:Object.fromEntries(
+  Object.entries(definitions).map(([key,value])=>[renames.get(key),rewire(value)]))};
 }
 
 
