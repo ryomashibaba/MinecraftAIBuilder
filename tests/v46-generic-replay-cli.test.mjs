@@ -348,3 +348,31 @@ test('settled replay proves exact pinned predecessor across create, scoped edit,
   assert.deepEqual(bodyHold.diagnostic,{run:'current',stage:'artifact-file',artifact:'MODEL_RESPONSE_ORIGINAL.txt'});
  }finally{clean();}
 });
+
+test('Windows UTF-8 BOM does not lose a scoped raw replay or change byte pins',()=>{
+ const stamp=Buffer.from([0xef,0xbb,0xbf]);
+ const priorBody=Buffer.from(JSON.stringify(design));
+ const priorBytes=Buffer.concat([stamp,priorBody]);
+ const revised={...design,elements:[...design.elements,
+  {id:'accent',shape:'box',mode:'add',material:'glass',origin:[0,0,0],size:[1,1,1]}]};
+ const raw=response(revised),envBytes=Buffer.concat([stamp,Buffer.from(wire(raw,'stop'))]);
+ withInput(envBytes,(file,dir)=>{
+  const prior=path.join(dir,'previous.json');
+  fs.writeFileSync(prior,priorBytes);
+  const flags=[...args(file),'--previous-source',prior,'--edit-box','0,0,0:0,0,0'];
+  const r=exercise([...flags,'--previous-source-sha256',sha(priorBytes)],{expectStatus:0});
+  assert.equal(r.envelopeSha256,sha(envBytes));
+  assert.equal(r.previousSourceFileSha256,sha(priorBytes));
+  assert.equal(r.previousSourcePinMatched,true);
+  assert.equal(r.responseSha256,sha(raw));
+  assert.equal(r.sourceSha256,compileDesign(revised).sourceSha256);
+  assert.equal(r.revisionDelta.counts.replaced,1);
+  assert.equal(r.revisionDelta.outsideChanges,0);
+  exercise([...flags,'--previous-source-sha256',sha(priorBody)],{expectStatus:2,reason:'REPLAY_PREVIOUS_SOURCE_SHA256_MISMATCH'});
+  assert.deepEqual(fs.readFileSync(prior),priorBytes);
+ });
+ withInput(Buffer.concat([stamp,stamp,Buffer.from(wire(raw,'stop'))]),
+  file=>exercise(args(file),{expectStatus:2,reason:'REPLAY_ENVELOPE_FILE'}));
+ withInput(Buffer.concat([stamp,Buffer.from(wire('\ufeff'+raw,'stop'))]),
+  file=>exercise(args(file),{expectStatus:2,reason:'B198A_MODEL_RESPONSE_NOT_JSON'}));
+});

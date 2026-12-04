@@ -66,7 +66,8 @@ function parse(text,code){
 }
 function readJson(file,code){
  const {text,sha256}=readText(file,code);
- return {value:parse(text,code),sha256};
+ // Windows exports may prefix raw JSON with a BOM. Keep the exact byte pin.
+ return {value:parse(text.charCodeAt(0)===0xfeff?text.slice(1):text,code),sha256};
 }
 const PIN=/^[a-f0-9]{64}$/i;
 const SETTLED_ARTIFACTS={
