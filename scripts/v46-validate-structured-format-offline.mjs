@@ -32,6 +32,29 @@ assert.throws(()=>compileDesign(stairY.design),/B143_STAIRCASE_FIELDS/);
 assert.throws(()=>compileDesign(beam.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
 assert.throws(()=>compileDesign(smaller.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
 
+// Every supported shape/mode combination gets an admissible fixture. This
+// guards against a narrowing grammar silently losing a valid V11 feature.
+const fixtureForms={
+ box:{origin:[3,1,3],size:[6,6,6]},
+ ellipsoid:{center:[9,7,9],radii:[3,3,3]},
+ cylinder:{origin:[9,3,9],axis:'y',radius:3,length:5},
+ torus:{center:[12,7,12],axis:'y',majorRadius:4,tubeRadius:1},
+ staircase:{origin:[7,1,7],axis:'x',direction:-1,width:2,steps:2,treadDepth:2}
+};
+const compiledVariants=Object.entries(fixtureForms).flatMap(([shape,fields])=>
+ (shape==='staircase'?['add']:['add','cut']).map(mode=>({shape,mode,fields})));
+for(const thickness of [1,2,3]){
+ for(const mode of ['add','cut'])compiledVariants.push({shape:'beam',mode,
+  fields:{start:[6,6,6],end:[10,7,6],thickness}});
+}
+const allVariants=compiledVariants.map(({shape,mode,fields},i)=>{
+ const fixture=clone(source);
+ const extra=shape==='box'&&mode==='add'?{shell:1,repeat:{count:2,offset:[6,0,0]}}:{};
+ fixture.design.elements.push({id:'fixture'+i,shape,mode,
+  ...(mode==='add'?{material:'glass'}:{}),...fields,...extra});
+ assert(compileDesign(fixture.design).stats.voxels>0,shape+':'+mode);
+ return [shape+':'+mode+':'+i,fixture,true];
+});
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mab-b143-grammar-'));
 const grammarFile=path.join(directory,'format.gbnf');
 const fixtureFile=path.join(directory,'fixture.json');
@@ -43,7 +66,8 @@ try {
  fs.writeFileSync(grammarFile,compiled.stdout);
  const checks=[
    ['legal',source,true],['cutMaterial',cutMaterial,false],['stairY',stairY,false],
-   ['requestedHeight',high,false],['groundBeamBoundary',beam,false],['dynamicBeamBoundary',smaller,true]
+   ['requestedHeight',high,false],['groundBeamBoundary',beam,false],['dynamicBeamBoundary',smaller,true],
+   ...allVariants
  ];
  for(const [name,fixture,expected] of checks){
   fs.writeFileSync(fixtureFile,JSON.stringify(fixture));
@@ -55,7 +79,7 @@ try {
  }
  console.log(JSON.stringify({grammarBytes:Buffer.byteLength(compiled.stdout),
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
-  fixedCompilerRejectedBoundaryBeam:true,modelPosts:0}));
+  legalShapeVariantsAccepted:allVariants.length,fixedCompilerRejectedBoundaryBeam:true,modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);
  fs.rmdirSync(directory);
