@@ -18,8 +18,15 @@ const object=(properties,optional=[])=>({type:'object',properties,
 
 // Flat discriminated variants intentionally avoid conditional subschemas and
 // references. This does not establish which keywords Ollama's grammar honors.
-export function genericB143ResponseSchema(boundsLimit){
- const {width,height,depth}=effectiveB143Bounds(boundsLimit);
+export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBounds=null}={}){
+ const requested=effectiveB143Bounds(boundsLimit);
+ if(revisionId!==null&&(typeof revisionId!=='string'||!/^[a-z][a-z0-9-]{2,47}$/.test(revisionId)))
+  throw Error('GENERIC_FORMAT_REVISION_ID_INVALID');
+ if(fixedBounds!==null&&(revisionId===null||!fixedBounds||typeof fixedBounds!=='object'||
+    Object.keys(fixedBounds).length!==3||!Object.keys(requested).every(k=>
+      Object.hasOwn(fixedBounds,k)&&Number.isSafeInteger(fixedBounds[k])&&fixedBounds[k]>=8&&fixedBounds[k]<=requested[k])))
+  throw Error('GENERIC_FORMAT_REVISION_BOUNDS_INVALID');
+ const {width,height,depth}=fixedBounds??requested;
  const caps=[width,height,depth];
  const axes=['x','y','z'];
  const origin=point(caps,()=>[0,0]);
@@ -73,9 +80,10 @@ export function genericB143ResponseSchema(boundsLimit){
  // thickness margins, occupied cells and work budgets. These constraints only
  // shape the model output; do not use them for source acceptance or repair.
  return object({design:object({
-   schema:values(SCHEMA),id:text(3,48,'^[a-z][a-z0-9-]{2,47}$'),
+   schema:values(SCHEMA),id:revisionId===null?text(3,48,'^[a-z][a-z0-9-]{2,47}$'):values(revisionId),
    title:text(1,100),brief:text(1,500),
-   bounds:object({width:integer(8,width),height:integer(8,height),depth:integer(8,depth)}),
+   bounds:object({width:integer(fixedBounds?width:8,width),height:integer(fixedBounds?height:8,height),
+     depth:integer(fixedBounds?depth:8,depth)}),
    elements:array({anyOf:variants},1,160),designOnly:values(true)
   }),explanation:text(3,800),assumptions:array(text(0,250),0,12)});
 }
@@ -91,8 +99,15 @@ export async function prepareGenericStructuredFormatCandidate(options={}){
  const base=await prepareGenericReviewRequest(options,{onWireBody:bytes=>{original=bytes;}});
  const payload=JSON.parse(original);
  if(payload.response_format?.type!=='json_object')throw Error('GENERIC_FORMAT_BASE_UNEXPECTED');
+ // Freeze against the validated original actually rendered in the request.
+ // Plain revisions may resize; a scoped edit cannot.
+ const user=JSON.parse(payload.messages[1].content);
+ if(base.mode!=='creation'&&(!user.previousDesign||typeof user.previousDesign.id!=='string'))
+  throw Error('GENERIC_FORMAT_REVISION_CONTEXT_MISSING');
+ const scope={revisionId:user.previousDesign?.id??null,
+  fixedBounds:base.editBox?user.previousDesign.bounds:null};
  payload.response_format={type:'json_schema',json_schema:{
-  name:'mab_b143_generic_review',strict:true,schema:genericB143ResponseSchema(base.effectiveBoundsLimit)
+  name:'mab_b143_generic_review',strict:true,schema:genericB143ResponseSchema(base.effectiveBoundsLimit,scope)
  }};
  const body=JSON.stringify(payload);
  return {schema:'mab-generic-structured-format-offline-candidate-v1',

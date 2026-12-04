@@ -6,15 +6,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {SCHEMA,compileDesign} from '../source/ai/b143-building-dsl.mjs';
+import {replayGenericReviewResponse,inspectScopedGenericRevision} from '../source/ai/v46-generic-review.mjs';
 import {prepareGenericStructuredFormatCandidate} from '../source/ai/v46-generic-structured-format-candidate.mjs';
 
 const [converter,validator]=process.argv.slice(2);
 if(!converter||!validator)throw Error('Usage: node v46-validate-structured-format-offline.mjs CONVERTER GBNF_VALIDATOR');
 const bounds={width:40,height:24,depth:40};
-const prepareSchema=async cap=>{
+const prepareSchema=async (cap,revision={})=>{
  const draft=await prepareGenericStructuredFormatCandidate({model:'qwen3:14b',
   prompt:'試験用の湖畔施設。案に入る実寸を検証する。',boundsLimit:cap,
-  endpoint:'http://127.0.0.1:11435/v1/chat/completions',maxOutputTokens:4096});
+  endpoint:'http://127.0.0.1:11435/v1/chat/completions',maxOutputTokens:4096,...revision});
  assert.equal(draft.dispatchAllowed,false);
  assert.equal(draft.modelPostCount,0);
  const payload=JSON.parse(draft.body);
@@ -89,8 +90,8 @@ const grammarFile=path.join(directory,'format.gbnf');
 const fixtureFile=path.join(directory,'fixture.json');
 const invoke=(binary,args,input)=>spawnSync(binary,args,{input,encoding:'utf8',timeout:15000,maxBuffer:1024*1024});
 try {
- const makeGrammar=async cap=>{
-  const compiled=invoke(converter,[],JSON.stringify(await prepareSchema(cap)));
+ const makeGrammar=async (cap,revision)=>{
+  const compiled=invoke(converter,[],JSON.stringify(await prepareSchema(cap,revision)));
   assert.equal(compiled.status,0,compiled.stderr);
   assert.match(compiled.stdout,/^root\s*::=/m);
   fs.writeFileSync(grammarFile,compiled.stdout);
@@ -136,10 +137,41 @@ try {
  // safe design is smaller and the fixed compiler still owns volume.
  const maximumBytes=await makeGrammar({width:128,height:96,depth:128});
  accepts(['maximum-request',source,true]);
+ const cap={width:48,height:30,depth:44};
+ const editBox={min:[2,1,1],max:[4,3,2]};
+ const previousDesign=source.design;
+ const scoped={previousDesign,editBox};
+ const revised=clone(source);
+ const lamp={id:'light',shape:'box',mode:'add',material:'glow',origin:[3,1,1],size:[1,1,1]};
+ revised.design.elements.push(lamp);
+ const renamed=clone(revised),resized=clone(revised),outside=clone(revised),outsideEnvelope=clone(revised);
+ renamed.design.id='different-building';
+ resized.design.bounds.width+=1;
+ outside.design.elements.at(-1).origin=[5,1,1];
+ outsideEnvelope.design.elements.at(-1).origin=[40,1,1];
+ await makeGrammar(cap,scoped);
+ accepts(['scoped-revision',revised,true]);
+ accepts(['scoped-rename',renamed,false]);
+ accepts(['scoped-resize',resized,false]);
+ accepts(['scoped-outside-envelope',outsideEnvelope,false]);
+ // The grammar does not encode B143 voxel deltas. It accepts this tuple,
+ // but the unchanged revision verifier rejects the outside edit.
+ accepts(['scoped-outside-edit-box',outside,true]);
+ const replay=fixture=>replayGenericReviewResponse(JSON.stringify(fixture),{
+  ...scoped,boundsLimit:cap,finishReason:'stop'
+ });
+ assert.equal(replay(revised).revisionDelta.counts.added,1);
+ assert.equal(replay(outside).revisionDelta.outsideChanges,1);
+ assert.throws(()=>inspectScopedGenericRevision(previousDesign,outside.design,editBox),/V46_GENERIC_REVISION_OUTSIDE_EDIT_BOX/);
+ await makeGrammar(cap,{previousDesign});
+ accepts(['plain-revision-can-resize',resized,true]);
+ accepts(['plain-revision-cannot-rename',renamed,false]);
+ accepts(['plain-revision-accepts-new-envelope',outsideEnvelope,true]); // exact selected bounds still B143
  console.log(JSON.stringify({grammarBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
-  fixedCompilerRejectedBoundaryBeam:true,modelPosts:0}));
+  fixedCompilerRejectedBoundaryBeam:true,
+  scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);
  fs.rmdirSync(directory);

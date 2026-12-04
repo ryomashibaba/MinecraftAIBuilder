@@ -140,6 +140,9 @@ with tempfile.TemporaryDirectory() as td:
         engineSha=V11_ENGINE_SHA,provider='OFFLINE_COMPOSITION',model='',editScope=scope)
     unapproved._generic_prepared_request=dict(prepared,studioDraftRevision=True,
         previousSourceSha256=before['sourceSha256'],previousGeometrySha256=before['geometrySha256'])
+    # Studio v14 binds both the history revision ID and exact snapshot. An
+    # older harness that omitted the snapshot has to be rejected, not relaxed.
+    unapproved.pending_revision['expectedHeadSnapshotSha256']=original['snapshotSha256']
     assert unapproved.accept_prepared_generic() is True
     assert unapproved.pending_revision['kind']=='new'
     assert unapproved.pending_revision['scene']==verified['scene']

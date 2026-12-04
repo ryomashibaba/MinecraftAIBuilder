@@ -68,3 +68,47 @@ test('minimum and asymmetric envelopes retain only possible axis variants',()=>{
   }
  }
 });
+
+const originalDesign={
+ schema:'minecraftaibuilder-b143-building-dsl-v1',id:'old-building',title:'旧案',brief:'試験の元案',
+ bounds:{width:12,height:10,depth:14},designOnly:true,elements:[
+  {id:'floor',shape:'box',mode:'add',material:'stone',origin:[0,0,0],size:[7,1,7]}
+ ]
+};
+test('scope-aware wire grammar locks reviewed identity and envelope without changing the live preparation',async()=>{
+ const editBox={min:[1,1,1],max:[2,2,2]};
+ const opts={...options,previousDesign:structuredClone(originalDesign),editBox};
+ let live;
+ const reference=await prepareGenericReviewRequest(opts,{onWireBody:x=>{live=x}});
+ const draft=await prepareGenericStructuredFormatCandidate(opts);
+ const body=JSON.parse(draft.body);
+ const schema=body.response_format.json_schema.schema.properties.design.properties;
+ assert.deepEqual(schema.id.enum,['old-building']);
+ assert.deepEqual(schema.bounds.properties,{
+  width:{type:'integer',minimum:12,maximum:12},height:{type:'integer',minimum:10,maximum:10},
+  depth:{type:'integer',minimum:14,maximum:14}
+ });
+ const box=schema.elements.items.anyOf.find(x=>x.properties.shape.enum[0]==='box');
+ assert.deepEqual(box.properties.origin.prefixItems.map(x=>x.maximum),[11,9,13]);
+ assert.equal(draft.referenceRequestSha256,reference.requestSha256);
+ assert.deepEqual(body.messages,JSON.parse(live).messages);
+ assert.equal(JSON.parse(live).response_format.type,'json_object');
+ assert.equal(draft.dispatchAllowed,false);
+ assert.equal(draft.modelPostCount,0);
+ let posted=0;
+ await assert.rejects(runGenericReviewUnderOwner(opts,{
+  request:{...reference,requestSha256:draft.requestSha256},
+  projectLease:{assertHeld:()=>true},verifyExactRequestApproval:()=>true,
+  fetcher:()=>{posted++;throw Error('UNEXPECTED_IO')}
+ }),/V46_GENERIC_EXACT_REQUEST_MISMATCH/);
+ assert.equal(posted,0);
+});
+test('unscoped revisions may still enlarge the envelope but cannot rename the original',async()=>{
+ const draft=await prepareGenericStructuredFormatCandidate({...options,previousDesign:originalDesign});
+ const design=JSON.parse(draft.body).response_format.json_schema.schema.properties.design.properties;
+ assert.deepEqual(design.id.enum,['old-building']);
+ assert.deepEqual(design.bounds.properties.width,{type:'integer',minimum:8,maximum:40});
+ const next=await prepareGenericStructuredFormatCandidate({...options,previousDesign:{...originalDesign,id:'next-building'}});
+ assert.notEqual(next.requestSha256,draft.requestSha256);
+ assert.notEqual(next.referenceRequestSha256,draft.referenceRequestSha256);
+});
