@@ -480,3 +480,16 @@ test('a raw export cannot bypass required pins, full completion or scoped voxel 
   });
  }
 });
+
+
+test('standalone SOURCE is never written under the Studio owned receipt name',()=>{
+ const envelope=wire(response(design),'stop');
+ withInput(envelope,(file,dir)=>{
+  for(const name of ['BOUNDED_OWNED_RESULT.json','bounded_owned_result.JSON']){
+   const output=path.join(dir,name);
+   exercise([...args(file),'--envelope-sha256',sha(envelope),'--output-source',output],
+    {expectStatus:64,reason:'REPLAY_USAGE'});
+   assert.equal(fs.existsSync(output),false);
+  }
+ });
+});

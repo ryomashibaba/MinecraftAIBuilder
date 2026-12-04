@@ -1,5 +1,5 @@
 import {closeSync,constants,fstatSync,fsyncSync,linkSync,lstatSync,mkdtempSync,openSync,readSync,rmdirSync,unlinkSync,writeFileSync} from 'node:fs';
-import {dirname,extname,join} from 'node:path';
+import {basename,dirname,extname,join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
 import {parseUnambiguousJson} from '../source/ai/v46-unambiguous-json.mjs';
@@ -7,6 +7,7 @@ import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
 import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 
 const MAX_ENVELOPE_BYTES=4*1024*1024;
+const OWNED_RECEIPT_NAME='BOUNDED_OWNED_RESULT.json';
 const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> [--envelope-sha256 <exact-file-sha256>] --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]] [--output-source <new-review-source.json>]';
 const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256>';
 const LINEAGE_USAGE='       Append --prior-settled-run <folder> --prior-receipt-sha256 <trusted-file-sha256> --prior-request-sha256 <expected-wire-sha256> to verify that one independently pinned run produced the exact B143 base of this revision. It does not establish run order.';
@@ -33,7 +34,10 @@ function options(argv){
  if(previousSourcePin!==undefined&&(!previousSource||!/^[a-fA-F0-9]{64}$/.test(previousSourcePin)))
   throw Error('REPLAY_USAGE');
  const outputSource=values.get('--output-source');
- if(outputSource!==undefined&&(extname(outputSource).toLowerCase()!=='.json'||!envelopePin||previousSource&&!previousSourcePin))
+ // The Studio picker treats this basename as a sealed receipt, not SOURCE.
+ if(outputSource!==undefined&&(extname(outputSource).toLowerCase()!=='.json'||
+     basename(outputSource).toLowerCase()===OWNED_RECEIPT_NAME.toLowerCase()||
+     !envelopePin||previousSource&&!previousSourcePin))
   throw Error('REPLAY_USAGE');
  const box=values.get('--edit-box');
  let editBox=null;
@@ -125,7 +129,7 @@ function verifySettledRun(dir,receiptPin,requestPin,run){
  };
  const receiptError='REPLAY_SETTLED_RECEIPT_INVALID',artifactError='REPLAY_SETTLED_ARTIFACT_MISMATCH';
  try{if(!lstatSync(dir).isDirectory())throw Error();}catch{throw problem(receiptError,'run-directory');}
- const receiptName='BOUNDED_OWNED_RESULT.json';
+ const receiptName=OWNED_RECEIPT_NAME;
  const rec=check('receipt-file',receiptName,()=>readText(join(dir,receiptName),receiptError,300000,true));
  if(rec.sha256!==receiptPin.toLowerCase())throw problem('REPLAY_SETTLED_RECEIPT_SHA256_MISMATCH','receipt-pin',receiptName);
  const receipt=check('receipt-json',receiptName,()=>parse(rec.text,receiptError));
