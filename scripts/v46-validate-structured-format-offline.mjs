@@ -9,8 +9,8 @@ import {SCHEMA,compileDesign} from '../source/ai/b143-building-dsl.mjs';
 import {replayGenericReviewResponse,inspectScopedGenericRevision} from '../source/ai/v46-generic-review.mjs';
 import {prepareGenericStructuredFormatCandidate} from '../source/ai/v46-generic-structured-format-candidate.mjs';
 
-const [converter,validator]=process.argv.slice(2);
-if(!converter||!validator)throw Error('Usage: node v46-validate-structured-format-offline.mjs CONVERTER GBNF_VALIDATOR');
+const [converter,validator,thinkingWrapper]=process.argv.slice(2);
+if(!converter||!validator)throw Error('Usage: node v46-validate-structured-format-offline.mjs CONVERTER GBNF_VALIDATOR [OLLAMA_THINKING_WRAPPER]');
 const bounds={width:40,height:24,depth:40};
 const prepareSchema=async (cap,revision={})=>{
  const draft=await prepareGenericStructuredFormatCandidate({model:'qwen3:14b',
@@ -165,6 +165,41 @@ try {
    /^Input string is invalid according to the grammar\./m,name);
  };
  checks.forEach(accepts);
+ // An optional caller-supplied wrapper is the upstream Ollama character
+ // grammar function, not an Ollama server, parser or tokenizer. Exercise
+ // the wrapper on real candidate grammar without making any HTTP requests.
+ let thinkingFraming=null;
+ if(thinkingWrapper){
+  const plain=fs.readFileSync(grammarFile,'utf8');
+  const close='</think>';
+  const wrapped=invoke(thinkingWrapper,[close],plain);
+  assert.equal(wrapped.status,0,wrapped.stderr);
+  assert.match(wrapped.stdout,/^root\s*::=/m);
+  fs.writeFileSync(grammarFile,wrapped.stdout);
+  const json=JSON.stringify(source), reasoning='窓の配置と通路を別々に確認した。';
+  const fixtures=[
+   ['complete',reasoning+close+json,true],
+   ['thought-only',reasoning,true],
+   ['truncated-json',reasoning+close+json.slice(0,-1),false],
+   ['illegal-cut-material',reasoning+close+JSON.stringify(cutMaterial),false],
+   ['invalid-leading-whitespace',reasoning+close+'\n\n'+json,false],
+  ];
+  for(const [name,body,expected] of fixtures){
+   fs.writeFileSync(fixtureFile,body);
+   const checked=invoke(validator,[grammarFile,fixtureFile]);
+   assert.equal(checked.status,0,name);
+   assert.match(checked.stdout,expected?/^Input string is valid according to the grammar\./m:
+    /^Input string is invalid according to the grammar\./m,name);
+  }
+  // A character-valid thought is not an accepted completed SOURCE answer.
+  const args={boundsLimit:bounds};
+  assert.equal(replayGenericReviewResponse(json,{...args,finishReason:'stop'}).reviewOnly,true);
+  assert.throws(()=>replayGenericReviewResponse(reasoning,{...args,finishReason:'stop'}),/B198A_MODEL_RESPONSE_NOT_JSON/);
+  assert.throws(()=>replayGenericReviewResponse(json,{...args,finishReason:'length'}),/V46_GENERIC_REPLAY_NOT_COMPLETE/);
+  fs.writeFileSync(grammarFile,plain);
+  thinkingFraming={bytes:Buffer.byteLength(wrapped.stdout),checked:fixtures.length,doesNotProveTokenizerOrRuntime:true};
+ }
+
  // A minimum 8-cell envelope can still fit 8 translated copies of one
  // cell, but permits no nonzero placement when nine copies are requested.
  const minEnvelope={width:8,height:8,depth:8};
@@ -273,7 +308,7 @@ try {
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
   fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,hollowCases:hollowCases.length,
-  scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0}));
+  scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0,...(thinkingFraming?{thinkingFraming}:{})}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);
  fs.rmdirSync(directory);
