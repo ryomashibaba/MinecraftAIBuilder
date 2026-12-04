@@ -41,6 +41,61 @@ function withInput(contents,fn){
 }
 const args=(file,bounds='8,8,8')=>['--envelope',file,'--bounds',bounds];
 
+test('raw replay keeps exact hashes and prior pins even on geometry HOLD',()=>{
+ const prior=Buffer.concat([Buffer.from([0xef,0xbb,0xbf]),Buffer.from(JSON.stringify(design))]);
+ const wrongShape={...design,elements:[...design.elements,{
+  id:'invalid-flight',shape:'staircase',mode:'add',material:'wood',origin:[1,1,1],
+  axis:'y',direction:1,width:2,steps:2,treadDepth:1}]};
+ const raw=response(wrongShape),envelope=wire(raw,'stop');
+ withInput(envelope,(file,dir)=>{
+  const previous=path.join(dir,'previous.json');
+  fs.writeFileSync(previous,prior);
+  const replay=[...args(file),'--edit-box','0,0,0:7,7,7','--previous-source',previous,'--previous-source-sha256',sha(prior),
+   '--envelope-sha256',sha(envelope).toUpperCase()];
+  const held=exercise(replay,{expectStatus:2,reason:'B143_STAIRCASE_FIELDS'});
+  assert.equal(held.envelopeSha256,sha(envelope));
+  assert.equal(held.envelopePinMatched,true);
+  assert.equal(held.responseSha256,sha(raw));
+  assert.equal(held.previousSourceFileSha256,sha(prior));
+  assert.equal(held.previousSourcePinMatched,true);
+  for(const forbidden of ['sourceSha256','geometrySha256','revisionDelta'])
+   assert.equal(Object.hasOwn(held,forbidden),false);
+  assert.deepEqual(fs.readFileSync(previous),prior);
+ });
+});
+
+test('raw envelope pin mismatch stops before decoding; malformed bytes are still identifiable',()=>{
+ const invalid=Buffer.from([0xff,0x7b,0x7d]);
+ withInput(invalid,file=>{
+  const held=exercise([...args(file),'--envelope-sha256',sha(invalid)],{
+   expectStatus:2,reason:'REPLAY_ENVELOPE_FILE'});
+  assert.equal(held.envelopeSha256,sha(invalid));
+  assert.equal(held.envelopePinMatched,true);
+  assert.equal(Object.hasOwn(held,'responseSha256'),false);
+  const wrong=exercise([...args(file),'--envelope-sha256','1'.repeat(64)],{
+   expectStatus:2,reason:'REPLAY_ENVELOPE_SHA256_MISMATCH'});
+  assert.equal(wrong.envelopeSha256,sha(invalid));
+  assert.equal(wrong.envelopePinMatched,false);
+  assert.equal(Object.hasOwn(wrong,'responseSha256'),false);
+  exercise([...args(file),'--envelope-sha256','invalid'],{expectStatus:64,reason:'REPLAY_USAGE'});
+ });
+});
+
+test('raw replay exposes exact rejected previous bytes without manufacturing SOURCE',()=>{
+ const raw=response(design),envelope=wire(raw,'stop');
+ withInput(envelope,(file,dir)=>{
+  const previous=path.join(dir,'previous.json');
+  const invalid='{"bounds":{},"bounds":{}}';
+  fs.writeFileSync(previous,invalid);
+  const replay=[...args(file),'--previous-source',previous,'--previous-source-sha256',sha(invalid)];
+  const held=exercise(replay,{expectStatus:2,reason:'REPLAY_PREVIOUS_SOURCE_FILE'});
+  assert.equal(held.previousSourceFileSha256,sha(invalid));
+  assert.equal(held.previousSourcePinMatched,true);
+  assert.equal(held.responseSha256,sha(raw));
+  assert.equal(Object.hasOwn(held,'sourceSha256'),false);
+ });
+});
+
 test('CLI replay reports exact digests and review-only geometry without writing outputs',()=>{
  const raw=response(design),envelope=wire(raw,'stop'),scene=compileDesign(design);
  withInput(envelope,(file,dir)=>{

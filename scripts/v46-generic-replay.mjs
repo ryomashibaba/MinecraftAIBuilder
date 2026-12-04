@@ -7,17 +7,18 @@ import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
 import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 
 const MAX_ENVELOPE_BYTES=4*1024*1024;
-const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
+const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> [--envelope-sha256 <exact-file-sha256>] --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]]';
 const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256>';
 const LINEAGE_USAGE='       Append --prior-settled-run <folder> --prior-receipt-sha256 <trusted-file-sha256> --prior-request-sha256 <expected-wire-sha256> to verify that one independently pinned run produced the exact B143 base of this revision. It does not establish run order.';
 const SETTLED_HELP='Preserve the owner CLI replay-pin JSON line separately at capture time. Use receiptSha256 from that line and the originally approved request SHA; a digest from the recovered bundle is not an independent pin. This mode is read-only and does not authorize a model or world action.';
+const RAW_PIN_HELP='Raw replay pins bind only local bytes, not approval or producer provenance. A rejected input can still have an exact byte SHA; no SOURCE approval is implied.';
 const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
 
 function options(argv){
  const values=new Map();
  for(let i=0;i<argv.length;i+=2){
   const flag=argv[i],value=argv[i+1];
-  if(!['--envelope','--bounds','--previous-source','--previous-source-sha256','--edit-box'].includes(flag)||
+  if(!['--envelope','--envelope-sha256','--bounds','--previous-source','--previous-source-sha256','--edit-box'].includes(flag)||
      !value||value.startsWith('--')||values.has(flag))throw Error('REPLAY_USAGE');
   values.set(flag,value);
  }
@@ -25,6 +26,8 @@ function options(argv){
  if(!values.has('--envelope')||sizes?.length!==3||!sizes.every(n=>/^[1-9][0-9]{0,14}$/.test(n)))
   throw Error('REPLAY_USAGE');
  const [width,height,depth]=sizes.map(Number),previousSource=values.get('--previous-source');
+ const envelopePin=values.get('--envelope-sha256');
+ if(envelopePin!==undefined&&!PIN.test(envelopePin))throw Error('REPLAY_USAGE');
  const previousSourcePin=values.get('--previous-source-sha256');
  if(previousSourcePin!==undefined&&(!previousSource||!/^[a-fA-F0-9]{64}$/.test(previousSourcePin)))
   throw Error('REPLAY_USAGE');
@@ -36,10 +39,10 @@ function options(argv){
      !p.every(n=>/^(?:0|[1-9][0-9]{0,2})$/.test(n))))throw Error('REPLAY_USAGE');
   editBox={min:points[0].map(Number),max:points[1].map(Number)};
  }
- return {envelope:values.get('--envelope'),previousSource,previousSourcePin:previousSourcePin?.toLowerCase(),boundsLimit:{width,height,depth},editBox};
+ return {envelope:values.get('--envelope'),envelopePin:envelopePin?.toLowerCase(),previousSource,previousSourcePin:previousSourcePin?.toLowerCase(),boundsLimit:{width,height,depth},editBox};
 }
 
-function readText(file,code,maxBytes=MAX_ENVELOPE_BYTES,regular=false){
+function readBytes(file,code,maxBytes=MAX_ENVELOPE_BYTES,regular=false){
  let fd;
  try{
   if(regular&&!lstatSync(file).isFile())throw Error();
@@ -55,19 +58,26 @@ function readText(file,code,maxBytes=MAX_ENVELOPE_BYTES,regular=false){
   }
   if(size!==stat.size)throw Error();
   const bytes=raw.subarray(0,size);
-  const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
-  return {text,sha256:createHash('sha256').update(bytes).digest('hex')};
+  return {bytes,sha256:createHash('sha256').update(bytes).digest('hex')};
  }catch{throw Error(code);}
  finally{if(fd!==undefined)closeSync(fd);}
 }
 
+function decode(bytes,code){
+ try{return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);}
+ catch{throw Error(code);}
+}
+function readText(file,code,maxBytes,regular){
+ const {bytes,sha256}=readBytes(file,code,maxBytes,regular);
+ return {text:decode(bytes,code),sha256};
+}
 function parse(text,code){
  try{return parseUnambiguousJson(text);}catch{throw Error(code);}
 }
-function readJson(file,code){
- const {text,sha256}=readText(file,code);
- // Windows exports may prefix raw JSON with a BOM. Keep the exact byte pin.
- return {value:parse(text.charCodeAt(0)===0xfeff?text.slice(1):text,code),sha256};
+function parseRawJson(bytes,code){
+ const text=decode(bytes,code);
+ // Windows exports may prefix raw JSON with a BOM. Hashes still cover every byte.
+ return parse(text.charCodeAt(0)===0xfeff?text.slice(1):text,code);
 }
 const PIN=/^[a-f0-9]{64}$/i;
 const SETTLED_ARTIFACTS={
@@ -203,43 +213,54 @@ const schema='mab-generic-offline-replay-v1';
 const safety={reviewOnly:true,modelPostCount:0,worldContacts:0,worldWrites:0};
 function out(record){console.log(JSON.stringify({schema,...safety,...record}));}
 function run(){
- if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SETTLED_USAGE+'\n'+LINEAGE_USAGE+'\n'+SCOPE_HELP+'\n'+SETTLED_HELP);return;}
- let envelopeSha256,previousSourceFileSha256;
+ if(process.argv.length===3&&process.argv[2]==='--help'){console.log(USAGE+'\n'+SETTLED_USAGE+'\n'+LINEAGE_USAGE+'\n'+SCOPE_HELP+'\n'+RAW_PIN_HELP+'\n'+SETTLED_HELP);return;}
+ let envelopeSha256,previousSourceFileSha256,extractedResponseSha256,envelopePinMatched,previousSourcePinMatched;
  try{
   const argv=process.argv.slice(2);
   if(argv.includes('--settled-run')){out(settledReplay(argv));return;}
-  const {envelope,previousSource,previousSourcePin,boundsLimit,editBox}=options(argv);
-  const {value,sha256}=readJson(envelope,'REPLAY_ENVELOPE_FILE');
-  envelopeSha256=sha256;
-  const choices=value?.choices;
+  const {envelope,envelopePin,previousSource,previousSourcePin,boundsLimit,editBox}=options(argv);
+  const envError='REPLAY_ENVELOPE_FILE',priorError='REPLAY_PREVIOUS_SOURCE_FILE';
+  const captured=readBytes(envelope,envError);
+  envelopeSha256=captured.sha256;
+  if(envelopePin!==undefined){
+   envelopePinMatched=envelopeSha256===envelopePin;
+   if(!envelopePinMatched)throw Error('REPLAY_ENVELOPE_SHA256_MISMATCH');
+  }
+  const choices=parseRawJson(captured.bytes,envError)?.choices;
   if(!Array.isArray(choices)||choices.length!==1||
      typeof choices[0]?.message?.content!=='string')throw Error('REPLAY_ENVELOPE_SHAPE');
   const [{message:{content},finish_reason:finishReason}]=choices;
-  const base=previousSource?readJson(previousSource,'REPLAY_PREVIOUS_SOURCE_FILE'):null;
+  extractedResponseSha256=createHash('sha256').update(content).digest('hex');
+  const base=previousSource?readBytes(previousSource,priorError):null;
   previousSourceFileSha256=base?.sha256;
-  const revisionBase=previousSourceFileSha256?{previousSourceFileSha256,previousSourcePinMatched:previousSourcePin===undefined?null:true}:{};
-  if(previousSourcePin!==undefined&&previousSourceFileSha256!==previousSourcePin)
-   throw Error('REPLAY_PREVIOUS_SOURCE_SHA256_MISMATCH');
-  const previousDesign=base?.value??null;
+  if(previousSourcePin!==undefined){
+   previousSourcePinMatched=previousSourceFileSha256===previousSourcePin;
+   if(!previousSourcePinMatched)throw Error('REPLAY_PREVIOUS_SOURCE_SHA256_MISMATCH');
+  }
+  const capturedPins={...(envelopePinMatched!==undefined?{envelopePinMatched}:{}),
+   ...(base?{previousSourceFileSha256,previousSourcePinMatched:previousSourcePinMatched??null}:{})};
+  const previousDesign=base?parseRawJson(base.bytes,priorError):null;
   if(previousSource&&(!previousDesign||typeof previousDesign!=='object'||Array.isArray(previousDesign)))
    throw Error('REPLAY_PREVIOUS_SOURCE_FILE');
   const {scene,responseSha256,revisionDelta}=replayGenericReviewResponse(content,{finishReason,boundsLimit,previousDesign,editBox});
   if(revisionDelta?.outsideChanges>0){
-   out({status:'HOLD',reason:'V46_GENERIC_REPLAY_OUTSIDE_EDIT_BOX',envelopeSha256,responseSha256,...revisionBase,revisionDelta});
+   out({status:'HOLD',reason:'V46_GENERIC_REPLAY_OUTSIDE_EDIT_BOX',envelopeSha256,responseSha256,...capturedPins,revisionDelta});
    process.exitCode=2;
    return;
   }
   out({status:'REPLAY_VALID_REVIEW_ONLY',envelopeSha256,responseSha256,
-   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,...revisionBase,
+   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,...capturedPins,
    ...(revisionDelta?{revisionDelta}:{})});
  }catch(error){
   const code=error?.message;
   // Do not echo JSON parse exceptions, paths, error details, or model text.
-  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH|SETTLED_(?:RECEIPT_INVALID|RECEIPT_SHA256_MISMATCH|REQUEST_SHA256_MISMATCH|ARTIFACT_MISMATCH|LINEAGE_NOT_REVISION|LINEAGE_MISMATCH))|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
+  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|ENVELOPE_FILE|ENVELOPE_SHA256_MISMATCH|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH|SETTLED_(?:RECEIPT_INVALID|RECEIPT_SHA256_MISMATCH|REQUEST_SHA256_MISMATCH|ARTIFACT_MISMATCH|LINEAGE_NOT_REVISION|LINEAGE_MISMATCH))|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
    ?code:'REPLAY_UNCLASSIFIED';
-  out({status:'HOLD',reason,...(error instanceof SettledEvidenceError?{diagnostic:error.diagnostic}:{}),...(envelopeSha256?{envelopeSha256}:{}),
+  out({status:'HOLD',reason,...(error instanceof SettledEvidenceError?{diagnostic:error.diagnostic}:{}),
+   ...(envelopeSha256?{envelopeSha256}:{}),...(envelopePinMatched!==undefined?{envelopePinMatched}:{}),
+   ...(extractedResponseSha256?{responseSha256:extractedResponseSha256}:{}),
    ...(previousSourceFileSha256?{previousSourceFileSha256}:{}),
-   ...(reason==='REPLAY_PREVIOUS_SOURCE_SHA256_MISMATCH'?{previousSourcePinMatched:false}:{})});
+   ...(previousSourcePinMatched!==undefined?{previousSourcePinMatched}:{})});
   process.exitCode=reason==='REPLAY_USAGE'?64:2;
  }
 }
