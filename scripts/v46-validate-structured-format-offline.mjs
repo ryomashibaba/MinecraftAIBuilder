@@ -120,6 +120,23 @@ const torusCases=[
  else assert.throws(()=>compileDesign(fixture.design),new RegExp('B143_'+code),name);
  return [name,fixture,expected];
 });
+const hollowCases=[
+ ['box-hollow-boundary',{shape:'box',origin:[35,19,35],size:[5,5,5]},true],
+ ['box-shell-filled',{shape:'box',origin:[35,19,35],size:[5,4,5]},false],
+ ['ellipsoid-hollow-boundary',{shape:'ellipsoid',center:[3,20,36],radii:[3,3,3]},true],
+ ['ellipsoid-shell-filled',{shape:'ellipsoid',center:[3,20,36],radii:[3,2,3]},false],
+ ...['x','y','z'].flatMap(axis=>[
+  ['cylinder-hollow-boundary-'+axis,{shape:'cylinder',origin:[3,3,3],axis,radius:3,length:4},true],
+  ['cylinder-shell-filled-'+axis,{shape:'cylinder',origin:[3,3,3],axis,radius:2,length:4},false],
+ ])
+].map(([name,fields,expected])=>{
+ const fixture=clone(source);
+ fixture.design.elements.push({id:'shellProbe',shape:fields.shape,mode:'add',material:'glass',
+  ...Object.fromEntries(Object.entries(fields).filter(([key])=>key!=='shape')),shell:2});
+ if(expected)assert(compileDesign(fixture.design).stats.voxels>0,name);
+ else assert.throws(()=>compileDesign(fixture.design),/B143_SHELL_TOO_THICK/,name);
+ return [name,fixture,expected];
+});
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mab-b143-grammar-'));
 const grammarFile=path.join(directory,'format.gbnf');
 const fixtureFile=path.join(directory,'fixture.json');
@@ -133,10 +150,11 @@ try {
   return Buffer.byteLength(compiled.stdout);
  };
  const grammarBytes=await makeGrammar(bounds);
+ assert.ok(grammarBytes<=165000,`40×24×40 grammar grew to ${grammarBytes} bytes`);
  const checks=[
    ['legal',source,true],['cutMaterial',cutMaterial,false],['stairY',stairY,false],
    ['requestedHeight',high,false],['groundBeamBoundary',beam,false],['dynamicBeamBoundary',smaller,true],
-   ...allVariants,...impossible,...repeatCases,...torusCases
+   ...allVariants,...impossible,...repeatCases,...torusCases,...hollowCases
  ];
  const accepts=([name,fixture,expected])=>{
   fs.writeFileSync(fixtureFile,JSON.stringify(fixture));
@@ -190,7 +208,8 @@ try {
  tooMany.design.elements[0].repeat.count=9;
  assert.equal(compileDesign(minRepeat.design).stats.voxels,8);
  assert.throws(()=>compileDesign(tooMany.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
- await makeGrammar(minEnvelope);
+ const minimumBytes=await makeGrammar(minEnvelope);
+ assert.ok(minimumBytes<=74000,`8×8×8 grammar grew to ${minimumBytes} bytes`);
  minimumStairChecks.forEach(accepts);
  accepts(['minimum-legal-repeat',minRepeat,true]);
  accepts(['minimum-impossible-repeat-count',tooMany,false]);
@@ -218,6 +237,7 @@ try {
  // Also exercise the global requested maxima even though the selected
  // safe design is smaller and the fixed compiler still owns volume.
  const maximumBytes=await makeGrammar({width:128,height:96,depth:128});
+ assert.ok(maximumBytes<=225000,`maximum-request grammar grew to ${maximumBytes} bytes`);
  accepts(['maximum-request',source,true]);
  const cap={width:48,height:30,depth:44};
  const editBox={min:[2,1,1],max:[4,3,2]};
@@ -249,10 +269,10 @@ try {
  accepts(['plain-revision-can-resize',resized,true]);
  accepts(['plain-revision-cannot-rename',renamed,false]);
  accepts(['plain-revision-accepts-new-envelope',outsideEnvelope,true]); // exact selected bounds still B143
- console.log(JSON.stringify({grammarBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
+ console.log(JSON.stringify({grammarBytes,minimumBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
-  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,
+  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,hollowCases:hollowCases.length,
   scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);

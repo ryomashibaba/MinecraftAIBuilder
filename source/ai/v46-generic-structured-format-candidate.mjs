@@ -15,6 +15,40 @@ const point=(caps,margin)=>tuple(caps.map((n,i)=>{
 const object=(properties,optional=[])=>({type:'object',properties,
  required:Object.keys(properties).filter(key=>!optional.includes(key)),additionalProperties:false});
 
+// llama.cpp derives nested rule names from the containing schema path. Use
+// shallow local refs for the large unions and share identical field rules.
+// Keep every alternative's property order and required keys intact: the
+// converter emits ordered object syntax even though JSON Schema does not.
+function compactAlternatives(variants,repeat){
+ const definitions={repeat};
+ const alternatives=[...variants,...repeat.anyOf];
+ const refTo=(key,value)=>{
+  definitions[key]=value;
+  return {$ref:'#/$defs/'+key};
+ };
+ const keys=new Map();
+ const factoredKey=field=>
+  field.type==='array'||field.type==='string'||field.type==='integer'||
+   field.enum?.length>1||field.anyOf ? JSON.stringify(field) : null;
+ for(const {properties} of alternatives)for(const field of Object.values(properties)){
+  const key=factoredKey(field);
+  if(key!==null)keys.set(key,(keys.get(key)??0)+1);
+ }
+ const shared=new Map();
+ const compact=(branch,index)=>{
+  const properties=Object.fromEntries(Object.entries(branch.properties).map(([key,field])=>{
+   const signature=factoredKey(field);
+   if((keys.get(signature)??0)<2)return [key,field];
+   if(!shared.has(signature))shared.set(signature,refTo('f'+shared.size,field));
+   return [key,shared.get(signature)];
+  }));
+  return refTo('e'+index,{...branch,properties});
+ };
+ const compactVariants=variants.map(compact);
+ definitions.repeat={anyOf:repeat.anyOf.map((branch,i)=>compact(branch,variants.length+i))};
+ return {compactVariants,definitions};
+}
+
 // Repetitions are translations, so even a one-cell element needs the last
 // origin to be at most cap-1 cells from the first. Group adjacent counts
 // with identical limits, and require the first nonzero offset on one axis.
@@ -38,8 +72,7 @@ function repeatWithin(caps){
  })};
 }
 
-// Flat discriminated variants avoid conditional subschemas; one local repeat
-// reference lets the verified grammar converter share the repeat rules.
+// Flat discriminated variants avoid conditional subschemas.
 export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBounds=null}={}){
  const requested=effectiveB143Bounds(boundsLimit);
  if(revisionId!==null&&(typeof revisionId!=='string'||!/^[a-z][a-z0-9-]{2,47}$/.test(revisionId)))
@@ -53,9 +86,24 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
  const axes=['x','y','z'];
  const origin=point(caps,()=>[0,0]);
  const forms=[
-  ['box',{origin,size:tuple(caps.map(n=>integer(1,n)))}],
-  ['ellipsoid',{center:point(caps,()=>[1,1]),radii:tuple(caps.map(n=>integer(1,Math.floor((n-1)/2))))}]
+  ['box',{origin,size:tuple(caps.map(n=>integer(1,n)))},0],
+  ['ellipsoid',{center:point(caps,()=>[1,1]),radii:tuple(caps.map(n=>integer(1,Math.floor((n-1)/2))))},0]
  ];
+ // A positive shell needs a strictly larger solid cross-section. Keep
+ // omission/zero in the ordinary branch and share the same source shape.
+ // Minimum-size margins reject coordinates that cannot fit even the smallest
+ // solid of the selected shell; B143 still checks the concrete tuple.
+ const hollow=[];
+ const minCap=Math.min(...caps);
+ for(let shell=1;shell<=4;shell++){
+  const diameter=2*shell+1,radius=shell+1;
+  if(diameter<=minCap)hollow.push(['box',{
+   origin:point(caps,()=>[0,diameter-1]),size:tuple(caps.map(n=>integer(diameter,n)))
+  },shell]);
+  if(2*radius+1<=minCap)hollow.push(['ellipsoid',{
+   center:point(caps,()=>[radius,radius]),radii:tuple(caps.map(n=>integer(radius,Math.floor((n-1)/2))))
+  },shell]);
+ }
  // Each bound is necessary, not sufficient, against the requested envelope.
  // The smallest permitted radius/flight supplies the positional margin, not
  // a fixed placement. The compiler still checks all actual dimensions together.
@@ -64,7 +112,14 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
   forms.push(['cylinder',{
    origin:point(caps,i=>i===along?[0,0]:[1,1]),axis:values(axis),
    radius:integer(1,Math.floor((transverse-1)/2)),length:integer(1,caps[along])
-  }]);
+  },0]);
+  for(let shell=1;shell<Math.floor((transverse-1)/2)&&shell<=4;shell++){
+   const radius=shell+1;
+   hollow.push(['cylinder',{
+    origin:point(caps,i=>i===along?[0,0]:[radius,radius]),axis:values(axis),
+    radius:integer(radius,Math.floor((transverse-1)/2)),length:integer(1,caps[along])
+   },shell]);
+  }
   const radialSpan=Math.floor((transverse-1)/2);
   // A torus must leave a hole and have space for at least its minimum sweep.
   // Group by tube radius to reject impossible radii/shell combinations
@@ -98,12 +153,15 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
  const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
  const repeat={$ref:'#/$defs/repeat'};
  const material=values(...MATERIALS);
- const variant=(shape,mode,fields,maxShell=null)=>object({
+ const variant=(shape,mode,fields,maxShell=null,exactShell=null)=>object({
    id,shape:values(shape),mode:values(mode),...(mode==='add'?{material}:{}),...fields,
-   ...(maxShell===null?{}:{shell:integer(0,maxShell)}),repeat},['shell','repeat']);
+   ...(exactShell!==null?{shell:values(exactShell)}:
+    maxShell===null?{}:{shell:integer(0,maxShell)}),repeat},
+   exactShell!==null?['repeat']:['shell','repeat']);
  const variants=forms.flatMap(([shape,fields,maxShell=4])=>
   (shape==='staircase'?['add']:['add','cut']).map(mode=>
    variant(shape,mode,fields,mode==='add'&&shape!=='staircase'?maxShell:null)));
+ for(const [shape,fields,shell] of hollow)variants.push(variant(shape,'add',fields,null,shell));
  // Every beam is thick in all three axes even when both endpoints appear
  // legal. Request maxima are safe *outer* caps; the selected design can be
  // smaller and repeats can still change extents. B143 checks both exactly.
@@ -112,6 +170,7 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
   for(const mode of ['add','cut'])variants.push(variant('beam',mode,
    {start:endpoints,end:endpoints,thickness:values(thickness)}));
  }
+ const {compactVariants,definitions}=compactAlternatives(variants,repeatWithin(caps));
  // Compiler remains authoritative on coordinate arithmetic, repeat offsets,
  // thickness margins, occupied cells and work budgets. These constraints only
  // shape the model output; do not use them for source acceptance or repair.
@@ -120,8 +179,8 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
    title:text(1,100),brief:text(1,500),
    bounds:object({width:integer(fixedBounds?width:8,width),height:integer(fixedBounds?height:8,height),
      depth:integer(fixedBounds?depth:8,depth)}),
-   elements:array({anyOf:variants},1,160),designOnly:values(true)
-  }),explanation:text(3,800),assumptions:array(text(0,250),0,12)}),$defs:{repeat:repeatWithin(caps)}};
+   elements:array({anyOf:compactVariants},1,160),designOnly:values(true)
+  }),explanation:text(3,800),assumptions:array(text(0,250),0,12)}),$defs:definitions};
 }
 
 /**

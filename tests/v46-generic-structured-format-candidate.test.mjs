@@ -6,6 +6,24 @@ import {genericB143ResponseSchema,prepareGenericStructuredFormatCandidate} from 
 
 const options={model:'qwen3:14b',prompt:'Design a lakeside observation centre.',boundsLimit:{width:40,height:24,depth:40},maxOutputTokens:4096};
 const digest=body=>createHash('sha256').update(body).digest('hex');
+// Inspect effective rules without coupling shape assertions to factoring.
+function expandedSchema(schema){
+ const expand=node=>{
+  if(Array.isArray(node))return node.map(expand);
+  if(node&&typeof node==='object'){
+   if(node.$ref){
+    assert.match(node.$ref,/^#\/\$defs\/[a-z0-9]+$/);
+    const target=schema.$defs[node.$ref.slice('#/$defs/'.length)];
+    assert.ok(target,node.$ref);
+    return expand(target);
+   }
+   return Object.fromEntries(Object.entries(node).filter(([key])=>key!=='$defs')
+    .map(([key,value])=>[key,expand(value)]));
+  }
+  return node;
+ };
+ return expand(schema);
+}
 test('offline constrained form binds new bytes while the operational request remains unchanged',async()=>{
  let original;
  const base=await prepareGenericReviewRequest(options,{onWireBody:b=>{original=b;}});
@@ -34,11 +52,12 @@ test('structured candidate SHA cannot pass the current owner and makes zero tran
  assert.equal(called,0);
 });
 test('shape, material and beam thickness rules reflect declared request limits',()=>{
- const schema=genericB143ResponseSchema(options.boundsLimit);
+ const schema=expandedSchema(genericB143ResponseSchema(options.boundsLimit));
  const branches=schema.properties.design.properties.elements.items.anyOf;
  const stairs=branches.filter(v=>v.properties.shape.enum[0]==='staircase');
  assert.equal(stairs.length,12);
- assert.equal(branches.filter(v=>!['torus','staircase'].includes(v.properties.shape.enum[0])).length,16);
+ const solidBranches=branches.filter(v=>!v.required.includes('shell'));
+ assert.equal(solidBranches.filter(v=>!['torus','staircase'].includes(v.properties.shape.enum[0])).length,16);
  const depth3=stairs.find(v=>v.properties.axis.enum[0]==='z'&&
   v.properties.direction.enum[0]===1&&v.properties.treadDepth.enum[0]===3);
  assert.equal(depth3?.properties.origin.prefixItems[2].maximum,34);
@@ -49,7 +68,7 @@ test('shape, material and beam thickness rules reflect declared request limits',
   assert.equal(v.required.includes('material'),v.properties.mode.enum[0]==='add');
   if(v.properties.mode.enum[0]==='cut')assert(!Object.hasOwn(v.properties,'material'));
  }
- const selectedAxes=shape=>branches.filter(v=>v.properties.shape.enum[0]===shape&&
+ const selectedAxes=shape=>solidBranches.filter(v=>v.properties.shape.enum[0]===shape&&
   v.properties.mode.enum[0]==='add').flatMap(v=>v.properties.axis.enum);
  assert.deepEqual([...new Set(selectedAxes('staircase'))],['x','z']);
  assert.deepEqual(selectedAxes('cylinder'),['x','y','z']);
@@ -59,8 +78,27 @@ test('shape, material and beam thickness rules reflect declared request limits',
  assert.deepEqual(wide?.properties.start.prefixItems.map(v=>[v.minimum,v.maximum]),[[2,37],[2,21],[2,37]]);
 });
 
+test('positive shells require sufficient dimensions and cannot be omitted from a hollow branch',()=>{
+ const cap={width:8,height:9,depth:11};
+ const forms=expandedSchema(genericB143ResponseSchema(cap)).properties.design.properties.elements.items.anyOf;
+ const shells=shape=>forms.filter(v=>v.properties.shape.enum[0]===shape&&v.required.includes('shell'));
+ assert.deepEqual(shells('box').map(v=>v.properties.shell.enum[0]),[1,2,3]);
+ assert.deepEqual(shells('ellipsoid').map(v=>v.properties.shell.enum[0]),[1,2]);
+ assert.deepEqual(shells('cylinder').filter(v=>v.properties.axis.enum[0]==='x')
+  .map(v=>v.properties.shell.enum[0]),[1,2,3]);
+ assert.deepEqual(shells('cylinder').filter(v=>v.properties.axis.enum[0]==='z')
+  .map(v=>v.properties.shell.enum[0]),[1,2]);
+ for(const shape of ['box','ellipsoid','cylinder'])for(const branch of shells(shape)){
+  const p=branch.properties,s=p.shell.enum[0];
+  assert.deepEqual(p.mode.enum,['add']);
+  if(shape==='box')assert.ok(p.size.prefixItems.every(v=>v.minimum===2*s+1));
+  if(shape==='ellipsoid')assert.ok(p.radii.prefixItems.every(v=>v.minimum===s+1));
+  if(shape==='cylinder')assert.equal(p.radius.minimum,s+1);
+ }
+});
+
 test('minimum and asymmetric envelopes retain only possible axis variants',()=>{
- const forms=cap=>genericB143ResponseSchema(cap).properties.design.properties.elements.items.anyOf;
+ const forms=cap=>expandedSchema(genericB143ResponseSchema(cap)).properties.design.properties.elements.items.anyOf;
  const torusAxes=cap=>forms(cap).filter(v=>v.properties.shape.enum[0]==='torus'&&v.properties.mode.enum[0]==='add')
   .flatMap(v=>v.properties.axis.enum);
  assert.deepEqual(torusAxes({width:8,height:8,depth:8}),[]);
@@ -77,7 +115,7 @@ test('minimum and asymmetric envelopes retain only possible axis variants',()=>{
 
 
 test('torus wire variants couple major radius, center margin and optional shell to tube radius',()=>{
- const forms=(cap,axis,mode)=>genericB143ResponseSchema(cap).properties.design.properties.elements.items.anyOf
+ const forms=(cap,axis,mode)=>expandedSchema(genericB143ResponseSchema(cap)).properties.design.properties.elements.items.anyOf
   .filter(v=>v.properties.shape.enum[0]==='torus'&&v.properties.axis.enum[0]===axis&&v.properties.mode.enum[0]===mode);
  // Along X there are only 9 cells for the tube; Y and Z cap its sweep independently.
  const cap={width:9,height:19,depth:21};
@@ -104,7 +142,7 @@ test('scope-aware wire grammar locks reviewed identity and envelope without chan
  const reference=await prepareGenericReviewRequest(opts,{onWireBody:x=>{live=x}});
  const draft=await prepareGenericStructuredFormatCandidate(opts);
  const body=JSON.parse(draft.body);
- const schema=body.response_format.json_schema.schema.properties.design.properties;
+ const schema=expandedSchema(body.response_format.json_schema.schema).properties.design.properties;
  assert.deepEqual(schema.id.enum,['old-building']);
  assert.deepEqual(schema.bounds.properties,{
   width:{type:'integer',minimum:12,maximum:12},height:{type:'integer',minimum:10,maximum:10},
