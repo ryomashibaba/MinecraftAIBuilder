@@ -661,6 +661,46 @@ test('generic wire distinguishes the named bounds object from XYZ coordinate vec
  assert.match(system,/"origin":\[1,2,3\],"size":\[5,6,7\]/);
 });
 
+test('wire shape examples compile and the two known raw format mistakes are not repaired',async()=>{
+ const {prepareGenericReviewRequest,generateGenericReview,replayGenericReviewResponse}=await import('../source/ai/v46-generic-review.mjs');
+ const options={prompt,model:'test-local',boundsLimit:{width:32,height:16,depth:32}};
+ let body;
+ await prepareGenericReviewRequest(options,{onWireBody:value=>{body=value}});
+ const requestBody=JSON.parse(body);
+ assert.equal(requestBody.response_format.type,'json_object');
+ const system=requestBody.messages[0].content;
+ const element=label=>JSON.parse(system.split('\n').find(line=>line.startsWith(label)).slice(label.length));
+ const opening=element('Cut syntax: ');
+ const stairs=element('Staircase syntax: ');
+ assert.equal(Object.hasOwn(opening,'material'),false);
+ assert.equal(Object.hasOwn(opening,'shell'),false);
+ assert.equal(stairs.mode,'add');
+ assert.equal(stairs.axis,'x');
+ assert.match(system,/coordinates\):/);
+ assert.match(system,/Never set a staircase axis to y/);
+ const original={...design,elements:[
+  {id:'wall',shape:'box',mode:'add',material:'stone',origin:[2,0,2],size:[6,5,1]},
+  opening,stairs
+ ]};
+ const wrapped=design=>JSON.stringify({design,explanation:'Wire examples tested against B143.',assumptions:[]});
+ const raw=wrapped(original);
+ const result=replayGenericReviewResponse(raw,{finishReason:'stop',boundsLimit:options.boundsLimit});
+ assert.equal(result.scene.stats.voxels,36);
+ assert.equal(result.scene.worldContacts,0);
+ for(const [index,key,bad,err] of [[1,'material','wood',/B143_MATERIAL/],[2,'axis','y',/B143_STAIRCASE_FIELDS/]]){
+  const broken=structuredClone(original);
+  broken.elements[index][key]=bad;
+  const response=wrapped(broken);
+  let attempts=0;
+  await assert.rejects(generateGenericReview({...options,fetcher:async(url,wire)=>{
+   attempts++;
+   assert.equal(wire.body,body);
+   return {ok:true,json:async()=>({choices:[{finish_reason:'stop',message:{content:response}}]})};
+  }}),err);
+  assert.equal(attempts,1);
+ }
+});
+
 test('generic offline replay verifies review geometry and exact response bytes without a dispatch',async()=>{
  const {generateGenericReview,replayGenericReviewResponse}=await import('../source/ai/v46-generic-review.mjs');
  const raw=JSON.stringify({design,explanation:'Test geometry.',assumptions:[]},null,2)+'\n';
