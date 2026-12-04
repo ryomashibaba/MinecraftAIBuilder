@@ -7,7 +7,6 @@ const integer=(minimum,maximum)=>({type:'integer',minimum,maximum});
 const values=(...valid)=>({enum:valid});
 const text=(minLength,maxLength,pattern)=>({type:'string',minLength,maxLength,...(pattern?{pattern}:{})});
 const array=(items,minItems,maxItems)=>({type:'array',items,minItems,maxItems});
-const xyz=(min,max)=>array(integer(min,max),3,3);
 const tuple=items=>({type:'array',prefixItems:items,minItems:3,maxItems:3});
 const point=(caps,margin)=>tuple(caps.map((n,i)=>{
  const [before,after]=margin(i);
@@ -16,8 +15,31 @@ const point=(caps,margin)=>tuple(caps.map((n,i)=>{
 const object=(properties,optional=[])=>({type:'object',properties,
  required:Object.keys(properties).filter(key=>!optional.includes(key)),additionalProperties:false});
 
-// Flat discriminated variants intentionally avoid conditional subschemas and
-// references. This does not establish which keywords Ollama's grammar honors.
+// Repetitions are translations, so even a one-cell element needs the last
+// origin to be at most cap-1 cells from the first. Group adjacent counts
+// with identical limits, and require the first nonzero offset on one axis.
+// This is a necessary bound only; B143 still checks the full shape/position.
+function repeatWithin(caps){
+ const groups=new Map();
+ for(let count=2;count<=32;count++){
+  const limits=caps.map(n=>Math.floor((n-1)/(count-1)));
+  if(!limits.some(Boolean))break;
+  const key=limits.join(',');
+  if(groups.has(key))groups.get(key).last=count;
+  else groups.set(key,{limits,first:count,last:count});
+ }
+ return {anyOf:[...groups.values()].map(({limits,first,last})=>{
+  const directions=limits.flatMap((limit,axis)=>limit===0?[]:[tuple(
+   limits.map((n,i)=>i<axis||n===0?values(0):i===axis
+    ?{anyOf:[integer(-n,-1),integer(1,n)]}:integer(-n,n))
+  )]);
+  return object({count:first===last?values(first):integer(first,last),
+    offset:directions.length===1?directions[0]:{anyOf:directions}});
+ })};
+}
+
+// Flat discriminated variants avoid conditional subschemas; one local repeat
+// reference lets the verified grammar converter share the repeat rules.
 export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBounds=null}={}){
  const requested=effectiveB143Bounds(boundsLimit);
  if(revisionId!==null&&(typeof revisionId!=='string'||!/^[a-z][a-z0-9-]{2,47}$/.test(revisionId)))
@@ -60,7 +82,7 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
   }
  }
  const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
- const repeat=object({count:integer(2,32),offset:xyz(-128,128)});
+ const repeat={$ref:'#/$defs/repeat'};
  const material=values(...MATERIALS);
  const variant=(shape,mode,fields,hasShell=false)=>object({
    id,shape:values(shape),mode:values(mode),...(mode==='add'?{material}:{}),...fields,
@@ -79,13 +101,13 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
  // Compiler remains authoritative on coordinate arithmetic, repeat offsets,
  // thickness margins, occupied cells and work budgets. These constraints only
  // shape the model output; do not use them for source acceptance or repair.
- return object({design:object({
+ return {...object({design:object({
    schema:values(SCHEMA),id:revisionId===null?text(3,48,'^[a-z][a-z0-9-]{2,47}$'):values(revisionId),
    title:text(1,100),brief:text(1,500),
    bounds:object({width:integer(fixedBounds?width:8,width),height:integer(fixedBounds?height:8,height),
      depth:integer(fixedBounds?depth:8,depth)}),
    elements:array({anyOf:variants},1,160),designOnly:values(true)
-  }),explanation:text(3,800),assumptions:array(text(0,250),0,12)});
+  }),explanation:text(3,800),assumptions:array(text(0,250),0,12)}),$defs:{repeat:repeatWithin(caps)}};
 }
 
 /**

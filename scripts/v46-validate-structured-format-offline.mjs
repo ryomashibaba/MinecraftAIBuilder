@@ -85,6 +85,22 @@ const allVariants=compiledVariants.map(({shape,mode,fields},i)=>{
  assert(compileDesign(fixture.design).stats.voxels>0,shape+':'+mode);
  return [shape+':'+mode+':'+i,fixture,true];
 });
+const repeatCases=[
+ ['repeatZero',[0,0,0],2,false, [3,2,3]],
+ ['repeatXTooFar',[40,0,0],2,false,[0,2,3]],
+ ['repeatZNegativeTooFar',[0,0,-40],2,false,[1,2,39]],
+ ['repeatCountTimesOffset',[0,6,0],5,false,[1,0,3]],
+ ['repeatYTripleAtEdge',[0,11,0],3,true,[1,0,3]],
+ ['repeatNegativeXAndZ',[-13,0,-13],4,true,[39,2,39]],
+ ['repeatMaxCount',[1,0,0],32,true,[0,2,3]],
+].map(([name,offset,count,expected,origin],i)=>{
+ const fixture=clone(source);
+ fixture.design.elements.push({id:'repeat'+i,shape:'box',mode:'add',material:'glass',
+  origin,size:[1,1,1],repeat:{count,offset}});
+ if(expected)assert(compileDesign(fixture.design).stats.voxels>0,name);
+ else assert.throws(()=>compileDesign(fixture.design),/B143_(REPEAT_FIELDS|OUTSIDE_LOCAL_BOUNDS)/,name);
+ return [name,fixture,expected];
+});
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mab-b143-grammar-'));
 const grammarFile=path.join(directory,'format.gbnf');
 const fixtureFile=path.join(directory,'fixture.json');
@@ -101,7 +117,7 @@ try {
  const checks=[
    ['legal',source,true],['cutMaterial',cutMaterial,false],['stairY',stairY,false],
    ['requestedHeight',high,false],['groundBeamBoundary',beam,false],['dynamicBeamBoundary',smaller,true],
-   ...allVariants,...impossible
+   ...allVariants,...impossible,...repeatCases
  ];
  const accepts=([name,fixture,expected])=>{
   fs.writeFileSync(fixtureFile,JSON.stringify(fixture));
@@ -112,6 +128,22 @@ try {
    /^Input string is invalid according to the grammar\./m,name);
  };
  checks.forEach(accepts);
+ // A minimum 8-cell envelope can still fit 8 translated copies of one
+ // cell, but permits no nonzero placement when nine copies are requested.
+ const minEnvelope={width:8,height:8,depth:8};
+ const minRepeat=clone(source);
+ minRepeat.design.bounds=minEnvelope;
+ minRepeat.design.elements=[{
+  id:'repeatprobe',shape:'box',mode:'add',material:'wood',origin:[0,0,0],
+  size:[1,1,1],repeat:{count:8,offset:[0,0,1]}
+ }];
+ const tooMany=clone(minRepeat);
+ tooMany.design.elements[0].repeat.count=9;
+ assert.equal(compileDesign(minRepeat.design).stats.voxels,8);
+ assert.throws(()=>compileDesign(tooMany.design),/B143_OUTSIDE_LOCAL_BOUNDS/);
+ await makeGrammar(minEnvelope);
+ accepts(['minimum-legal-repeat',minRepeat,true]);
+ accepts(['minimum-impossible-repeat-count',tooMany,false]);
  // With the minimum envelope no torus fits. Increasing the two transverse
  // dimensions by one enables a minimum ring on exactly one axis.
  const minimalFixtures=[];
@@ -170,7 +202,7 @@ try {
  console.log(JSON.stringify({grammarBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
-  fixedCompilerRejectedBoundaryBeam:true,
+  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,
   scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);
