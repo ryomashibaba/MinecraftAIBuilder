@@ -66,7 +66,10 @@ function scopedEditContext(previousDesign,editBox,boundsLimit){
  if(!previousDesign||!validEditBox(editBox))throw Error('V46_GENERIC_REPLAY_EDIT_BOX');
  const snapshot=structuredClone(previousDesign);
  const previous=compileDesign(snapshot);
- const box={min:[...editBox.min],max:[...editBox.max]};
+ // JSON and the owned request SHA represent both signed zeros as 0.
+ // Keep the same canonical integers in memory and in the persisted report.
+ const canonicalPoint=p=>p.map(value=>value===0?0:value);
+ const box={min:canonicalPoint(editBox.min),max:canonicalPoint(editBox.max)};
  const cap=effectiveB143Bounds(boundsLimit);
  if(orderedAxes.some((key,i)=>box.max[i]>=snapshot.bounds[key]||snapshot.bounds[key]>cap[key]))
   throw Error('V46_GENERIC_REPLAY_EDIT_BOX');
