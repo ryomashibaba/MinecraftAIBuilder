@@ -38,7 +38,7 @@ test('shape, material and beam thickness rules reflect declared request limits',
  const branches=schema.properties.design.properties.elements.items.anyOf;
  const stairs=branches.filter(v=>v.properties.shape.enum[0]==='staircase');
  assert.equal(stairs.length,12);
- assert.equal(branches.length-stairs.length,22);
+ assert.equal(branches.filter(v=>!['torus','staircase'].includes(v.properties.shape.enum[0])).length,16);
  const depth3=stairs.find(v=>v.properties.axis.enum[0]==='z'&&
   v.properties.direction.enum[0]===1&&v.properties.treadDepth.enum[0]===3);
  assert.equal(depth3?.properties.origin.prefixItems[2].maximum,34);
@@ -73,6 +73,22 @@ test('minimum and asymmetric envelopes retain only possible axis variants',()=>{
     assert.ok(coordinate.minimum<=coordinate.maximum);
   }
  }
+});
+
+
+test('torus wire variants couple major radius, center margin and optional shell to tube radius',()=>{
+ const forms=(cap,axis,mode)=>genericB143ResponseSchema(cap).properties.design.properties.elements.items.anyOf
+  .filter(v=>v.properties.shape.enum[0]==='torus'&&v.properties.axis.enum[0]===axis&&v.properties.mode.enum[0]===mode);
+ // Along X there are only 9 cells for the tube; Y and Z cap its sweep independently.
+ const cap={width:9,height:19,depth:21};
+ const add=forms(cap,'x','add');
+ assert.deepEqual(add.map(v=>v.properties.tubeRadius.enum[0]),[1,2,3]);
+ const t3=add[2].properties;
+ assert.deepEqual(t3.majorRadius,{type:'integer',minimum:5,maximum:6});
+ assert.deepEqual(t3.center.prefixItems.map(({minimum,maximum})=>[minimum,maximum]),[[3,5],[8,10],[8,12]]);
+ assert.equal(t3.shell.maximum,2);
+ assert.equal(add[0].properties.shell.maximum,0);
+ assert.ok(forms(cap,'x','cut').every(v=>!Object.hasOwn(v.properties,'shell')));
 });
 
 const originalDesign={

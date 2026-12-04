@@ -66,11 +66,18 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
    radius:integer(1,Math.floor((transverse-1)/2)),length:integer(1,caps[along])
   }]);
   const radialSpan=Math.floor((transverse-1)/2);
-  if(radialSpan>=4)forms.push(['torus',{
-   center:point(caps,i=>i===along?[1,1]:[4,4]),axis:values(axis),
-   majorRadius:integer(3,Math.min(45,radialSpan-1)),
-   tubeRadius:integer(1,Math.min(9,Math.floor((radialSpan-2)/2),Math.floor((caps[along]-1)/2)))
-  }]);
+  // A torus must leave a hole and have space for at least its minimum sweep.
+  // Group by tube radius to reject impossible radii/shell combinations
+  // without enumerating a branch for every major radius or center.
+  const maxTube=Math.min(9,Math.floor((radialSpan-2)/2),Math.floor((caps[along]-1)/2));
+  for(let tube=1;tube<=maxTube;tube++){
+   const minMajor=tube+2,maxMajor=Math.min(45,radialSpan-tube);
+   const minSweep=minMajor+tube;
+   forms.push(['torus',{
+    center:point(caps,i=>i===along?[tube,tube]:[minSweep,minSweep]),axis:values(axis),
+    majorRadius:integer(minMajor,maxMajor),tubeRadius:values(tube)
+   },Math.min(4,tube-1)]);
+  }
   if(along!==1){
    const across=along===0?2:0;
    // Two is the minimum step count. Tie each tread depth to its
@@ -91,12 +98,12 @@ export function genericB143ResponseSchema(boundsLimit,{revisionId=null,fixedBoun
  const id=text(1,40,'^[a-zA-Z][a-zA-Z0-9_-]{0,39}$');
  const repeat={$ref:'#/$defs/repeat'};
  const material=values(...MATERIALS);
- const variant=(shape,mode,fields,hasShell=false)=>object({
+ const variant=(shape,mode,fields,maxShell=null)=>object({
    id,shape:values(shape),mode:values(mode),...(mode==='add'?{material}:{}),...fields,
-   ...(hasShell?{shell:integer(0,4)}:{}),repeat},['shell','repeat']);
- const variants=forms.flatMap(([shape,fields])=>
+   ...(maxShell===null?{}:{shell:integer(0,maxShell)}),repeat},['shell','repeat']);
+ const variants=forms.flatMap(([shape,fields,maxShell=4])=>
   (shape==='staircase'?['add']:['add','cut']).map(mode=>
-   variant(shape,mode,fields,mode==='add'&&shape!=='staircase')));
+   variant(shape,mode,fields,mode==='add'&&shape!=='staircase'?maxShell:null)));
  // Every beam is thick in all three axes even when both endpoints appear
  // legal. Request maxima are safe *outer* caps; the selected design can be
  // smaller and repeats can still change extents. B143 checks both exactly.

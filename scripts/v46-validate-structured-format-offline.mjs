@@ -101,6 +101,25 @@ const repeatCases=[
  else assert.throws(()=>compileDesign(fixture.design),/B143_(REPEAT_FIELDS|OUTSIDE_LOCAL_BOUNDS)/,name);
  return [name,fixture,expected];
 });
+// Exercise each new torus dependency against the unchanged compiler as
+// well as the actual schema converter and input grammar validator below.
+const torusCases=[
+ ['legal-thick-ring',{center:[8,3,8]},true],
+ ['legal-hollow-ring',{shell:2},true],
+ ['collapsed-hole',{majorRadius:4},false,'TORUS_COORD'],
+ ['transverse-center-below-tube-floor',{center:[7,6,12]},false,'OUTSIDE_LOCAL_BOUNDS'],
+ ['axis-center-below-tube-floor',{center:[12,2,12]},false,'OUTSIDE_LOCAL_BOUNDS'],
+ ['shell-fills-tube',{shell:3},false,'SHELL_TOO_THICK'],
+ ['major-too-large-for-tube',{majorRadius:17,center:[19,6,19]},false,'OUTSIDE_LOCAL_BOUNDS'],
+ ['legal-largest-major-for-tube',{majorRadius:16,center:[19,6,19]},true]
+].map(([name,changes,expected,code])=>{
+ const fixture=clone(source);
+ fixture.design.elements.push({id:'ring',shape:'torus',mode:'add',material:'wood',
+  center:[12,6,12],axis:'y',majorRadius:5,tubeRadius:3,...changes});
+ if(expected)assert(compileDesign(fixture.design).stats.voxels>0,name);
+ else assert.throws(()=>compileDesign(fixture.design),new RegExp('B143_'+code),name);
+ return [name,fixture,expected];
+});
 const directory=fs.mkdtempSync(path.join(os.tmpdir(),'mab-b143-grammar-'));
 const grammarFile=path.join(directory,'format.gbnf');
 const fixtureFile=path.join(directory,'fixture.json');
@@ -117,7 +136,7 @@ try {
  const checks=[
    ['legal',source,true],['cutMaterial',cutMaterial,false],['stairY',stairY,false],
    ['requestedHeight',high,false],['groundBeamBoundary',beam,false],['dynamicBeamBoundary',smaller,true],
-   ...allVariants,...impossible,...repeatCases
+   ...allVariants,...impossible,...repeatCases,...torusCases
  ];
  const accepts=([name,fixture,expected])=>{
   fs.writeFileSync(fixtureFile,JSON.stringify(fixture));
@@ -233,7 +252,7 @@ try {
  console.log(JSON.stringify({grammarBytes,maximumBytes,minimalRingAxesAccepted:minimalFixtures,
   grammarAccepted:['legal','dynamicBeamBoundary'],grammarRejected:['cutMaterial','stairY','requestedHeight','groundBeamBoundary'],
   legalShapeVariantsAccepted:allVariants.length,impossibleEnvelopeRejected:impossible.map(([name])=>name),
-  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,minimumStairChecks:minimumStairChecks.length,
+  fixedCompilerRejectedBoundaryBeam:true,repeatChecks:repeatCases.length+2,minimumStairChecks:minimumStairChecks.length,torusCases:torusCases.length,
   scopedRevision:{keptIdentityAndBounds:true,rejectedOutsideDelta:true},modelPosts:0}));
 }finally{
  for(const file of [grammarFile,fixtureFile])if(fs.existsSync(file))fs.unlinkSync(file);
