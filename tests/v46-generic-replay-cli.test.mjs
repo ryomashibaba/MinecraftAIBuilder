@@ -431,3 +431,52 @@ test('Windows UTF-8 BOM does not lose a scoped raw replay or change byte pins',(
  withInput(Buffer.concat([stamp,Buffer.from(wire('\ufeff'+raw,'stop'))]),
   file=>exercise(args(file),{expectStatus:2,reason:'B198A_MODEL_RESPONSE_NOT_JSON'}));
 });
+
+test('a pinned Japanese scoped replay exports only standalone review SOURCE with exact compiled identity',()=>{
+ const base={...design,title:'入江の見晴台'};
+ const revised={...base,elements:[...base.elements,{id:'cap',shape:'box',mode:'add',
+  material:'glass',origin:[1,1,1],size:[1,1,1]}]};
+ const envelope=wire(response(revised),'stop');
+ withInput(envelope,(file,dir)=>{
+  const original=JSON.stringify(base);
+  const prior=path.join(dir,'original.json'),output=path.join(dir,'未承認案.json');
+  fs.writeFileSync(prior,original);
+  const argv=[...args(file),'--edit-box','1,1,1:1,1,1','--previous-source',prior,
+   '--previous-source-sha256',sha(original),'--envelope-sha256',sha(envelope),'--output-source',output];
+  const result=exercise(argv,{expectStatus:0});
+  assert.equal(result.sourceExported,true);
+  assert.equal(result.revisionDelta.counts.added,1);
+  const exported=fs.readFileSync(output,'utf8');
+  const source=JSON.parse(exported);
+  assert.deepEqual(source,revised);
+  const verified=compileDesign(source);
+  assert.equal(result.sourceSha256,verified.sourceSha256);
+  assert.equal(result.geometrySha256,verified.geometrySha256);
+  assert.deepEqual(fs.readdirSync(dir).sort(),[path.basename(file),path.basename(prior),path.basename(output)].sort());
+  exercise(argv,{expectStatus:2,reason:'REPLAY_OUTPUT_SOURCE_FILE'});
+  assert.equal(fs.readFileSync(output,'utf8'),exported);
+  assert.equal(fs.readFileSync(prior,'utf8'),original);
+ });
+});
+
+test('a raw export cannot bypass required pins, full completion or scoped voxel checks',()=>{
+ for(const [finish,wrongPin,expected,code] of [
+  ['stop',true,'REPLAY_ENVELOPE_SHA256_MISMATCH',2],
+  ['length',false,'V46_GENERIC_REPLAY_NOT_COMPLETE',2],
+  ['stop',false,'V46_GENERIC_REPLAY_OUTSIDE_EDIT_BOX',2],
+ ]){
+  const revised={...design,elements:[{...design.elements[0],material:'wood'}]};
+  const envelope=wire(response(revised),finish);
+  withInput(envelope,(file,dir)=>{
+   const original=JSON.stringify(design);
+   const prior=path.join(dir,'original.json'),output=path.join(dir,'review.json');
+   fs.writeFileSync(prior,original);
+   const argv=[...args(file),'--previous-source',prior,'--edit-box','1,1,1:1,1,1','--output-source',output];
+   const envelopePin=['--envelope-sha256',wrongPin?'1'.repeat(64):sha(envelope)];
+   exercise([...argv,...envelopePin],{expectStatus:64,reason:'REPLAY_USAGE'});
+   exercise([...argv,...envelopePin,'--previous-source-sha256',sha(original)],{expectStatus:code,reason:expected});
+   assert.equal(fs.existsSync(output),false);
+   assert.equal(fs.readdirSync(dir).length,2);
+  });
+ }
+});
