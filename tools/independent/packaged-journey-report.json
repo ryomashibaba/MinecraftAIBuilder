@@ -1,0 +1,36 @@
+{
+  "result": "PASS",
+  "frozen": true,
+  "worldContacts": 0,
+  "worldWrites": 0,
+  "modelPosts": 0,
+  "checks": {
+    "housing": {
+      "wireSha": "024871842366e9f32ca994592bac45fc07cd9e9bebe7b34c03f46793c449be25",
+      "preflight": "HOLD: existing shared lock"
+    },
+    "terrain": {
+      "wireSha": "4c310a3b8115105729d521d433a6af67c6953b80331f6462e0528221e98e8ea3",
+      "preflight": "HOLD: existing shared lock"
+    },
+    "education": {
+      "blocks": 5106,
+      "commands": 112,
+      "gateClosed": true
+    },
+    "revision": {
+      "changedCells": 2,
+      "outsideRejected": true,
+      "saveReopenUndo": true,
+      "mockedExecutionEvidence": true
+    }
+  },
+  "runtime": {
+    "mode": "PACKAGED_ONEDIR",
+    "packagedRuntimeVerified": true,
+    "criticalAssets": 68,
+    "bundleManifestVerified": true,
+    "worldContacts": 0,
+    "worldWrites": 0
+  }
+}

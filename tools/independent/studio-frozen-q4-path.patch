@@ -1,0 +1,12 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -3683,7 +3683,8 @@
+             messagebox.showerror('Qwen4要求準備', str(exc), parent=self)
+             return
+         candidate_root = Path(folder).resolve()
+-        tools = Path(__file__).resolve().parent / 'q4_runtime'
++        tools = ((Path(sys._MEIPASS) / 'app') if getattr(sys,'frozen',False)
++                 else Path(__file__).resolve().parent) / 'q4_runtime'
+         runner = candidate_root / 'graph-massing-2203' / 'qwen4-owned-desktop-replay-once.py'
+         state = self.manager.root
+         initial_head=self.history.head()
