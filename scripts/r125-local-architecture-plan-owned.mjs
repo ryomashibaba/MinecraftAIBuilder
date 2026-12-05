@@ -143,18 +143,31 @@ function removeOwnedTempDir(dir){
 }
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 
-// Only the controller's own pre-service cleanup can certify that no model
+// Only the controller's own pre-POST cleanup can certify that no model
 // could have loaded. An arbitrary exception must never imply safe release.
 export class OwnedStartupFailure extends Error {
- constructor(reason,{ownerLaunchAttempted,monitorStopConfirmed}={}){
+ constructor(reason,{ownerLaunchAttempted,monitorStopConfirmed,ownerJobStopConfirmed,ownerExitConfirmed}={}){
   super(reason);
-  this.preServiceSettlement=ownerLaunchAttempted===false&&monitorStopConfirmed===true
+  this.preServiceSettlement=monitorStopConfirmed===true&&(ownerLaunchAttempted===false||
+    (ownerLaunchAttempted===true&&ownerJobStopConfirmed===true&&ownerExitConfirmed===true))
    ?Object.freeze({unloadedConfirmed:true,ownedServiceStopConfirmed:true,monitorStopConfirmed:true})
    :Object.freeze({});
  }
 }
 export function ownedStartupSettlement(error){
  return error instanceof OwnedStartupFailure?error.preServiceSettlement:{};
+}
+
+// Before STARTED there is no service object to compare. The same spawned
+// supervisor's pipe must supply a session-bound receipt after its Job closes.
+export function matchesOwnedJobStopReceipt(receipt,{nonce,supervisorPid,monitorPid,servicePid}={}){
+ return typeof nonce==='string'&&/^[a-f0-9]{32}$/.test(nonce)&&
+  Number.isSafeInteger(supervisorPid)&&supervisorPid>0&&
+  Number.isSafeInteger(monitorPid)&&monitorPid>0&&
+  receipt?.status==='OWNED_OLLAMA_STOPPED'&&receipt.jobClosed===true&&
+  receipt.nonce===nonce&&receipt.supervisorPid===supervisorPid&&receipt.monitorPid===monitorPid&&
+  receipt.port===PORT&&Number.isSafeInteger(receipt.pid)&&receipt.pid>0&&
+  (servicePid===undefined||receipt.pid===servicePid);
 }
 
 const SAFE_OWNED_STARTUP_REASONS=new Set([
@@ -211,7 +224,7 @@ export async function createWindowsOwnedOllamaController({
  const sampleFile=path.join(dir,'sample.json');
  fs.writeFileSync(sessionFile,JSON.stringify({nonce,headSha:head,
   ownedCalibration:true}),{flag:'wx'});
- let monitor=null,owner=null,lines=null,ownerQueue=[],ownerWaiters=[];
+ let monitor=null,owner=null,lines=null,ownerPipeClosed=null,ownerQueue=[],ownerWaiters=[];
   let service=null,stopped=false,sequence=0,ownerStopAck=false,providerDiagnostics=null,providerStopReason=null;
  let ownerLaunchAttempted=false,monitorSpawnError=false,monitorFaultClass=null,monitorLines=null;
  const monitorDetails=()=>({monitorFaultClass,
@@ -224,11 +237,12 @@ export async function createWindowsOwnedOllamaController({
     monitorFaultClass=monitorFaultClass??safeMonitorFault(sample.faultClass);
   }catch{}
  };
+ const isJobStop=message=>matchesOwnedJobStopReceipt(message,{nonce,supervisorPid:owner?.pid,
+  monitorPid:monitor?.pid,servicePid:service?.servicePid});
  const pushLine=value=>{
   try{
    const message=JSON.parse(value);
-   if(message.status==='OWNED_OLLAMA_STOPPED'&&message.jobClosed===true&&
-      message.pid===service?.servicePid){ownerStopAck=true;
+   if(isJobStop(message)){ownerStopAck=true;
     providerDiagnostics=safeProviderDiagnostics(message.providerDiagnostics);providerStopReason=safeStopReason(message.stopReason);}
   }catch{}
   const waiter=ownerWaiters.shift();
@@ -245,10 +259,9 @@ export async function createWindowsOwnedOllamaController({
  });
  const stop=async reason=>{
   if(stopped)return {stopped:true,ownerStopConfirmed:ownerStopAck,
-   monitorStopConfirmed:monitor===null||hasExited(monitor),
+   monitorStopConfirmed:monitor===null||hasExited(monitor), ownerExitConfirmed:owner!==null&&hasExited(owner),
    reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason,...monitorDetails()};
   stopped=true;
-  let ownerStopConfirmed=ownerStopAck;
   if(owner&&!hasExited(owner)){
    try{
     owner.stdin.write('STOP\n');
@@ -256,9 +269,8 @@ export async function createWindowsOwnedOllamaController({
     while(Date.now()<deadline){
      const line=await nextLine(Math.max(1,deadline-Date.now()));
      let value;try{value=JSON.parse(line);}catch{continue;}
-     if(value.status==='OWNED_OLLAMA_STOPPED'&&
-        value.pid===service?.servicePid&&value.jobClosed===true){
-      ownerStopConfirmed=true;break;
+     if(isJobStop(value)){
+      break;
      }
     }
    }catch{/* Process exit below is the only secondary proof. */}
@@ -280,9 +292,12 @@ export async function createWindowsOwnedOllamaController({
    }
    monitorStopConfirmed=hasExited(monitor);
   }
+  if(owner!==null&&hasExited(owner)&&ownerPipeClosed)
+   await Promise.race([ownerPipeClosed,delay(750)]);
   collectMonitorFault();
   if(monitorStopConfirmed&&(owner===null||hasExited(owner)))try{removeOwnedTempDir(dir);}catch{}
   return {stopped:true,ownerStopConfirmed:ownerStopAck,monitorStopConfirmed,
+   ownerExitConfirmed:owner!==null&&hasExited(owner),
    reason,servicePid:service?.servicePid,providerDiagnostics,providerStopReason,...monitorDetails()};
  };
  try{
@@ -328,6 +343,7 @@ export async function createWindowsOwnedOllamaController({
     ...(providerDiagnosticPath?{env:{...process.env,
      MAB_R125_PROVIDER_DIAGNOSTIC_PATH:path.resolve(providerDiagnosticPath)}}:{})});
   owner.on('error',()=>{/* no verified start; existing bounded handshake fails closed */});
+  ownerPipeClosed=new Promise(resolve=>owner.once('close',resolve));
   lines=createInterface({input:owner.stdout,crlfDelay:Infinity});
   lines.on('line',pushLine);
   const first=parseOwnedOllamaStartupLine(await nextLine(15000));
@@ -393,7 +409,8 @@ export async function createWindowsOwnedOllamaController({
   let settlement=null;
   try{settlement=await stop('START_FAILED');}catch{}
   throw new OwnedStartupFailure(String(error?.message??'OWNED_START_FAILED').slice(0,160),{
-   ownerLaunchAttempted,monitorStopConfirmed:settlement?.monitorStopConfirmed===true});
+   ownerLaunchAttempted,monitorStopConfirmed:settlement?.monitorStopConfirmed===true,
+   ownerJobStopConfirmed:settlement?.ownerStopConfirmed===true,ownerExitConfirmed:settlement?.ownerExitConfirmed===true});
  }
 }
 

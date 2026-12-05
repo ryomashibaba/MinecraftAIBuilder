@@ -585,6 +585,8 @@ def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
             diagnostics.persist()
             print(json.dumps({'status': 'OWNED_OLLAMA_STOPPED', 'pid': pid,
                               'port': 11435, 'jobClosed': True,
+                              'nonce': nonce, 'supervisorPid': os.getpid(),
+                              'monitorPid': monitor_pid,
                               'stopReason': stop_reason,
                               'providerDiagnostics': diagnostics.summary()}), flush=True)
 
