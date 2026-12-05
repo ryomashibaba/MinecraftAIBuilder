@@ -1,0 +1,54 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -715,6 +715,9 @@
+             text='新しい作品を準備（XYZ指定）', command=self.prepare_generic_design,
+             style='Primary.TButton')
+         self.generic_prepare_btn.pack(fill='x', pady=(0, 3))
++        self.q4_prepare_btn = ttk.Button(self._creation_actions,
++            text='Qwen4建築要求の準備（試作・実行なし）', command=self.prepare_q4_building)
++        self.q4_prepare_btn.pack(fill='x', pady=(0, 3))
+         self.generic_execute_btn = ttk.Button(self._creation_actions,
+             text='準備済み要求を承認して1回実行',
+             command=self.execute_approved_generic, state='disabled',
+@@ -1807,6 +1810,9 @@
+                   '修正案を取り消す' if can_undo_revision else '前に戻す'))
+         if hasattr(self, 'generic_prepare_btn'):
+             self.generic_prepare_btn.configure(state='normal' if ready and self.manager.active_path and self.manager.active_sha == V11_ENGINE_SHA else 'disabled')
++        if hasattr(self, 'q4_prepare_btn'):
++            self.q4_prepare_btn.configure(state='normal' if ready and self.manager.active_path
++                and self.manager.active_sha == V11_ENGINE_SHA else 'disabled')
+         if hasattr(self, 'generic_execute_btn'):
+             prepared = getattr(self, '_generic_prepared_request', None)
+             is_draft_revision = bool(prepared and prepared.get('studioDraftRevision'))
+@@ -3487,6 +3493,31 @@
+                     '）。要素を変えず固定B143で再検証済み。')
+             return candidate, scene, note
+ 
++    def prepare_q4_building(self):
++        if self.busy or self.pending_revision is not None or self.manager.active_sha != V11_ENGINE_SHA:
++            return
++        from .q4_building_prepare import prepare, save
++        from .core import ENGINE_FILE
++        prompt = self.prompt.get('1.0', 'end').strip()
++        text = simpledialog.askstring('Qwen4建築のXYZ上限',
++            '建築試作のみ。X,Y,Z: 最大32,20,32。推論は実行しません。',
++            initialvalue='32,20,32', parent=self)
++        if text is None:
++            return
++        folder = filedialog.askdirectory(title='Qwen4候補の比較フォルダを選択', parent=self)
++        if not folder:
++            return
++        try:
++            xyz = tuple(int(v.strip()) for v in text.split(','))
++            payload = prepare(Path(folder), self.manager.active_path / ENGINE_FILE, prompt, xyz)
++            path, sha = save(payload, self.manager.root / 'q4-preparations')
++        except (ValueError, OSError, KeyError, TypeError) as exc:
++            messagebox.showerror('Qwen4要求準備', str(exc), parent=self)
++            return
++        self.status.set('Qwen4建築要求を準備しました。未実行・未承認。')
++        messagebox.showinfo('Qwen4要求準備（実行不可）',
++            f'準備データSHA: {sha}\n{path}\n実行用SHAではありません。真正推論には別途実行経路の検証と個別承認が必要です。', parent=self)
++
+     def prepare_generic_design(self, *, revision=False, draft=False):
+         if self.busy or (self.pending_revision is not None and not draft):
+             return
