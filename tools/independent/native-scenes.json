@@ -1,0 +1,53 @@
+[
+  {
+    "name": "library",
+    "voxels": 5106,
+    "geometrySha256": "3e514fb6ba1808e5a01736d3bd9c88adf9165f477f6d0ee783fc271bde0f3fa7",
+    "initialMs": 245.8,
+    "framebuffer": [
+      780,
+      600
+    ],
+    "distinctViews": 4,
+    "cutCells": 3426,
+    "restored": true,
+    "renderer": [
+      "OpenGL vendor string:  ATI Technologies Inc.",
+      "OpenGL renderer string:  AMD Radeon(TM) 890M Graphics"
+    ]
+  },
+  {
+    "name": "valley",
+    "voxels": 6247,
+    "geometrySha256": "20e7cb56931fedf75bef192134816b009a90f33f77199ff9f1265a2f870adfbc",
+    "initialMs": 29.1,
+    "framebuffer": [
+      780,
+      600
+    ],
+    "distinctViews": 4,
+    "cutCells": 4345,
+    "restored": true,
+    "renderer": [
+      "OpenGL vendor string:  ATI Technologies Inc.",
+      "OpenGL renderer string:  AMD Radeon(TM) 890M Graphics"
+    ]
+  },
+  {
+    "name": "courtyard",
+    "voxels": 3185,
+    "geometrySha256": "9129b03c518412934b3a815209d92fde03bcceec80c6cedc4e57ef32cfe7f789",
+    "initialMs": 22.2,
+    "framebuffer": [
+      780,
+      600
+    ],
+    "distinctViews": 4,
+    "cutCells": 2603,
+    "restored": true,
+    "renderer": [
+      "OpenGL vendor string:  ATI Technologies Inc.",
+      "OpenGL renderer string:  AMD Radeon(TM) 890M Graphics"
+    ]
+  }
+]

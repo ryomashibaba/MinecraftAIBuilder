@@ -1,0 +1,141 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -2126,7 +2126,7 @@
+         design=candidate['design'] if candidate else self.design
+         scene=candidate['scene'] if candidate else self.scene
+         if not design or not scene:return
+-        from .education_plan import inspect_plan
++        from app.education_plan import inspect_plan
+         engine=self.manager.active_path
+         relative=self.use_player_position.get()
+         try:
+@@ -3567,8 +3567,8 @@
+         if (self.manager.active_path != engine or self.manager.active_sha != V11_ENGINE_SHA
+                 or self.prompt.get('1.0','end').strip()!=prompt):
+             return
+-        from .q4_completed import RECEIPT, load_completed
+-        from .core import ENGINE_FILE
++        from app.q4_completed import RECEIPT, load_completed
++        from app.core import ENGINE_FILE
+         if not (job/RECEIPT).is_file():return
+         head=self.history.head()
+         if ((head['revisionId'] if head else None)!=head_id or
+@@ -3620,7 +3620,7 @@
+                     or (head['revisionId'] if head else None)!=head_id
+                     or (head.get('snapshotSha256') if head else None)!=head_sha):
+                 raise StudioError('Qwen4 result context changed; proposal not adopted')
+-            from .q4_completed import sha,read
++            from app.q4_completed import sha,read
+             if sha(read(job/RECEIPT))!=receipt_sha or not confirm_exported_source_snapshot(str(source),snapshot):
+                 raise StudioError('Qwen4 receipt or SOURCE changed during import')
+             if rev is None:
+@@ -3652,8 +3652,8 @@
+         if revision and (candidate is None or candidate.get('kind')!='new' or candidate.get('provider')!='V11_EXTERNAL_SOURCE'):
+             return
+         Q4_REVIEWED_RUNNER_PIN = '6d9ca8e424704eb3a33e3c26a7cdd19d91d465866c3a645c8bde0fe1147ee75b'
+-        from .q4_building_prepare import prepare, save, revision_context
+-        from .core import ENGINE_FILE
++        from app.q4_building_prepare import prepare, save, revision_context
++        from app.core import ENGINE_FILE
+         import hashlib, json, subprocess, sys, uuid
+         prompt = self.prompt.get('1.0', 'end').strip()
+         engine = self.manager.active_path
+@@ -3700,13 +3700,13 @@
+             jobs = state / 'q4-jobs'
+             jobs.mkdir(exist_ok=True)
+             job = jobs / uuid.uuid4().hex
+-            result = subprocess.run([sys.executable, '-B', str(tools/'q4_studio_one_shot.py'),
+-                '--preparation', str(path), '--preparation-sha', prep_sha,
+-                '--root', str(candidate_root), '--engine', str(engine/ENGINE_FILE),
+-                '--runner', str(runner), '--converter', str(tools/'bounded_facade_to_source.mjs'),
+-                '--job', str(job), '--freeze'], capture_output=True, timeout=90,
+-                encoding='utf-8', errors='replace', check=True, creationflags=0x08000000)
+-            receipt = json.loads(result.stdout)
++            # A frozen EXE is not a Python interpreter. Reuse the same
++            # no-inference freeze function in the existing background worker.
++            from argparse import Namespace
++            from app.q4_runtime.q4_studio_one_shot import freeze_request
++            receipt = freeze_request(Namespace(preparation=path,preparation_sha=prep_sha,
++                root=candidate_root,engine=engine/ENGINE_FILE,runner=runner,
++                converter=tools/'bounded_facade_to_source.mjs',job=job))
+             actual = hashlib.sha256((job/'request.json').read_bytes()).hexdigest()
+             if receipt.get('requestSha256') != actual or receipt.get('executionAuthorized') is not False or receipt.get('modelPosts') != 0:
+                 raise StudioError('要求固定の結果が一致しません')
+--- a/app/q4_runtime/bind_q4_runtime.py
++++ b/app/q4_runtime/bind_q4_runtime.py
+@@ -5,7 +5,7 @@
+ 
+ sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+ sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+-from q4_building_prepare import candidate_files, schema_path, prompt_path, build_messages
++from app.q4_building_prepare import candidate_files, schema_path, prompt_path, build_messages
+ 
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+ def need(ok,msg):
+--- a/app/q4_runtime/q4_studio_one_shot.py
++++ b/app/q4_runtime/q4_studio_one_shot.py
+@@ -4,9 +4,9 @@
+ """
+ from pathlib import Path
+ import argparse, json, os, re, sys, subprocess, io, contextlib
+-sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+-from q4_completed import validate_review, runner_evidence, RECEIPT
+-from bind_q4_runtime import need, sha, canonical, read, validate_preparation, bind, preflight
++sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
++from app.q4_completed import validate_review, runner_evidence, RECEIPT
++from app.q4_runtime.bind_q4_runtime import need, sha, canonical, read, validate_preparation, bind, preflight
+ 
+ def write_new(p,data):
+     with p.open("xb") as f:f.write(data)
+@@ -82,6 +82,15 @@
+     need(not (a.job/RECEIPT).exists(),"RESULT_ALREADY_PUBLISHED")
+     tmp.rename(a.job/RECEIPT)
+ 
++def freeze_request(a):
++    # Shared data-only operation. No execution mode or approval is accepted here.
++    spec,wire,runner=materialize(a)
++    a.job.mkdir(exist_ok=False)
++    data=canonical(spec)
++    write_new(a.job/"request.json",data)
++    write_new(a.job/"wire.json",wire)
++    return {"requestSha256":sha(data),"wireSha256":sha(wire),"preflight":preflight(runner),"executionAuthorized":False,"modelPosts":0}
++
+ def main():
+     p=argparse.ArgumentParser(description=__doc__)
+     for n in ("preparation","root","engine","runner","converter","job"):p.add_argument("--"+n,type=Path,required=True)
+@@ -94,12 +103,7 @@
+     p.add_argument("--response-sha")
+     a=p.parse_args()
+     if a.freeze:
+-        spec,wire,runner=materialize(a)
+-        a.job.mkdir(exist_ok=False)
+-        data=canonical(spec)
+-        write_new(a.job/"request.json",data)
+-        write_new(a.job/"wire.json",wire)
+-        print(json.dumps({"requestSha256":sha(data),"wireSha256":sha(wire),"preflight":preflight(runner),"executionAuthorized":False,"modelPosts":0}),flush=True)
++        print(json.dumps(freeze_request(a)),flush=True)
+     elif a.check:
+         spec,wire,runner=verify_frozen(a,a.check)
+         print(json.dumps({"requestSha256":a.check,"preflight":preflight(runner),"executionAuthorized":False,"modelPosts":0}),flush=True)
+--- a/app/release_audit.py
++++ b/app/release_audit.py
+@@ -22,6 +22,11 @@
+ BASE_FILES = (
+     'MABStudio.exe', 'node.exe', 'NODE_LICENSE.txt',
+     '_internal/app/engine_bridge.mjs',
++    '_internal/app/q4_building_prepare.py',
++    '_internal/app/q4_completed.py',
++    '_internal/app/q4_runtime/q4_studio_one_shot.py',
++    '_internal/app/q4_runtime/bind_q4_runtime.py',
++    '_internal/app/q4_runtime/bounded_facade_to_source.mjs',
+     '_internal/app/gpu_viewer_assets/viewer.html',
+     '_internal/app/gpu_viewer_assets/viewer.js',
+ )
+@@ -62,6 +67,7 @@
+     required = {
+         f'{RUNTIME_FOLDER}/bridge.mjs',
+         f'{RUNTIME_FOLDER}/build.mjs',
++        f'{RUNTIME_FOLDER}/offline_plan.mjs',
+         f'{RUNTIME_FOLDER}/package.json',
+         f'{RUNTIME_FOLDER}/node_modules/socket-be/package.json',
+     }
