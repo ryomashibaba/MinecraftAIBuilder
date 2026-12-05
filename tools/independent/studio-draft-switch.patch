@@ -1,0 +1,84 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -1202,7 +1202,10 @@
+             self._show_saved_draft_catalog(folder, rows, held, limited)
+ 
+     def open_saved_unapproved_draft(self):
+-        if self.busy or self.pending_revision is not None:
++        if self.busy:
++            return
++        if self.pending_revision is not None:
++            self._save_draft_and_open_catalog()
+             return
+         engine = self.manager.active_path
+         if engine is None:
+@@ -1217,6 +1220,32 @@
+                     and self.pending_revision is None):
+                 self._show_saved_draft_catalog(folder, *result)
+         self._start('未承認案の一覧を確認中（推論・施工なし）', work, done)
++
++    def _save_draft_and_open_catalog(self):
++        candidate = self.pending_revision
++        if candidate is None or self.busy:
++            return
++        if not messagebox.askyesno(
++                '未承認案を切り替える',
++                '現在の案を未承認ファイルとして保存して閉じ、別の案の一覧を開きます。\n'
++                '承認・却下・ファイル削除は行いません。準備済みAI要求は解除されます。\n'
++                '続けますか？', parent=self):
++            return
++        def after_save():
++            if self.pending_revision is not candidate or self.busy:
++                return
++            self._generic_prepared_request = None
++            self.pending_revision = None
++            self.edit_scope = None
++            self._update_edit_scope_label()
++            if isinstance(self.preview, NativeVoxelPreview):
++                self.preview.set_edit_scope(None)
++            self.view_mode.set('作品のみ')
++            self._refresh_view()
++            self._update_engine_label()
++            self.status.set('現在の未承認案を保存して閉じました。ファイルと承認済み履歴は維持します。')
++            self.open_saved_unapproved_draft()
++        self.export_draft_source(after_save=after_save)
+ 
+     def _show_saved_draft_catalog(self, folder, rows, held, limited):
+         dialog = tk.Toplevel(self)
+@@ -1804,7 +1833,10 @@
+                 and self.manager.active_path and self.manager.active_sha == V11_ENGINE_SHA
+                 and (new_draft or (ready and self.design is not None and self.scene is not None))
+                 else 'disabled')
+-        self.open_draft_btn.configure(state='normal' if ready and self.manager.active_path else 'disabled')
++        self.open_draft_btn.configure(
++            state='normal' if not self.busy and self.manager.active_path else 'disabled',
++            text='現在の案を保存して別の未承認案を開く' if self.pending_revision is not None
++                 else '保存した未承認案を開く')
+         self.load_btn.configure(state='normal' if ready else 'disabled')
+         self.browse_btn.configure(state='normal' if ready else 'disabled')
+         self.approve_draft_btn.configure(state='normal' if not self.busy and self.pending_revision else 'disabled')
+@@ -4459,7 +4491,7 @@
+             return
+         self._export_source(self.design, self.scene)
+ 
+-    def export_draft_source(self):
++    def export_draft_source(self, *, after_save=None):
+         """Save a review copy that will reopen as a draft after restart."""
+         draft = self.pending_revision
+         if draft is None or self.busy:
+@@ -4549,9 +4581,12 @@
+             draft['savedDraftSourceSha'] = source_sha
+             self._refresh_buttons()
+             self.status.set('未承認案を保存しました。承認済み履歴には登録していません: ' + str(path))
+-            messagebox.showinfo('未承認案を保存しました',
+-                '次回起動時にレビューを再開できます。\n'
+-                'この保存は承認や正式履歴への登録ではありません。\n\n' + str(path), parent=self)
++            if after_save is not None:
++                after_save()
++            else:
++                messagebox.showinfo('未承認案を保存しました',
++                    '次回起動時にレビューを再開できます。\n'
++                    'この保存は承認や正式履歴への登録ではありません。\n\n' + str(path), parent=self)
+         self._start('未承認案を固定B143で再検証して保存', work, done)
+ 
+     def _export_source(self, design, scene, *, draft=False):
