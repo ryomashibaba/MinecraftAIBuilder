@@ -1,0 +1,222 @@
+--- a/app/q4_building_prepare.py
++++ b/app/q4_building_prepare.py
+@@ -10,13 +10,17 @@
+     "massing-wings-2224":("facade-form-first.schema.json","facade-form-first.gbnf","review-facade.mjs","compact-facade-review.mjs","compact-facade-decode.mjs","wall-insert.mjs"),
+     "graph-aperture-2214":("connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs"),
+ }
+-SYSTEM="""Design one editable Minecraft building from the user's request. Do not use a fixed housing template. Choose the overall silhouette, spatial sequence, materials, light and relationship to site first. Use rooms and profiles to realize the chosen form, not merely decorate a box. Respect understated designs when requested. Output one JSON object matching the supplied schema; no SOURCE metadata. Y is up. Stay within the user's XYZ cap.
+-Rooms are [originXYZ,sizeXYZ,floorMaterial,wallMaterial,ceilingMaterial]; they create empty shells. Use 1–4 rooms. Adjacent linked rooms share a wall plane and floor height. Network from/to designate exterior anchors; spaces have an id and either at=[x,floorY,z] or room=zero-based index. Each link names from,to,portal. Portal is [positionPercent,width] when the face is unique or [signedFace,positionPercent,width]; face belongs to first room in link or destination room for an exterior-to-room link. Percent is within the feasible shared wall span. Give one unambiguous principal exterior-to-exterior route through rooms. The inclusive envelope must contain supported floors and three head-clear blocks. No duplicate door table or route steps.
+-Form has 1–4 principal profiles. profile or joined-profile: [kind,'+',material,axis,anchor,stations]; horizontal axis x or z, anchor XYZ or ['room-top',roomIndex,offsetXYZ]. Stations are [forward,sideways,rise,width,thickness]; forward strictly increases; positive width/thickness, rise from anchor Y. joined-profile connects neighboring slices. site-profile uses the schema's centered land sections. Use ordered supporting ops; tuple starts shape, '+' or '-', then material only for '+', then schema geometry arguments. No raw staircases. Do not overlap room interiors with structural masses. Avoid duplicate forms. Keep combined authored ops and trim <=32.
+-Facade inserts are [roomIndex,signedFace,positionPercent,width,sillOffset,height,optionalMaterial]; without material the opening is empty, otherwise the inset fills it. Sill is measured from room floor, keep all insert cells within the wall and away from doors and other inserts. Do not duplicate the same window as a raw operation. Details are [roomIndex,interiorOffsetXYZ,sizeXYZ,material] and must not block routes. Use empty lists when not needed. Consider the finished silhouette from multiple sides. State only significant assumptions and keep explanation short."""
++SITE="site-massing-2314"
++KINDS=("housing","terrain")
++TERRAIN_DEPS=("review.mjs","compact-decode.mjs","connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs")
++def candidate_files(kind):
++    if kind not in KINDS:raise ValueError("Unknown generation kind")
++    return {**FILES,"terrain-graph-2214":TERRAIN_DEPS,
++            SITE:(kind+".schema.json",kind+".gbnf",kind+"-prompt-draft.json","review-landform.mjs","landform.mjs")}
++def schema_path(kind):return SITE+"/"+kind+".schema.json"
+ def digest(b):return hashlib.sha256(b).hexdigest()
+ def canonical(o):return json.dumps(o,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
+-def prepare(root,engine,prompt,xyz):
++def prepare(root,engine,prompt,xyz,kind="housing"):
+     root=Path(root);engine=Path(engine)
+     if not isinstance(prompt,str) or not 1<=len(prompt.strip())<=500 or re.search(r"[\x00-\x1f<>]",prompt):
+         raise ValueError("Brief: 1–500 characters, single line, no control characters or angle brackets")
+@@ -25,21 +29,23 @@
+     if digest(engine.read_bytes())!=PIN:raise ValueError("Fixed B143 SHA mismatch")
+     pins={}
+     contents={}
+-    for d,names in FILES.items():
++    for d,names in candidate_files(kind).items():
+         for name in names:
+             rel=d+"/"+name
+             data=(root/rel).read_bytes()
+             if not data or len(data)>1000000:raise ValueError("Candidate file size: "+rel)
+             pins[rel]=digest(data);contents[rel]=data
+-    schema=json.loads(contents["massing-wings-2224/facade-form-first.schema.json"])
+-    expected={"network","assumptions","design","facade","trim","explanation","details"}
++    schema=json.loads(contents[schema_path(kind)])
++    expected={"network","assumptions","design","landforms","explanation","details"} | ({"facade","trim"} if kind=="housing" else set())
+     if set(schema["properties"])!=expected:raise ValueError("Unexpected facade schema")
+     caps=schema["properties"]["design"]["properties"]["bounds"]["properties"]
+     if any(caps[k]["maximum"]!=v for k,v in zip(("width","height","depth"),(32,20,32))):
+         raise ValueError("Schema cap changed")
+     bounds=dict(zip(("width","height","depth"),xyz))
+-    body={"model":"unsloth/Qwen4-35B-A3B-GGUF","messages":[{"role":"system","content":SYSTEM},{"role":"user","content":canonical({"creative_request":prompt.strip(),"effectiveBoundsLimit":bounds,"mode":"creation","previousDesign":None,"attempt":1,"maxAttempts":1}).decode()}],"n":1,"stream":False,"temperature":0.35,"max_tokens":6144,"reasoning_effort":"low","reasoning_budget_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}}}
+-    payload={"format":"mab-q4-building-preparation-v1","status":"PREPARATION_ONLY_NOT_EXECUTABLE","executionAuthorized":False,"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False,"bounds":bounds,"fixedB143Sha256":PIN,"candidateFiles":pins,"wireBodySha256":digest(canonical(body)),"body":body,"proposedRuntime":{"context":16384,"ubatch":2048,"kv":"q8_0","mtpDraft":4,"parallel":1,"startFloorsMiB":[15360,20480,15000],"duringFloorsMiB":[128,8192,1024]},"requiredBeforeExecution":["validate actual runner and model identities","freeze exact wire bytes and grammar","enforce requested bounds on compiled SOURCE","check exclusive lock and live resources","obtain individual approval of executable request SHA"]}
++    draft=json.loads(contents[SITE+"/"+kind+"-prompt-draft.json"])
++    user={**draft["user"],"creative_request":prompt.strip(),"effectiveBoundsLimit":bounds,"previousDesign":None}
++    body={"model":"unsloth/Qwen4-35B-A3B-GGUF","messages":[{"role":"system","content":draft["system"]},{"role":"user","content":canonical(user).decode()}],"n":1,"stream":False,"temperature":0.35,"max_tokens":6144,"reasoning_effort":"low","reasoning_budget_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}}}
++    payload={"format":"mab-q4-site-preparation-v2","generationKind":kind,"status":"PREPARATION_ONLY_NOT_EXECUTABLE","executionAuthorized":False,"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False,"bounds":bounds,"fixedB143Sha256":PIN,"candidateFiles":pins,"wireBodySha256":digest(canonical(body)),"body":body,"proposedRuntime":{"context":16384,"ubatch":2048,"kv":"q8_0","mtpDraft":4,"parallel":1,"startFloorsMiB":[15360,20480,15000],"duringFloorsMiB":[128,8192,1024]},"requiredBeforeExecution":["validate actual runner and model identities","freeze exact wire bytes and grammar","enforce requested bounds on compiled SOURCE","check exclusive lock and live resources","obtain individual approval of executable request SHA"]}
+     return payload
+ def save(payload,folder):
+     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
+--- a/app/q4_runtime/bind_q4_runtime.py
++++ b/app/q4_runtime/bind_q4_runtime.py
+@@ -2,6 +2,9 @@
+ from pathlib import Path
+ import argparse, hashlib, importlib.util, json, sys, re
+ from datetime import datetime, timezone
++
++sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
++from q4_building_prepare import candidate_files, schema_path, SITE
+ 
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+ def need(ok,msg):
+@@ -23,14 +26,13 @@
+     raw=read(prep)
+     need(re.fullmatch("[a-f0-9]{64}",expected) and sha(raw)==expected,"PREPARATION_SHA")
+     doc=json.loads(raw)
+-    need(doc["format"]=="mab-q4-building-preparation-v1" and doc["status"]=="PREPARATION_ONLY_NOT_EXECUTABLE" and doc["executionAuthorized"] is False,"PREPARATION_STATUS")
++    need(doc["format"]=="mab-q4-site-preparation-v2" and doc["status"]=="PREPARATION_ONLY_NOT_EXECUTABLE" and doc["executionAuthorized"] is False,"PREPARATION_STATUS")
+     need(doc["maxAttempts"]==1 and doc["automaticRetry"] is False and doc["worldWritesAllowed"] is False,"PREPARATION_POLICY")
+     need(doc["fixedB143Sha256"]==PIN and sha(read(engine))==PIN,"B143_SHA")
+     root=Path(root).resolve(strict=True)
+     pins=doc["candidateFiles"]
+-    expected_files={
+-        "massing-wings-2224/"+n for n in ("facade-form-first.schema.json","facade-form-first.gbnf","review-facade.mjs","compact-facade-review.mjs","compact-facade-decode.mjs","wall-insert.mjs")
+-    }|{"graph-aperture-2214/"+n for n in ("connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs")}
++    kind=doc["generationKind"]
++    expected_files={d+"/"+n for d,names in candidate_files(kind).items() for n in names}
+     need(set(pins)==expected_files,"CANDIDATE_FILE_SET")
+     for name,expected_pin in pins.items():
+         p=root/name
+@@ -46,8 +48,11 @@
+     bounds=doc["bounds"]
+     need(set(bounds)=={"width","height","depth"} and user["effectiveBoundsLimit"]==bounds,"BOUNDS_MISMATCH")
+     need(all(type(bounds[k]) is int and 8<=bounds[k]<=v for k,v in (("width",32),("height",20),("depth",32))),"BOUNDS_LIMIT")
+-    schema=load_json(root/"massing-wings-2224/facade-form-first.schema.json")
++    schema=load_json(root/schema_path(kind))
+     need(body["response_format"]=={"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}},"SCHEMA_MISMATCH")
++    draft=load_json(root/SITE/(kind+"-prompt-draft.json"))
++    need(messages[0]["content"]==draft["system"],"SYSTEM_PROMPT_MISMATCH")
++    need(user=={**draft["user"],"creative_request":user["creative_request"],"effectiveBoundsLimit":bounds,"previousDesign":None},"USER_PROMPT_MISMATCH")
+     return doc
+ def bind(doc,runner_path,root):
+     runner_path=Path(runner_path).resolve(strict=True)
+@@ -60,7 +65,7 @@
+     need(all(x in runtime["serverFlags"] for x in ("16384","2048","q8_0","draft-mtp","CUDA0")),"RUNTIME_SETTINGS_CHANGED")
+     need(runtime["body"]["model"]==doc["body"]["model"],"MODEL_ALIAS_MISMATCH")
+     body={k:doc["body"][k] for k in runtime["body"]}
+-    body["response_format"]={"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":load_json(Path(root)/"massing-wings-2224/facade-form-first.schema.json")}}
++    body["response_format"]={"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":load_json(Path(root)/schema_path(doc["generationKind"]))}}
+     wire=runner.wirebytes(body)
+     need(json.loads(wire)==doc["body"],"WIRE_CHANGED")
+     manifest={"format":"mab-q4-runtime-bound-candidate-v1","status":"BOUND_NOT_EXECUTABLE","executionAuthorized":False,"preparationSha256":sha(canonical(doc)),"wireSha256":sha(wire),"wireLength":len(wire),"fixedB143Sha256":PIN,"bounds":doc["bounds"],"candidateFiles":doc["candidateFiles"],"runtimeReference":{"runnerScriptSha256":before,"jobImplementationSha256":runtime["jobImplementationSha256"],"serverFlags":runtime["serverFlags"],"startFloorsMiB":list(runtime["startFloorsMiB"]),"duringFloorsMiB":list(runtime["duringFloorsMiB"]),"runner":runtime["runner"],"weightsRecordedNotRehashed":runtime["weights"]},"remainingBeforeExecution":["integrate and review actual one-shot runner entry point","verify grammar and bound enforcement","rehash model weights in approved runtime","obtain exact executable request approval"],"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False}
+--- a/app/q4_runtime/bounded_facade_to_source.mjs
++++ b/app/q4_runtime/bounded_facade_to_source.mjs
+@@ -6,8 +6,8 @@
+ import {createHash} from 'node:crypto';
+ import {pathToFileURL} from 'node:url';
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+-const [reviewer,engine,input,expected,briefFile,output,xyz]=process.argv.slice(2);
+-assert.equal(process.argv.length,9,'Usage: node facade_to_source.mjs reviewer.mjs fixed-b143.mjs response.json response-sha256 brief.txt new-output-directory X,Y,Z');
++const [reviewer,engine,input,expected,briefFile,output,xyz,kind]=process.argv.slice(2);
++assert.equal(process.argv.length,10,'Usage: node facade_to_source.mjs reviewer.mjs fixed-b143.mjs response.json response-sha256 brief.txt new-output-directory X,Y,Z');
+ assert.match(expected,/^[0-9a-f]{64}$/,'RESPONSE_SHA_FORMAT');
+ const readBounded=(p,limit)=>{const fd=fs.openSync(p,'r');try{assert.ok(fs.fstatSync(fd).isFile(),'NOT_FILE');const buf=Buffer.alloc(limit+1);let n=0;while(n<buf.length){const k=fs.readSync(fd,buf,n,buf.length-n,null);if(!k)break;n+=k;}assert.ok(n<=limit,'FILE_LIMIT');return buf.subarray(0,n);}finally{fs.closeSync(fd);}};
+ const raw=readBounded(input,4194303);
+@@ -19,9 +19,13 @@
+ const fixed=path.resolve(engine);
+ assert.equal(sha(fs.readFileSync(fixed)),'477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d','B143_SHA');
+ process.env.Q4_FIXED_B143=fixed;
+-const {reviewFacadeDraft}=await import(pathToFileURL(path.resolve(reviewer)).href);
++assert.ok(['housing','terrain'].includes(kind),'GENERATION_KIND');
++const design=JSON.parse(packet.choices[0].message.content);
++assert.ok(Array.isArray(design.landforms)&&Array.isArray(design.design?.rooms),'SITE_FIELDS');
++assert.ok(kind==='housing'?design.design.rooms.length>0:design.design.rooms.length===0,'GENERATION_KIND_MISMATCH');
++const {reviewLandformDraft}=await import(pathToFileURL(path.resolve(reviewer)).href);
+ const {compileDesign,verifyCompiled}=await import(pathToFileURL(fixed).href);
+-const {source,report}=reviewFacadeDraft(raw,expected,brief);
++const {source,report}=reviewLandformDraft(raw,expected,brief);
+ const cap=xyz.split(',').map(Number);
+ assert.ok(cap.length===3&&cap.every((v,i)=>Number.isSafeInteger(v)&&v>=8&&v<=[32,20,32][i]),'XYZ_CAP');
+ assert.ok(['width','height','depth'].every((k,i)=>Number.isSafeInteger(source.bounds[k])&&source.bounds[k]<=cap[i]),'SOURCE_EXCEEDS_REQUESTED_XYZ');
+@@ -32,7 +36,7 @@
+ assert.deepEqual(scene.BuildPlan.operations,[]);
+ assert.equal(sha(readBounded(input,4194303)),expected,'INPUT_CHANGED');
+ const sourceBytes=Buffer.from(JSON.stringify(source,null,2));
+-const receipt={schema:'mab-offline-facade-review-v1',origin:'RESPONSE_PROVENANCE_NOT_VERIFIED',responseSha256:expected,sourceFileSha256:sha(sourceBytes),sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,report,constructionApproved:false};
++const receipt={schema:'mab-offline-site-review-v2',generationKind:kind,origin:'RESPONSE_PROVENANCE_NOT_VERIFIED',responseSha256:expected,sourceFileSha256:sha(sourceBytes),sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,report,constructionApproved:false};
+ fs.mkdirSync(output); // unique directory only, never overwrite an existing result
+ fs.writeFileSync(path.join(output,'reviewed-source.json'),sourceBytes,{flag:'wx'});
+ fs.writeFileSync(path.join(output,'offline-review.json'),JSON.stringify(receipt,null,2),{flag:'wx'});
+--- a/app/q4_runtime/q4_studio_one_shot.py
++++ b/app/q4_runtime/q4_studio_one_shot.py
+@@ -18,12 +18,13 @@
+     for k,n in doc["bounds"].items():caps[k]["maximum"]=n
+     wire=runner.wirebytes(body)
+     spec={
+-        "format":"mab-studio-q4-one-shot-v1","status":"AWAITING_INDIVIDUAL_APPROVAL",
++        "format":"mab-studio-q4-site-one-shot-v2","generationKind":doc["generationKind"],"status":"AWAITING_INDIVIDUAL_APPROVAL",
+         "jobDirectory":str(a.job.resolve()),"preparationSha256":a.preparation_sha,
+         "bounds":doc["bounds"],"fixedB143Sha256":bound["fixedB143Sha256"],
+         "candidateFiles":bound["candidateFiles"],"runtimeReference":bound["runtimeReference"],
+         "launcherSha256":sha(read(Path(__file__))),
+         "bindingSha256":sha(read(Path(__file__).with_name("bind_q4_runtime.py"))),
++        "preparationImplementationSha256":sha(read(Path(__file__).resolve().parent.parent/"q4_building_prepare.py")),
+         "converterSha256":sha(read(a.converter)),
+         "wireSha256":sha(wire),"wireLength":len(wire),
+         "maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False,
+@@ -82,9 +83,9 @@
+         brief_path=a.job/"review-brief.txt"
+         write_new(brief_path,brief.encode("utf-8"))
+         cap=",".join(str(spec["bounds"][k]) for k in ("width","height","depth"))
+-        subprocess.run(["node",str(a.converter),str(a.root/"massing-wings-2224/review-facade.mjs"),
++        subprocess.run(["node",str(a.converter),str(a.root/"site-massing-2314/review-landform.mjs"),
+                         str(a.engine),str(response),a.response_sha,str(brief_path),
+-                        str(a.job/"reviewed"),cap],check=True,timeout=60)
++                        str(a.job/"reviewed"),cap,spec["generationKind"]],check=True,timeout=60)
+     else:
+         spec,wire,runner=gate(a,a.execute_approved,os.environ.get("MAB_EXACT_USER_APPROVAL_MESSAGE"))
+         r=spec["runtimeReference"]
+--- a/app/main.py
++++ b/app/main.py
+@@ -718,6 +718,9 @@
+         self.q4_prepare_btn = ttk.Button(self._creation_actions,
+             text='Qwen4建築要求を固定（実行なし）', command=self.prepare_q4_building)
+         self.q4_prepare_btn.pack(fill='x', pady=(0, 3))
++        self.q4_terrain_btn = ttk.Button(self._creation_actions,
++            text='Qwen4\u81ea\u7136\u5730\u5f62\u751f\u6210\u8981\u6c42\u3092\u56fa\u5b9a', command=lambda: self.prepare_q4_building("terrain"))
++        self.q4_terrain_btn.pack(fill='x', pady=(0, 3))
+         self.generic_execute_btn = ttk.Button(self._creation_actions,
+             text='準備済み要求を承認して1回実行',
+             command=self.execute_approved_generic, state='disabled',
+@@ -1813,6 +1816,9 @@
+         if hasattr(self, 'q4_prepare_btn'):
+             self.q4_prepare_btn.configure(state='normal' if ready and self.manager.active_path
+                 and self.manager.active_sha == V11_ENGINE_SHA else 'disabled')
++        if hasattr(self, 'q4_terrain_btn'):
++            self.q4_terrain_btn.configure(state='normal' if ready and self.manager.active_path
++                and self.manager.active_sha == V11_ENGINE_SHA else 'disabled')
+         if hasattr(self, 'generic_execute_btn'):
+             prepared = getattr(self, '_generic_prepared_request', None)
+             is_draft_revision = bool(prepared and prepared.get('studioDraftRevision'))
+@@ -3493,7 +3499,7 @@
+                     '）。要素を変えず固定B143で再検証済み。')
+             return candidate, scene, note
+ 
+-    def prepare_q4_building(self):
++    def prepare_q4_building(self, kind="housing"):
+         if self.busy or self.pending_revision is not None or self.manager.active_sha != V11_ENGINE_SHA:
+             return
+         Q4_REVIEWED_RUNNER_PIN = '6d9ca8e424704eb3a33e3c26a7cdd19d91d465866c3a645c8bde0fe1147ee75b'
+@@ -3503,7 +3509,7 @@
+         prompt = self.prompt.get('1.0', 'end').strip()
+         engine = self.manager.active_path
+         text = simpledialog.askstring('Qwen4建築のXYZ上限',
+-            '建築試作のみ。X,Y,Z: 最大32,20,32。要求を固定しますが、推論は実行しません。',
++            '建築または自然地形の試作。X,Y,Z: 最大32,20,32。要求を固定しますが、推論は実行しません。',
+             initialvalue='32,20,32', parent=self)
+         if text is None:
+             return
+@@ -3514,7 +3520,7 @@
+             return
+         try:
+             xyz = tuple(int(v.strip()) for v in text.split(','))
+-            payload = prepare(Path(folder), engine / ENGINE_FILE, prompt, xyz)
++            payload = prepare(Path(folder), engine / ENGINE_FILE, prompt, xyz, kind)
+         except (ValueError, OSError, KeyError, TypeError) as exc:
+             messagebox.showerror('Qwen4要求準備', str(exc), parent=self)
+             return
