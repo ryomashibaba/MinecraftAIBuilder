@@ -1621,6 +1621,34 @@ export function parseOwnedArgs(argv,{generic=false}={}){
 }
 
 const GENERIC_SHARED_LOCKS=['.strata-desktop-active.lock','.strata-pilot-active.lock','.strata-tps-ollama-active.lock'];
+/**
+ * A read-only blocker check for the Windows approval path. It does not replace
+ * the authoritative cross-project lease or inspect marker content/ownership.
+ */
+export function inspectGenericApprovalReadiness(localAppData=process.env.LOCALAPPDATA){
+ const clear={status:'CLEAR_SNAPSHOT',modelPostCount:0};
+ const holdReadiness=reason=>({status:'HOLD',reason,modelPostCount:0,automaticRetries:0});
+ const unverified=()=>holdReadiness('GENERIC_APPROVAL_SHARED_LOCK_STATE_UNVERIFIED');
+ if(typeof localAppData!=='string'||!path.isAbsolute(localAppData))return unverified();
+ const root=path.resolve(localAppData,'StrataP','runs');
+ try{
+  const dir=fs.lstatSync(root);
+  if(!dir.isDirectory()||dir.isSymbolicLink()||path.relative(root,fs.realpathSync(root))!=='')return unverified();
+  for(const filename of GENERIC_SHARED_LOCKS){
+   try{
+    fs.lstatSync(path.join(root,filename));
+    return holdReadiness('GENERIC_APPROVAL_SHARED_LOCK_PRESENT');
+   }catch(error){
+    if(error?.code!=='ENOENT')return unverified();
+   }
+  }
+  const after=fs.lstatSync(root);
+  if(!after.isDirectory()||after.isSymbolicLink()||after.dev!==dir.dev||after.ino!==dir.ino
+      ||path.relative(root,fs.realpathSync(root))!=='')return unverified();
+ }catch{return unverified();}
+ return clear;
+}
+
 function captureGenericLeaseRecord(request,privateModule){
  const root=path.resolve(process.env.LOCALAPPDATA??'','StrataP','runs');
  if(!path.isAbsolute(root)||fs.realpathSync(root)!==root)throw Error('GENERIC_RECOVERY_LOCK_ROOT_INVALID');
@@ -1888,7 +1916,17 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
   else if(argv[0]==='--prepare-studio-new'){
    const args=parseOwnedArgs(argv.slice(1));
    console.log(JSON.stringify(await prepareR125StudioNewRequest({...args,headSha:process.env.MAB_HEAD})));
-  }else if(argv[0]==='--prepare-generic-review'){
+  }else if(argv[0]==='--prepare-generic-review'||argv[0]==='--prepare-generic-review-for-approval'){
+   const checkForApproval=argv[0]==='--prepare-generic-review-for-approval';
+   function holdBeforeApproval(){
+    if(!checkForApproval)return false;
+    const state=inspectGenericApprovalReadiness();
+    if(state.status!=='HOLD')return false;
+    console.log(JSON.stringify(state));
+    process.exitCode=2;
+    return true;
+   }
+   if(!holdBeforeApproval()){
    const args=parseOwnedArgs(argv.slice(1),{generic:true});
    const headSha=execFileSync('git.exe',['-C',ROOT,'rev-parse','HEAD'],
     {encoding:'utf8',timeout:10000,windowsHide:true}).trim();
@@ -1907,14 +1945,15 @@ if(process.argv[1]&&path.resolve(process.argv[1])===fileURLToPath(import.meta.ur
    const evidence=await bindings.loadStudioBoundedEvidence({request,wireBody,
     modelDigest:MODEL_DIGEST,runtimeSha256,contextLength:CONTEXT_LENGTH,
     maxOutputTokens:MAX_OUTPUT_TOKENS,responseFormat:'json_object'});
-   console.log(JSON.stringify({...request,wireBody:undefined,resourceEvidenceSha256:
+   if(!holdBeforeApproval())console.log(JSON.stringify({...request,wireBody:undefined,resourceEvidenceSha256:
     shaText(JSON.stringify({history:evidence.history,tokenObservation:evidence.tokenObservation})),
     responseFormatScope:evidence.responseFormatScope,inputTokenUpperBound:evidence.tokenObservation.inputUpperBound,
     resourceSafetyCertified:false,inferenceMemoryPeakCalibrated:false}));
+   }
   }else await runOwnedCli(argv);
  }
  catch(error){
-  if(['--studio-new','--studio-new-bounded','--prepare-studio-new','--generic-review','--prepare-generic-review'].includes(process.argv[2]))
+  if(['--studio-new','--studio-new-bounded','--prepare-studio-new','--generic-review','--prepare-generic-review','--prepare-generic-review-for-approval'].includes(process.argv[2]))
    console.log(JSON.stringify({schema:'r125-studio-owned-result-v1',mode:process.argv[2].includes('generic')?'generic-review':'new',status:'HOLD',
     reason:String(error?.message??'R125_OWNED_ARCHPLAN_HOLD').slice(0,160),runPath:null,sourceVerified:false,
     modelPostCount:0,automaticRetries:0,worldContacts:0,worldWrites:0}));
