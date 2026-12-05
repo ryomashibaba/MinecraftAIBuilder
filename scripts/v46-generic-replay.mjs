@@ -9,12 +9,18 @@ import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 const MAX_ENVELOPE_BYTES=4*1024*1024;
 const OWNED_RECEIPT_NAME='BOUNDED_OWNED_RESULT.json';
 const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> [--envelope-sha256 <exact-file-sha256>] --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]] [--output-source <new-review-source.json>]';
-const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256>';
+const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256> [--output-source <new-review-source.json>]';
 const LINEAGE_USAGE='       Append --prior-settled-run <folder> --prior-receipt-sha256 <trusted-file-sha256> --prior-request-sha256 <expected-wire-sha256> to verify that one independently pinned run produced the exact B143 base of this revision. It does not establish run order.';
-const SETTLED_HELP='Preserve the owner CLI replay-pin JSON line separately at capture time. Use receiptSha256 from that line and the originally approved request SHA; a digest from the recovered bundle is not an independent pin. This mode is read-only and does not authorize a model or world action.';
+const SETTLED_HELP='Preserve the owner CLI replay-pin JSON line separately at capture time. Use receiptSha256 from that line and the originally approved request SHA; a digest from the recovered bundle is not an independent pin. Input evidence is read-only. An optional new SOURCE is unapproved and never authorizes a model or world action.';
 const RAW_PIN_HELP='Raw replay pins bind only local bytes, not approval or producer provenance. A rejected input can still have an exact byte SHA; no SOURCE approval is implied.';
-const OUTPUT_HELP='--output-source exports only a validated, unapproved B143 design for standalone Studio review. It requires an envelope file pin (and previous SOURCE file pin for a revision), never replaces a file, and creates no owned receipt.';
+const OUTPUT_HELP='--output-source exports only a validated, unapproved B143 design for standalone Studio review. Raw mode requires exact file pins. Settled mode requires independent receipt/request pins and verifies any supplied predecessor before export. It never replaces a file or creates an owned receipt.';
 const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
+
+function validOutputSource(file){
+ const name=basename(file);
+ return extname(name).toLowerCase()==='.json'&&!name.includes(':')&&
+  name.toLowerCase()!==OWNED_RECEIPT_NAME.toLowerCase();
+}
 
 function options(argv){
  const values=new Map();
@@ -35,8 +41,7 @@ function options(argv){
   throw Error('REPLAY_USAGE');
  const outputSource=values.get('--output-source');
  // The Studio picker treats this basename as a sealed receipt, not SOURCE.
- if(outputSource!==undefined&&(extname(outputSource).toLowerCase()!=='.json'||
-     basename(outputSource).toLowerCase()===OWNED_RECEIPT_NAME.toLowerCase()||
+ if(outputSource!==undefined&&(!validOutputSource(outputSource)||
      !envelopePin||previousSource&&!previousSourcePin))
   throw Error('REPLAY_USAGE');
  const box=values.get('--edit-box');
@@ -99,6 +104,7 @@ function exportReviewSource(destination,design){
   created=true;
   try{writeFileSync(fd,text,'utf8');fsyncSync(fd);}finally{closeSync(fd);}
   linkSync(file,destination);
+  return createHash('sha256').update(text,'utf8').digest('hex');
  }catch{throw Error('REPLAY_OUTPUT_SOURCE_FILE');}
  finally{
   if(created)try{unlinkSync(file);}catch{/* Never touch the destination. */}
@@ -192,7 +198,7 @@ function verifySettledRun(dir,receiptPin,requestPin,run){
    .some(key=>Object.hasOwn(record,key)))||Object.hasOwn(report,'generationMode')){
   throw problem(artifactError,'revision-evidence');
  }
- const {scene,responseSha256,revisionDelta}=check('replay-response','MODEL_RESPONSE_ORIGINAL.txt',()=>replayGenericReviewResponse(content,
+ const {design,scene,responseSha256,revisionDelta}=check('replay-response','MODEL_RESPONSE_ORIGINAL.txt',()=>replayGenericReviewResponse(content,
   {finishReason:choices[0]?.finish_reason,boundsLimit:evidence.effectiveBoundsLimit,
    previousDesign:previous,editBox:receipt.editBox??null}));
  const savedSource=json('B143_SOURCE_REVIEW_ONLY.json');
@@ -203,16 +209,16 @@ function verifySettledRun(dir,receiptPin,requestPin,run){
     scene.geometrySha256!==report.geometrySha256||scene.stats.voxels!==report.voxels||
     (hasScope&&!isDeepStrictEqual(revisionDelta,receipt.revisionDelta))||revisionDelta?.outsideChanges>0)
   throw problem(artifactError,'result-binding');
- return {status:'REPLAY_VALID_REVIEW_ONLY',verification:'PINNED_SETTLED_RUN',receiptSha256:rec.sha256,
+ return {design,record:{status:'REPLAY_VALID_REVIEW_ONLY',verification:'PINNED_SETTLED_RUN',receiptSha256:rec.sha256,
   requestSha256:receipt.requestSha256,envelopeSha256:envelopeSha,responseSha256,
   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,
   ...(revision?{previousSourceSha256:receipt.previousSourceSha256,
    previousGeometrySha256:receipt.previousGeometrySha256}:{}),
-  ...(revisionDelta?{revisionDelta}:{})};
+  ...(revisionDelta?{revisionDelta}:{})}};
 }
 
 function settledReplay(argv){
- const allowed=new Set([...SETTLED_FLAGS,...PRIOR_FLAGS]),values=new Map();
+ const allowed=new Set([...SETTLED_FLAGS,...PRIOR_FLAGS,'--output-source']),values=new Map();
  for(let i=0;i<argv.length;i+=2){
   const flag=argv[i],value=argv[i+1];
   if(!allowed.has(flag)||!value||value.startsWith('--')||values.has(flag))throw Error('REPLAY_USAGE');
@@ -221,18 +227,26 @@ function settledReplay(argv){
  const main=SETTLED_FLAGS.map(flag=>values.get(flag)),prior=PRIOR_FLAGS.map(flag=>values.get(flag));
  const wantPrior=prior.some(Boolean);
  const valid=([dir,receiptPin,requestPin])=>Boolean(dir&&PIN.test(receiptPin??'')&&PIN.test(requestPin??''));
- if(!valid(main)||wantPrior&&!valid(prior))throw Error('REPLAY_USAGE');
- const current=verifySettledRun(...main,'current');
- if(!wantPrior)return current;
- if(!current.previousSourceSha256)throw new SettledEvidenceError('REPLAY_SETTLED_LINEAGE_NOT_REVISION','current','lineage-kind');
- const predecessor=verifySettledRun(...prior,'prior');
- if(current.receiptSha256===predecessor.receiptSha256||
-    current.previousSourceSha256!==predecessor.sourceSha256||
-    current.previousGeometrySha256!==predecessor.geometrySha256)
-  throw new SettledEvidenceError('REPLAY_SETTLED_LINEAGE_MISMATCH','pair','lineage-binding');
- return {...current,verifiedPrior:{
-  receiptSha256:predecessor.receiptSha256,requestSha256:predecessor.requestSha256,
-  sourceSha256:predecessor.sourceSha256,geometrySha256:predecessor.geometrySha256}};
+ const outputSource=values.get('--output-source');
+ if(!valid(main)||wantPrior&&!valid(prior)||outputSource!==undefined&&!validOutputSource(outputSource))
+  throw Error('REPLAY_USAGE');
+ const {design,record:current}=verifySettledRun(...main,'current');
+ if(wantPrior){
+  if(!current.previousSourceSha256)throw new SettledEvidenceError('REPLAY_SETTLED_LINEAGE_NOT_REVISION','current','lineage-kind');
+  const {record:predecessor}=verifySettledRun(...prior,'prior');
+  if(current.receiptSha256===predecessor.receiptSha256||
+     current.previousSourceSha256!==predecessor.sourceSha256||
+     current.previousGeometrySha256!==predecessor.geometrySha256)
+   throw new SettledEvidenceError('REPLAY_SETTLED_LINEAGE_MISMATCH','pair','lineage-binding');
+  current.verifiedPrior={
+   receiptSha256:predecessor.receiptSha256,requestSha256:predecessor.requestSha256,
+   sourceSha256:predecessor.sourceSha256,geometrySha256:predecessor.geometrySha256};
+ }
+ if(outputSource!==undefined){
+  current.outputSourceFileSha256=exportReviewSource(outputSource,design);
+  current.sourceExported=true;
+ }
+ return current;
 }
 
 const schema='mab-generic-offline-replay-v1';

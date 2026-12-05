@@ -346,6 +346,29 @@ test('settled replay proves exact pinned predecessor across create, scoped edit,
   assert.equal(one.previousSourceSha256,base.scene.sourceSha256);
   assert.equal(one.sourceSha256,edit.scene.sourceSha256);
   assert.equal(one.revisionDelta.counts.added,1);
+
+  const exported=path.join(dir,'standalone-review.json');
+  const put=(argv,file=exported)=>[...argv,'--output-source',file];
+  const wrong=exercise(put(lineage(edit,unrelated)),{expectStatus:2,reason:'REPLAY_SETTLED_LINEAGE_MISMATCH'});
+  assert.equal(Object.hasOwn(wrong,'sourceExported'),false);
+  assert.equal(fs.existsSync(exported),false);
+  const original=fs.readFileSync(path.join(edit.folder,'B143_SOURCE_REVIEW_ONLY.json'));
+  const copied=exercise(put(lineage(edit,base)),{expectStatus:0});
+  const bytes=fs.readFileSync(exported);
+  assert.equal(copied.sourceExported,true);
+  assert.equal(copied.outputSourceFileSha256,sha(bytes));
+  const review=compileDesign(JSON.parse(bytes));
+  assert.equal(review.sourceSha256,edit.scene.sourceSha256);
+  assert.equal(review.geometrySha256,edit.scene.geometrySha256);
+  assert.deepEqual(fs.readFileSync(path.join(edit.folder,'B143_SOURCE_REVIEW_ONLY.json')),original);
+  exercise(put(lineage(edit,base)),{expectStatus:2,reason:'REPLAY_OUTPUT_SOURCE_FILE'});
+  assert.deepEqual(fs.readFileSync(exported),bytes);
+  exercise(put(base.opts(),path.join(dir,'bounded_owned_result.json')),{expectStatus:64,reason:'REPLAY_USAGE'});
+  exercise(put(base.opts(),path.join(dir,'note:review.json')),{expectStatus:64,reason:'REPLAY_USAGE'});
+  const standalone=path.join(dir,'base-review.json');
+  assert.equal(exercise(put(base.opts(),standalone),{expectStatus:0}).sourceExported,true);
+  assert.equal(compileDesign(JSON.parse(fs.readFileSync(standalone))).sourceSha256,base.scene.sourceSha256);
+
   const back=exercise(lineage(undo,edit),{expectStatus:0});
   assert.equal(back.verifiedPrior.sourceSha256,edit.scene.sourceSha256);
   assert.equal(back.sourceSha256,base.scene.sourceSha256);
