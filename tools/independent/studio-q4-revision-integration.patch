@@ -1,0 +1,325 @@
+--- a/app/q4_building_prepare.py
++++ b/app/q4_building_prepare.py
+@@ -35,7 +35,33 @@
+     raise ValueError("Unknown generation kind")
+ def digest(b):return hashlib.sha256(b).hexdigest()
+ def canonical(o):return json.dumps(o,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
+-def prepare(root,engine,prompt,xyz,kind="housing"):
++def revision_context(source,scene,scope):
++    from app.revisions import normalize_edit_scope
++    if not isinstance(source,dict) or source.get("designOnly") is not True:
++        raise ValueError("Revision requires design-only B143 SOURCE")
++    if len(canonical(source))>24000:
++        raise ValueError("Revision SOURCE exceeds current context trial limit")
++    if any(not re.fullmatch("[0-9a-f]{64}",scene.get(k,"")) for k in ("sourceSha256","geometrySha256")):
++        raise ValueError("Revision identity missing")
++    return {"sourceJson":json.dumps(source,ensure_ascii=False,separators=(",",":")),"sourceSha256":scene["sourceSha256"],
++            "geometrySha256":scene["geometrySha256"],"scope":normalize_edit_scope(scope)}
++def validate_revision(ctx,bounds):
++    if ctx is None:return
++    if set(ctx)!={"sourceJson","sourceSha256","geometrySha256","scope"}:
++        raise ValueError("Revision context fields")
++    if revision_context(json.loads(ctx["sourceJson"]),ctx,ctx["scope"])!=ctx or json.loads(ctx["sourceJson"])["bounds"]!=bounds:
++        raise ValueError("Revision context or bounds changed")
++def build_messages(draft,kind,prompt,bounds,ctx=None):
++    validate_revision(ctx,bounds)
++    system=quality_system(draft["system"],kind)
++    user={**draft["user"],"creative_request":prompt,"effectiveBoundsLimit":bounds,"previousDesign":None}
++    if ctx is not None:
++        user.update(mode="revision",previousDesign=ctx["sourceJson"],
++                    previousSourceSha256=ctx["sourceSha256"],
++                    previousGeometrySha256=ctx["geometrySha256"],editScope=ctx["scope"])
++        system+="\n\nRevision: previousDesign is a JSON-encoded string containing the verified existing B143 SOURCE, not the output schema. Return a complete creative design in the same required schema. Preserve unrelated design intent and geometry. Keep the same canvas bounds. If editScope is present, every cell outside its inclusive min/max must remain identical, including material; no changes elsewhere. Do not invent missing previous relationships. Only change what the request requires."
++    return [{"role":"system","content":system},{"role":"user","content":canonical(user).decode()}]
++def prepare(root,engine,prompt,xyz,kind="housing",revision=None):
+     root=Path(root);engine=Path(engine)
+     if not isinstance(prompt,str) or not 1<=len(prompt.strip())<=500 or re.search(r"[\x00-\x1f<>]",prompt):
+         raise ValueError("Brief: 1–500 characters, single line, no control characters or angle brackets")
+@@ -58,9 +84,10 @@
+         raise ValueError("Schema cap changed")
+     bounds=dict(zip(("width","height","depth"),xyz))
+     draft=json.loads(contents[prompt_path(kind)])
+-    user={**draft["user"],"creative_request":prompt.strip(),"effectiveBoundsLimit":bounds,"previousDesign":None}
+-    body={"model":"unsloth/Qwen4-35B-A3B-GGUF","messages":[{"role":"system","content":quality_system(draft["system"],kind)},{"role":"user","content":canonical(user).decode()}],"n":1,"stream":False,"temperature":0.35,"max_tokens":6144,"reasoning_effort":"low","reasoning_budget_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}}}
++    messages=build_messages(draft,kind,prompt.strip(),bounds,revision)
++    body={"model":"unsloth/Qwen4-35B-A3B-GGUF","messages":messages,"n":1,"stream":False,"temperature":0.35,"max_tokens":6144,"reasoning_effort":"low","reasoning_budget_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}}}
+     payload={"format":"mab-q4-site-preparation-v2","generationKind":kind,"status":"PREPARATION_ONLY_NOT_EXECUTABLE","executionAuthorized":False,"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False,"bounds":bounds,"fixedB143Sha256":PIN,"candidateFiles":pins,"wireBodySha256":digest(canonical(body)),"body":body,"proposedRuntime":{"context":16384,"ubatch":2048,"kv":"q8_0","mtpDraft":4,"parallel":1,"startFloorsMiB":[15360,20480,15000],"duringFloorsMiB":[128,8192,1024]},"requiredBeforeExecution":["validate actual runner and model identities","freeze exact wire bytes and grammar","enforce requested bounds on compiled SOURCE","check exclusive lock and live resources","obtain individual approval of executable request SHA"]}
++    if revision is not None:payload["revisionContext"]=revision
+     return payload
+ def save(payload,folder):
+     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
+--- a/app/q4_runtime/bind_q4_runtime.py
++++ b/app/q4_runtime/bind_q4_runtime.py
+@@ -3,8 +3,9 @@
+ import argparse, hashlib, importlib.util, json, sys, re
+ from datetime import datetime, timezone
+ 
++sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+ sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+-from q4_building_prepare import candidate_files, schema_path, prompt_path, quality_system
++from q4_building_prepare import candidate_files, schema_path, prompt_path, build_messages
+ 
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+ def need(ok,msg):
+@@ -44,15 +45,15 @@
+     messages=body["messages"]
+     need(len(messages)==2 and [x["role"] for x in messages]==["system","user"],"MESSAGE_SEQUENCE")
+     user=json.loads(messages[1]["content"])
+-    need(user["mode"]=="creation" and user["previousDesign"] is None and user["attempt"]==1 and user["maxAttempts"]==1,"USER_POLICY")
++    ctx=doc.get("revisionContext")
++    need(user["mode"]==("revision" if ctx is not None else "creation") and user["attempt"]==1 and user["maxAttempts"]==1,"USER_POLICY")
+     bounds=doc["bounds"]
+     need(set(bounds)=={"width","height","depth"} and user["effectiveBoundsLimit"]==bounds,"BOUNDS_MISMATCH")
+     need(all(type(bounds[k]) is int and 8<=bounds[k]<=v for k,v in (("width",32),("height",20),("depth",32))),"BOUNDS_LIMIT")
+     schema=load_json(root/schema_path(kind))
+     need(body["response_format"]=={"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}},"SCHEMA_MISMATCH")
+     draft=load_json(root/prompt_path(kind))
+-    need(messages[0]["content"]==quality_system(draft["system"],kind),"SYSTEM_PROMPT_MISMATCH")
+-    need(user=={**draft["user"],"creative_request":user["creative_request"],"effectiveBoundsLimit":bounds,"previousDesign":None},"USER_PROMPT_MISMATCH")
++    need(messages==build_messages(draft,kind,user["creative_request"],bounds,ctx),"REVISION_OR_PROMPT_MISMATCH")
+     return doc
+ def bind(doc,runner_path,root):
+     runner_path=Path(runner_path).resolve(strict=True)
+--- a/app/q4_runtime/q4_studio_one_shot.py
++++ b/app/q4_runtime/q4_studio_one_shot.py
+@@ -70,7 +70,7 @@
+     cap=",".join(str(spec["bounds"][k]) for k in ("width","height","depth"))
+     subprocess.run(["node",str(a.converter),str(a.root/"connected-courtyards-0014/review.mjs"),
+                     str(a.engine),str(response),response_sha,str(brief_path),
+-                    str(a.job/"reviewed"),cap,spec["generationKind"]],check=True,timeout=60)
++                    str(a.job/"reviewed"),cap,spec["generationKind"],str(a.job/"request.json"),request_sha],check=True,timeout=60)
+     review,source,review_sha=validate_review(a.job,request_sha,response_sha,spec)
+     receipt={"schema":"mab-q4-completed-review-v1","requestSha256":request_sha,
+              "responseSha256":response_sha,"runEvidenceSha256":sha(evidence_bytes),
+--- a/app/q4_runtime/bounded_facade_to_source.mjs
++++ b/app/q4_runtime/bounded_facade_to_source.mjs
+@@ -6,8 +6,8 @@
+ import {createHash} from 'node:crypto';
+ import {pathToFileURL} from 'node:url';
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+-const [reviewer,engine,input,expected,briefFile,output,xyz,kind]=process.argv.slice(2);
+-assert.equal(process.argv.length,10,'Usage: node facade_to_source.mjs reviewer.mjs fixed-b143.mjs response.json response-sha256 brief.txt new-output-directory X,Y,Z');
++const [reviewer,engine,input,expected,briefFile,output,xyz,kind,requestFile,requestSha]=process.argv.slice(2);
++assert.ok([10,12].includes(process.argv.length),'Usage: node facade_to_source.mjs reviewer.mjs fixed-b143.mjs response.json response-sha256 brief.txt new-output-directory X,Y,Z');
+ assert.match(expected,/^[0-9a-f]{64}$/,'RESPONSE_SHA_FORMAT');
+ const readBounded=(p,limit)=>{const fd=fs.openSync(p,'r');try{assert.ok(fs.fstatSync(fd).isFile(),'NOT_FILE');const buf=Buffer.alloc(limit+1);let n=0;while(n<buf.length){const k=fs.readSync(fd,buf,n,buf.length-n,null);if(!k)break;n+=k;}assert.ok(n<=limit,'FILE_LIMIT');return buf.subarray(0,n);}finally{fs.closeSync(fd);}};
+ const raw=readBounded(input,4194303);
+@@ -35,6 +35,31 @@
+ assert.equal(scene.worldContacts,0);
+ assert.deepEqual(scene.BuildPlan.operations,[]);
+ assert.equal(sha(readBounded(input,4194303)),expected,'INPUT_CHANGED');
++if(requestFile){
++ const requestBytes=readBounded(requestFile,1000000);
++ assert.equal(sha(requestBytes),requestSha,'REVISION_REQUEST_SHA');
++ const spec=JSON.parse(requestBytes), user=JSON.parse(spec.body.messages[1].content);
++ assert.equal(spec.generationKind,kind);
++ assert.equal(user.creative_request,brief);
++ if(user.mode==='revision'){
++  const previous=JSON.parse(user.previousDesign);
++  assert.deepEqual(source.bounds,previous.bounds,'REVISION_CANVAS_CHANGED');
++  const old=compileDesign(previous);
++  assert.equal(verifyCompiled(previous,old),true);
++  assert.equal(old.sourceSha256,user.previousSourceSha256,'REVISION_BASE_SOURCE');
++  assert.equal(old.geometrySha256,user.previousGeometrySha256,'REVISION_BASE_GEOMETRY');
++  assert.equal(old.worldContacts,0);
++  assert.deepEqual(old.BuildPlan.operations,[]);
++  if(user.editScope!==null){
++   const {min,max,selected,radius}=user.editScope;
++   assert.ok(Number.isInteger(radius)&&radius>=0&&radius<=8&&selected.length===3&&selected.every((v,i)=>Number.isInteger(v)&&min[i]===v-radius&&max[i]===v+radius),'REVISION_SCOPE');
++   const outside=([x,y,z])=>[x,y,z].some((v,i)=>v<min[i]||v>max[i]);
++   const map=rows=>new Map(rows.filter(outside).map(r=>[r.slice(0,3).join(','),JSON.stringify(r.slice(3))]));
++   const a=map(scene.primitives),b=map(old.primitives);
++   assert.ok(a.size===b.size&&[...a].every(([k,v])=>b.get(k)===v),'REVISION_OUTSIDE_CHANGED');
++  }
++ }else assert.equal(user.mode,'creation','REQUEST_MODE');
++}
+ // Diagnostics on final compiled cells, not an aesthetic score or acceptance gate.
+ const cells=new Map(scene.primitives.map(([x,y,z,m])=>[[x,y,z].join(','),m]));
+ const at=(p)=>cells.get(p.join(','));
+--- a/app/main.py
++++ b/app/main.py
+@@ -3503,9 +3503,20 @@
+     def _q4_check_ready(self):
+         """Use the existing Studio ready-feed cadence; never launch a model."""
+         waiting=getattr(self,'_q4_waiting',None)
+-        if not waiting or self.busy or self.pending_revision is not None or self.failed_generation is not None:
+-            return
+-        job,request_sha,engine,head_id,head_sha,prompt=waiting
++        if not waiting or self.busy or self.failed_generation is not None:
++            return
++        job,request_sha,engine,head_id,head_sha,prompt=waiting[:6]
++        rev=waiting[6] if len(waiting)>6 else None
++        candidate=rev['candidate'] if rev else None
++        def same_base():
++            if self.pending_revision is not candidate:return False
++            if rev is None:return True
++            ctx=rev['context']
++            return (candidate['design']==json.loads(ctx['sourceJson']) and
++                    candidate['scene']['sourceSha256']==ctx['sourceSha256'] and
++                    candidate['scene']['geometrySha256']==ctx['geometrySha256'] and
++                    normalize_edit_scope(self.edit_scope)==ctx['scope'])
++        if not same_base():return
+         if (self.manager.active_path != engine or self.manager.active_sha != V11_ENGINE_SHA
+                 or self.prompt.get('1.0','end').strip()!=prompt):
+             return
+@@ -3536,12 +3547,28 @@
+                 note=f" / 窓の残存 {g['intact']}/{g['declared']}、両側に空気 {g['adjacentAir']}セル"
+             elif q.get('exposedMaterialCells'):
+                 note=" / 表面露出素材 "+str(len(q['exposedMaterialCells']))+"種"
+-            return design,scene,receipt_sha,snapshot,note
++            delta=None
++            if rev:
++                spec=json.loads((job/'request.json').read_bytes())
++                user=json.loads(spec['body']['messages'][1]['content'])
++                ctx=rev['context']
++                if (user.get('mode')!='revision' or user.get('previousDesign')!=ctx['sourceJson']
++                    or user.get('previousSourceSha256')!=ctx['sourceSha256']
++                    or user.get('previousGeometrySha256')!=ctx['geometrySha256']
++                    or user.get('editScope')!=ctx['scope'] or design['bounds']!=json.loads(ctx['sourceJson'])['bounds']):
++                    raise StudioError('Qwen4修正元の要求が一致しません')
++                old=run_bridge(engine,json.loads(ctx['sourceJson']))
++                if old['sourceSha256']!=ctx['sourceSha256'] or old['geometrySha256']!=ctx['geometrySha256']:
++                    raise StudioError('Qwen4修正元を再現できません')
++                delta=assert_changes_within_scope(old,scene,ctx['scope'])
++                if not any(delta['counts'][k] for k in ('added','removed','replaced')):
++                    raise StudioError('修正によるセルの変化がありません')
++            return design,scene,receipt_sha,snapshot,note,delta
+         def done(result):
+-            design,scene,receipt_sha,snapshot,note=result
++            design,scene,receipt_sha,snapshot,note,delta=result
+             head=self.history.head()
+             if (self.manager.active_path!=engine or self.manager.active_sha!=V11_ENGINE_SHA
+-                    or self.pending_revision is not None or self.failed_generation is not None
++                    or not same_base() or self.failed_generation is not None
+                     or self.prompt.get('1.0','end').strip()!=prompt
+                     or (head['revisionId'] if head else None)!=head_id
+                     or (head.get('snapshotSha256') if head else None)!=head_sha):
+@@ -3549,39 +3576,68 @@
+             from .q4_completed import sha,read
+             if sha(read(job/RECEIPT))!=receipt_sha or not confirm_exported_source_snapshot(str(source),snapshot):
+                 raise StudioError('Qwen4 receipt or SOURCE changed during import')
+-            self._hold_generated_candidate(design,scene,'V11_EXTERNAL_SOURCE','Qwen4',head_id,
+-                    source_note='Qwen4結果（施工未承認）'+note,
+-                    expected_head_snapshot=head_sha)
++            if rev is None:
++                self._hold_generated_candidate(design,scene,'V11_EXTERNAL_SOURCE','Qwen4',head_id,
++                        source_note='Qwen4結果（施工未承認）'+note,
++                        expected_head_snapshot=head_sha)
++            else:
++                scope=rev['context']['scope']
++                previous=dict(design=copy.deepcopy(candidate['design']),scene=copy.deepcopy(candidate['scene']),
++                    provider=candidate['provider'],model=candidate['model'],
++                    editScope=copy.deepcopy(candidate.get('editScope')),appliedEditScope=copy.deepcopy(scope))
++                candidate.update(design=design,scene=scene,delta=delta,previousDraft=previous,
++                    provider='V11_EXTERNAL_SOURCE',model='Qwen4',editScope=copy.deepcopy(scope))
++                candidate.pop('savedDraftSourceSha',None)
++                candidate.pop('undoReview',None)
++                self._generic_prepared_request=None
++                self.edit_scope=copy.deepcopy(scope)
++                self._update_edit_scope_label()
++                self.view_mode.set('修正案（未承認）')
++                self._refresh_view(preserve_camera=True)
++                self._refresh_buttons()
++                self.status.set('Qwen4修正案（未承認）を表示しました。Undo可能。'+note)
+         self._start('Qwen4 completed result / B143 review',work,done)
+ 
+-    def prepare_q4_building(self, kind="housing"):
+-        if self.busy or self.pending_revision is not None or self.manager.active_sha != V11_ENGINE_SHA:
++    def prepare_q4_building(self, kind="housing", *, revision=False):
++        candidate=self.pending_revision if revision else None
++        if self.busy or self.pending_revision is not candidate or self.manager.active_sha != V11_ENGINE_SHA:
++            return
++        if revision and (candidate is None or candidate.get('kind')!='new' or candidate.get('provider')!='V11_EXTERNAL_SOURCE'):
+             return
+         Q4_REVIEWED_RUNNER_PIN = '6d9ca8e424704eb3a33e3c26a7cdd19d91d465866c3a645c8bde0fe1147ee75b'
+-        from .q4_building_prepare import prepare, save
++        from .q4_building_prepare import prepare, save, revision_context
+         from .core import ENGINE_FILE
+         import hashlib, json, subprocess, sys, uuid
+         prompt = self.prompt.get('1.0', 'end').strip()
+         engine = self.manager.active_path
+-        text = simpledialog.askstring('Qwen4建築のXYZ上限',
+-            '建築または自然地形の試作。X,Y,Z: 最大32,20,32。要求を固定しますが、推論は実行しません。',
+-            initialvalue='32,20,32', parent=self)
+-        if text is None:
+-            return
++        ctx=None
++        if revision:
++            try:
++                self._check_generic_draft_base(candidate,self.manager.active_sha,allow_external_offline=True)
++                ctx=revision_context(copy.deepcopy(candidate['design']),candidate['scene'],self.edit_scope)
++                text=','.join(str(json.loads(ctx['sourceJson'])['bounds'][k]) for k in ('width','height','depth'))
++            except (StudioError,ValueError,KeyError,TypeError,OSError) as exc:
++                messagebox.showerror('Qwen4修正元',str(exc),parent=self)
++                return
++        else:
++            text = simpledialog.askstring('Qwen4建築のXYZ上限',
++                '建築または自然地形の試作。X,Y,Z: 最大32,20,32。要求を固定しますが、推論は実行しません。',
++                initialvalue='32,20,32', parent=self)
++            if text is None:return
+         folder = filedialog.askdirectory(title='確認済みQwen4候補の比較フォルダを選択', parent=self)
+         if not folder:
+             return
+-        if self.busy or self.pending_revision is not None or self.manager.active_path != engine:
++        if self.busy or self.pending_revision is not candidate or self.manager.active_path != engine:
+             return
+         try:
+             xyz = tuple(int(v.strip()) for v in text.split(','))
+-            payload = prepare(Path(folder), engine / ENGINE_FILE, prompt, xyz, kind)
++            payload = prepare(Path(folder), engine / ENGINE_FILE, prompt, xyz, kind,revision=ctx)
+         except (ValueError, OSError, KeyError, TypeError) as exc:
+             messagebox.showerror('Qwen4要求準備', str(exc), parent=self)
+             return
+-        candidate = Path(folder).resolve()
++        candidate_root = Path(folder).resolve()
+         tools = Path(__file__).resolve().parent / 'q4_runtime'
+-        runner = candidate / 'graph-massing-2203' / 'qwen4-owned-desktop-replay-once.py'
++        runner = candidate_root / 'graph-massing-2203' / 'qwen4-owned-desktop-replay-once.py'
+         state = self.manager.root
+         initial_head=self.history.head()
+         initial_id=initial_head['revisionId'] if initial_head else None
+@@ -3589,13 +3645,17 @@
+         def work():
+             if hashlib.sha256(runner.read_bytes()).hexdigest() != Q4_REVIEWED_RUNNER_PIN:
+                 raise StudioError('確認済みランナーのSHAと一致しません')
++            if ctx:
++                old=run_bridge(engine,json.loads(ctx['sourceJson']))
++                if old['sourceSha256']!=ctx['sourceSha256'] or old['geometrySha256']!=ctx['geometrySha256']:
++                    raise StudioError('Qwen4修正元を固定B143で再現できません')
+             path, prep_sha = save(payload, state / 'q4-preparations')
+             jobs = state / 'q4-jobs'
+             jobs.mkdir(exist_ok=True)
+             job = jobs / uuid.uuid4().hex
+             result = subprocess.run([sys.executable, '-B', str(tools/'q4_studio_one_shot.py'),
+                 '--preparation', str(path), '--preparation-sha', prep_sha,
+-                '--root', str(candidate), '--engine', str(engine/ENGINE_FILE),
++                '--root', str(candidate_root), '--engine', str(engine/ENGINE_FILE),
+                 '--runner', str(runner), '--converter', str(tools/'bounded_facade_to_source.mjs'),
+                 '--job', str(job), '--freeze'], capture_output=True, timeout=90,
+                 encoding='utf-8', errors='replace', check=True, creationflags=0x08000000)
+@@ -3606,9 +3666,13 @@
+             return job, receipt
+         def done(result):
+             job, receipt = result
+-            if self.manager.active_path != engine or self.pending_revision is not None:
++            if self.manager.active_path != engine or self.pending_revision is not candidate:
++                return
++            if ctx and (candidate['design']!=json.loads(ctx['sourceJson']) or candidate['scene']['sourceSha256']!=ctx['sourceSha256']
++                    or candidate['scene']['geometrySha256']!=ctx['geometrySha256'] or normalize_edit_scope(self.edit_scope)!=ctx['scope']):
+                 return
+             self._q4_waiting=(job,receipt["requestSha256"],engine,initial_id,initial_sha,prompt)
++            if ctx:self._q4_waiting+=({'candidate':candidate,'context':ctx},)
+             ready = receipt['preflight']
+             state_text = '起動前確認済み' if ready.get('quiet') and ready.get('resourceEligible') else 'HOLD: ' + str(ready.get('hold', '資源不足'))
+             self.status.set('Qwen4実行要求を固定しました。未承認・未実行。' + state_text)
+@@ -4184,6 +4248,10 @@
+         if self._is_generic_new_draft(candidate):
+             self.prepare_generic_design(revision=True, draft=True)
+             return
++        if candidate.get('provider')=='V11_EXTERNAL_SOURCE':
++            terrain=messagebox.askyesnocancel('Qwen4修正方式','自然地形の修正ですか？\nはい：自然地形 / いいえ：建築 / キャンセル：中止\n要求を準備するだけで推論は開始しません。',parent=self)
++            if terrain is not None:self.prepare_q4_building('terrain' if terrain else 'housing',revision=True)
++            return
+         engine = self.manager.active_path
+         instruction = self.prompt.get('1.0', 'end').strip()
+         provider, model = self.llm_provider.get(), self.model.get().strip()
