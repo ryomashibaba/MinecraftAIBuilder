@@ -157,6 +157,29 @@ export function ownedStartupSettlement(error){
  return error instanceof OwnedStartupFailure?error.preServiceSettlement:{};
 }
 
+const SAFE_OWNED_STARTUP_REASONS=new Set([
+ 'OWNED_OLLAMA_WINDOWS_REQUIRED','OWNED_OLLAMA_MONITOR_BINDING_REQUIRED',
+ 'OWNED_OLLAMA_EXE_REQUIRED','OWNED_OLLAMA_PORT_11435_NOT_FREE',
+ 'OWNED_OLLAMA_EXITED_BEFORE_LISTEN','OWNED_OLLAMA_PORT_PID_MISMATCH',
+ 'OWNED_OLLAMA_LISTENER_NOT_READY','OWNED_OLLAMA_OS_FILE_MISSING',
+ 'OWNED_OLLAMA_OS_ACCESS_DENIED','OWNED_OLLAMA_OS_DLL_MISSING',
+ 'OWNED_OLLAMA_OS_BAD_EXECUTABLE','OWNED_OLLAMA_OS_ELEVATION_REQUIRED',
+ 'OWNED_LISTENER_OUTPUT_INVALID','OWNED_LISTENER_IDENTITY_UNAVAILABLE','OWNED_LISTENER_PID_INVALID'
+]);
+export function parseOwnedOllamaStartupLine(line){
+ let first;
+ if(typeof line==='string'&&line.length<=4096){
+  try{first=JSON.parse(line);}catch{/* ignore private or malformed stdout */}
+ }
+ if(first?.status==='HOLD_OWNED_PROCESS_UNPROVEN'&&first.modelCalls===0&&
+    first.networkCalls===0&&first.worldWrites===0&&SAFE_OWNED_STARTUP_REASONS.has(first.startupReason))
+  throw Error(first.startupReason);
+ if(first?.status!=='OWNED_OLLAMA_STARTED'||first.port!==PORT||
+    first.killOnCloseJob!==true||!Number.isSafeInteger(first.pid)||first.pid<=0)
+  throw Error('OWNED_OLLAMA_START_UNVERIFIED');
+ return first;
+}
+
 /** Start only a fresh owned server on 127.0.0.1:11435 and a separate sensor. */
 export async function createWindowsOwnedOllamaController({
  pythonExe,ollamaExe,expectedHead,expectedBranch=BRANCH,repoRoot=ROOT,now=()=>Date.now(),providerDiagnosticPath=null,
@@ -307,10 +330,7 @@ export async function createWindowsOwnedOllamaController({
   owner.on('error',()=>{/* no verified start; existing bounded handshake fails closed */});
   lines=createInterface({input:owner.stdout,crlfDelay:Infinity});
   lines.on('line',pushLine);
-  const first=JSON.parse(await nextLine(15000));
-  if(first.status!=='OWNED_OLLAMA_STARTED'||first.port!==PORT||
-     first.killOnCloseJob!==true||!Number.isSafeInteger(first.pid)||first.pid<=0)
-   throw Error('OWNED_OLLAMA_START_UNVERIFIED');
+  const first=parseOwnedOllamaStartupLine(await nextLine(15000));
   if(first.listenerPid!==first.pid||first.monitorPid!==monitor.pid||
      first.configuredContextLength!==CONTEXT_LENGTH||
      first.configuredParallelRequests!==1||first.configuredMaxLoadedModels!==1||

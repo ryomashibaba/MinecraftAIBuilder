@@ -131,13 +131,37 @@ def parse_listener_pids(output, port=11435):
     return sorted(found)
 
 
+def parse_listener_bytes(output, port=11435):
+    # netstat localizes its headers using the Windows console code page.
+    # The ownership-bearing TCP rows use ASCII address, state and PID tokens.
+    # Read bytes even when the Python supervisor is in UTF-8 mode, and never
+    # replace undecodable bytes on a row claiming the protected local port.
+    if not isinstance(output, bytes) or not isinstance(port, int):
+        raise ValueError('OWNED_LISTENER_OUTPUT_INVALID')
+    target = str(port).encode('ascii')
+    rows = []
+    for line in output.splitlines():
+        fields = line.split()
+        if (len(fields) < 2 or fields[0].upper() != b'TCP' or
+                fields[1].rsplit(b':', 1)[-1] != target):
+            continue
+        try:
+            row = line.decode('ascii')
+        except UnicodeDecodeError as exc:
+            raise ValueError('OWNED_LISTENER_OUTPUT_INVALID') from exc
+        if len(fields) < 5:
+            raise ValueError('OWNED_LISTENER_OUTPUT_INVALID')
+        rows.append(row)
+    return parse_listener_pids('\n'.join(rows), port)
+
+
 def _port_listener_pids(port=11435):
     result = subprocess.run(['netstat.exe', '-ano', '-p', 'tcp'],
-                            capture_output=True, text=True, timeout=5,
+                            capture_output=True, timeout=5,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode != 0:
         raise OSError('OWNED_LISTENER_IDENTITY_UNAVAILABLE')
-    return parse_listener_pids(result.stdout, port)
+    return parse_listener_bytes(result.stdout, port)
 
 
 class OwnedProviderDiagnostics:
@@ -380,6 +404,40 @@ def _owner(folder):
             time.sleep(0.05)
 
 
+OWNED_STARTUP_REASONS = frozenset({
+    'OWNED_OLLAMA_WINDOWS_REQUIRED',
+    'OWNED_OLLAMA_MONITOR_BINDING_REQUIRED',
+    'OWNED_OLLAMA_EXE_REQUIRED',
+    'OWNED_OLLAMA_PORT_11435_NOT_FREE',
+    'OWNED_OLLAMA_EXITED_BEFORE_LISTEN',
+    'OWNED_OLLAMA_PORT_PID_MISMATCH',
+    'OWNED_OLLAMA_LISTENER_NOT_READY',
+    'OWNED_LISTENER_OUTPUT_INVALID',
+    'OWNED_LISTENER_IDENTITY_UNAVAILABLE',
+    'OWNED_LISTENER_PID_INVALID',
+})
+
+
+class OwnedStartupHoldReported(Exception):
+    """Startup refusal was already sent; preserve cleanup but don't repeat it."""
+
+
+def owned_startup_hold(error):
+    # The controller receives categories, never exceptions, paths or stdout.
+    # This line does not attest that a launched process has been cleaned up.
+    reason = str(error)
+    if reason not in OWNED_STARTUP_REASONS:
+        reason = {2: 'OWNED_OLLAMA_OS_FILE_MISSING',
+                  3: 'OWNED_OLLAMA_OS_FILE_MISSING',
+                  5: 'OWNED_OLLAMA_OS_ACCESS_DENIED',
+                  126: 'OWNED_OLLAMA_OS_DLL_MISSING',
+                  193: 'OWNED_OLLAMA_OS_BAD_EXECUTABLE',
+                  740: 'OWNED_OLLAMA_OS_ELEVATION_REQUIRED'}.get(
+                      getattr(error, 'winerror', None), 'OWNED_OLLAMA_START_UNVERIFIED')
+    return {'status': 'HOLD_OWNED_PROCESS_UNPROVEN', 'startupReason': reason,
+            'modelCalls': 0, 'networkCalls': 0, 'worldWrites': 0}
+
+
 def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
     """Own only a fresh Ollama server bound to the dedicated 11435 endpoint.
 
@@ -420,6 +478,7 @@ def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
     pid = None
     last_seq = 0
     last_sample_ms = 0
+    started = False
     try:
         pid = tree.start(str(exe), ['serve'],
                          env=owned_ollama_environment(context_length),
@@ -450,6 +509,7 @@ def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
                           'configuredGpuOverheadBytes': 0,
                           'configuredScheduleSpread': False,
                           'configuredMaxQueue': 1}), flush=True)
+        started = True
         while True:
             if _port_listener_pids(11435) != [pid]:
                 stop_reason = 'OWNED_PORT_IDENTITY_MISMATCH'
@@ -497,11 +557,17 @@ def _ollama_supervisor(executable, sample_folder, nonce, monitor_pid):
                 break
             break
     except Exception as exc:
+        # Give the controller a bounded reason before any STOPPED receipt.
+        # A stop receipt must not be mistaken for the first startup line.
+        if not started:
+            print(json.dumps(owned_startup_hold(exc)), flush=True)
         # An unexpected exit used to skip the stop receipt entirely.
         # Keep only a fixed classification, never exception text or paths.
         stop_reason = ('OWNED_OLLAMA_EXITED_UNEXPECTEDLY'
                        if str(exc) == 'OWNED_OLLAMA_EXITED_UNEXPECTEDLY'
                        else 'OWNED_SUPERVISOR_EXCEPTION')
+        if not started:
+            raise OwnedStartupHoldReported() from exc
         raise
     finally:
         try:
@@ -675,7 +741,12 @@ if __name__ == '__main__':
             _ollama_supervisor(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
         else:
             raise ValueError('OWNED_PROCESS_SELFTEST_ONLY')
-    except Exception:
-        print(json.dumps({'status': 'HOLD_OWNED_PROCESS_UNPROVEN',
-                          'modelCalls': 0, 'networkCalls': 0, 'worldWrites': 0}))
+    except OwnedStartupHoldReported:
+        sys.exit(2)
+    except Exception as exc:
+        if len(sys.argv) == 6 and sys.argv[1] == '--serve-ollama':
+            print(json.dumps(owned_startup_hold(exc)), flush=True)
+        else:
+            print(json.dumps({'status': 'HOLD_OWNED_PROCESS_UNPROVEN',
+                              'modelCalls': 0, 'networkCalls': 0, 'worldWrites': 0}))
         sys.exit(2)
