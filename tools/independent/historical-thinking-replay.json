@@ -1,0 +1,98 @@
+[
+  {
+    "name": "courtyard-house-space-derived",
+    "effort": "low",
+    "budget": 1024,
+    "usage": {
+      "completion_tokens": 2450,
+      "prompt_tokens": 985,
+      "total_tokens": 3435,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "responseSha": "bc250938ec5f56f805598c352a5486485c30d332dde452043e355f4898ef4f3e",
+    "compilerPass": true,
+    "report": {
+      "physical": {
+        "route": "blocked-marker",
+        "floating": 336,
+        "groups": 1
+      },
+      "living": true,
+      "interiors": [
+        {
+          "filled": 0,
+          "total": 72,
+          "fillRatio": 0
+        },
+        {
+          "filled": 32,
+          "total": 560,
+          "fillRatio": 0.05714285714285714
+        },
+        {
+          "filled": 63,
+          "total": 108,
+          "fillRatio": 0.5833333333333334
+        }
+      ],
+      "redundantAdjacent": 0,
+      "doors": 3,
+      "geometrySha256": "c8a335a8b0aac346ceb354ca7dbc665d0d6a024f271196fb073c5f02b42eaa4b",
+      "blocks": 3368,
+      "ops": 32,
+      "profiles": 0,
+      "materialCounts": {
+        "stone": 1256,
+        "concrete": 1529,
+        "metal": 0,
+        "glass": 94,
+        "wood": 487,
+        "glow": 2,
+        "accent": 0
+      },
+      "worldWrites": 0,
+      "usage": {
+        "completion_tokens": 2450,
+        "prompt_tokens": 985,
+        "total_tokens": 3435,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    }
+  },
+  {
+    "name": "courtyard-house-space-derived-high",
+    "effort": "high",
+    "budget": 2048,
+    "usage": {
+      "completion_tokens": 3442,
+      "prompt_tokens": 985,
+      "total_tokens": 4427,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "responseSha": "714dfbd7e1368c0bccdc0ca2d6f97374fbeb6051b20db3717cc5e5944c1ae2ce",
+    "compilerPass": false,
+    "error": "Error: SWEEP_SECTION"
+  },
+  {
+    "name": "courtyard-house-space-derived-xhigh-same-settings-retry",
+    "effort": "xhigh",
+    "budget": 3072,
+    "usage": {
+      "completion_tokens": 4453,
+      "prompt_tokens": 986,
+      "total_tokens": 5439,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "responseSha": "bf7891c53cd5109c876c7479511803b7bfda4cfdd10957899adeb5eab9180806",
+    "compilerPass": false,
+    "error": "Error: SWEEP_SECTION"
+  }
+]

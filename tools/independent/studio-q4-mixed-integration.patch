@@ -1,0 +1,90 @@
+--- a/app/q4_building_prepare.py
++++ b/app/q4_building_prepare.py
+@@ -6,24 +6,23 @@
+ import uuid
+ 
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+-FILES={
+-    "massing-wings-2224":("facade-form-first.schema.json","facade-form-first.gbnf","review-facade.mjs","compact-facade-review.mjs","compact-facade-decode.mjs","wall-insert.mjs"),
+-    "graph-aperture-2214":("connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs"),
+-}
+ SITE="site-massing-2314"
++MIXED="connected-courtyards-0014"
+ KINDS=("housing","terrain")
+-TERRAIN_DEPS=("review.mjs","compact-decode.mjs","connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs")
++MIXED_DEPS=("review.mjs","compact-decode.mjs","connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs","landform.mjs","wall-insert.mjs")
+ def candidate_files(kind):
+     if kind not in KINDS:raise ValueError("Unknown generation kind")
+-    return {**FILES,"terrain-graph-2214":TERRAIN_DEPS,
+-            SITE:(kind+".schema.json",kind+".gbnf",kind+"-prompt-draft.json","review-landform.mjs","landform.mjs")}
+-def schema_path(kind):return SITE+"/"+kind+".schema.json"
++    if kind=="housing":
++        return {MIXED:MIXED_DEPS+("mixed.schema.json","mixed.gbnf","mixed-prompt-draft.json")}
++    return {MIXED:MIXED_DEPS,SITE:("terrain.schema.json","terrain.gbnf","terrain-prompt-draft.json")}
++def schema_path(kind):
++    return MIXED+"/mixed.schema.json" if kind=="housing" else SITE+"/terrain.schema.json"
++def prompt_path(kind):
++    return MIXED+"/mixed-prompt-draft.json" if kind=="housing" else SITE+"/terrain-prompt-draft.json"
+ def quality_system(system,kind):
+     """One concise purpose-first review instruction; no extra output fields."""
+     if kind=="housing":
+         changes=(
+-            ("Give one unambiguous route from street through a living space to the garden.",
+-             "Give one unambiguous route between the required exterior access points through the spaces relevant to this brief."),
+             ("Make the street and garden elevations actually different in depth, height, or opening placement for a reason. For example an offset sheltered mass may meet the street while a lower garden volume opens to the light; this is a strategy, not a required arrangement.",
+              "Let each elevation respond to its actual orientation, purpose, daylight and approach; asymmetry is optional, not a recipe."),
+         )
+@@ -58,7 +57,7 @@
+     if any(caps[k]["maximum"]!=v for k,v in zip(("width","height","depth"),(32,20,32))):
+         raise ValueError("Schema cap changed")
+     bounds=dict(zip(("width","height","depth"),xyz))
+-    draft=json.loads(contents[SITE+"/"+kind+"-prompt-draft.json"])
++    draft=json.loads(contents[prompt_path(kind)])
+     user={**draft["user"],"creative_request":prompt.strip(),"effectiveBoundsLimit":bounds,"previousDesign":None}
+     body={"model":"unsloth/Qwen4-35B-A3B-GGUF","messages":[{"role":"system","content":quality_system(draft["system"],kind)},{"role":"user","content":canonical(user).decode()}],"n":1,"stream":False,"temperature":0.35,"max_tokens":6144,"reasoning_effort":"low","reasoning_budget_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}}}
+     payload={"format":"mab-q4-site-preparation-v2","generationKind":kind,"status":"PREPARATION_ONLY_NOT_EXECUTABLE","executionAuthorized":False,"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False,"bounds":bounds,"fixedB143Sha256":PIN,"candidateFiles":pins,"wireBodySha256":digest(canonical(body)),"body":body,"proposedRuntime":{"context":16384,"ubatch":2048,"kv":"q8_0","mtpDraft":4,"parallel":1,"startFloorsMiB":[15360,20480,15000],"duringFloorsMiB":[128,8192,1024]},"requiredBeforeExecution":["validate actual runner and model identities","freeze exact wire bytes and grammar","enforce requested bounds on compiled SOURCE","check exclusive lock and live resources","obtain individual approval of executable request SHA"]}
+--- a/app/q4_runtime/bind_q4_runtime.py
++++ b/app/q4_runtime/bind_q4_runtime.py
+@@ -4,7 +4,7 @@
+ from datetime import datetime, timezone
+ 
+ sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+-from q4_building_prepare import candidate_files, schema_path, SITE, quality_system
++from q4_building_prepare import candidate_files, schema_path, prompt_path, quality_system
+ 
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+ def need(ok,msg):
+@@ -50,7 +50,7 @@
+     need(all(type(bounds[k]) is int and 8<=bounds[k]<=v for k,v in (("width",32),("height",20),("depth",32))),"BOUNDS_LIMIT")
+     schema=load_json(root/schema_path(kind))
+     need(body["response_format"]=={"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}},"SCHEMA_MISMATCH")
+-    draft=load_json(root/SITE/(kind+"-prompt-draft.json"))
++    draft=load_json(root/prompt_path(kind))
+     need(messages[0]["content"]==quality_system(draft["system"],kind),"SYSTEM_PROMPT_MISMATCH")
+     need(user=={**draft["user"],"creative_request":user["creative_request"],"effectiveBoundsLimit":bounds,"previousDesign":None},"USER_PROMPT_MISMATCH")
+     return doc
+--- a/app/q4_runtime/q4_studio_one_shot.py
++++ b/app/q4_runtime/q4_studio_one_shot.py
+@@ -68,7 +68,7 @@
+     if brief_path.exists():need(read(brief_path)==brief.encode("utf-8"),"BRIEF_CHANGED")
+     else:write_new(brief_path,brief.encode("utf-8"))
+     cap=",".join(str(spec["bounds"][k]) for k in ("width","height","depth"))
+-    subprocess.run(["node",str(a.converter),str(a.root/"site-massing-2314/review-landform.mjs"),
++    subprocess.run(["node",str(a.converter),str(a.root/"connected-courtyards-0014/review.mjs"),
+                     str(a.engine),str(response),response_sha,str(brief_path),
+                     str(a.job/"reviewed"),cap,spec["generationKind"]],check=True,timeout=60)
+     review,source,review_sha=validate_review(a.job,request_sha,response_sha,spec)
+--- a/app/q4_runtime/bounded_facade_to_source.mjs
++++ b/app/q4_runtime/bounded_facade_to_source.mjs
+@@ -23,9 +23,9 @@
+ const design=JSON.parse(packet.choices[0].message.content);
+ assert.ok(Array.isArray(design.landforms)&&Array.isArray(design.design?.rooms),'SITE_FIELDS');
+ assert.ok(kind==='housing'?design.design.rooms.length>0:design.design.rooms.length===0,'GENERATION_KIND_MISMATCH');
+-const {reviewLandformDraft}=await import(pathToFileURL(path.resolve(reviewer)).href);
++const {check:reviewMixedDraft}=await import(pathToFileURL(path.resolve(reviewer)).href);
+ const {compileDesign,verifyCompiled}=await import(pathToFileURL(fixed).href);
+-const {source,report}=reviewLandformDraft(raw,expected,brief);
++const {source,report}=reviewMixedDraft(raw,expected,brief);
+ const cap=xyz.split(',').map(Number);
+ assert.ok(cap.length===3&&cap.every((v,i)=>Number.isSafeInteger(v)&&v>=8&&v<=[32,20,32][i]),'XYZ_CAP');
+ assert.ok(['width','height','depth'].every((k,i)=>Number.isSafeInteger(source.bounds[k])&&source.bounds[k]<=cap[i]),'SOURCE_EXCEEDS_REQUESTED_XYZ');
