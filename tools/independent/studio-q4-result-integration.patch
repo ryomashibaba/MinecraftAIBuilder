@@ -1,0 +1,242 @@
+--- a/app/q4_runtime/q4_studio_one_shot.py
++++ b/app/q4_runtime/q4_studio_one_shot.py
+@@ -3,7 +3,9 @@
+ user-approval gate; do not manufacture that approval or call execute implicitly.
+ """
+ from pathlib import Path
+-import argparse, json, os, re, sys, subprocess
++import argparse, json, os, re, sys, subprocess, io, contextlib
++sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
++from q4_completed import validate_review, runner_evidence, RECEIPT
+ from bind_q4_runtime import need, sha, canonical, read, validate_preparation, bind, preflight
+ 
+ def write_new(p,data):
+@@ -26,6 +28,7 @@
+         "bindingSha256":sha(read(Path(__file__).with_name("bind_q4_runtime.py"))),
+         "preparationImplementationSha256":sha(read(Path(__file__).resolve().parent.parent/"q4_building_prepare.py")),
+         "converterSha256":sha(read(a.converter)),
++        "resultValidatorSha256":sha(read(Path(__file__).resolve().parent.parent/"q4_completed.py")),
+         "wireSha256":sha(wire),"wireLength":len(wire),
+         "maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False,
+         "body":body,
+@@ -52,6 +55,33 @@
+     need(ready["quiet"] and ready["resourceEligible"],"LIVE_PREFLIGHT_HOLD: "+str(ready))
+     return spec,wire,runner
+ 
++def review_completed(a,request_sha,response_sha):
++    spec,wire,runner=verify_frozen(a,request_sha)
++    evidence_bytes=read(a.job/"owned-run-evidence.json")
++    runner_evidence(json.loads(evidence_bytes),request_sha,response_sha)
++    claim=a.job/("approved-once-"+request_sha+".claim")
++    need(claim.is_file() and claim.read_text(encoding="ascii")==request_sha,"NO_RUN_CLAIM")
++    response=a.job/"qwen4-original-response.json"
++    need(response_sha and sha(read(response,4194303))==response_sha,"RESPONSE_SHA_MISMATCH")
++    brief=json.loads(spec["body"]["messages"][1]["content"])["creative_request"]
++    brief_path=a.job/"review-brief.txt"
++    if brief_path.exists():need(read(brief_path)==brief.encode("utf-8"),"BRIEF_CHANGED")
++    else:write_new(brief_path,brief.encode("utf-8"))
++    cap=",".join(str(spec["bounds"][k]) for k in ("width","height","depth"))
++    subprocess.run(["node",str(a.converter),str(a.root/"site-massing-2314/review-landform.mjs"),
++                    str(a.engine),str(response),response_sha,str(brief_path),
++                    str(a.job/"reviewed"),cap,spec["generationKind"]],check=True,timeout=60)
++    review,source,review_sha=validate_review(a.job,request_sha,response_sha,spec)
++    receipt={"schema":"mab-q4-completed-review-v1","requestSha256":request_sha,
++             "responseSha256":response_sha,"runEvidenceSha256":sha(evidence_bytes),
++             "reviewSha256":review_sha,"sourceFileSha256":sha(source),
++             "geometrySha256":review["geometrySha256"],"constructionApproved":False}
++    tmp=a.job/(RECEIPT+".tmp")
++    write_new(tmp,canonical(receipt))
++    # Windows rename refuses to overwrite; publish only complete bytes.
++    need(not (a.job/RECEIPT).exists(),"RESULT_ALREADY_PUBLISHED")
++    tmp.rename(a.job/RECEIPT)
++
+ def main():
+     p=argparse.ArgumentParser(description=__doc__)
+     for n in ("preparation","root","engine","runner","converter","job"):p.add_argument("--"+n,type=Path,required=True)
+@@ -74,26 +104,30 @@
+         spec,wire,runner=verify_frozen(a,a.check)
+         print(json.dumps({"requestSha256":a.check,"preflight":preflight(runner),"executionAuthorized":False,"modelPosts":0}),flush=True)
+     elif a.review:
+-        spec,wire,runner=verify_frozen(a,a.review)
+-        claim=a.job/("approved-once-"+a.review+".claim")
+-        need(claim.is_file() and claim.read_text(encoding="ascii")==a.review,"NO_RUN_CLAIM")
+-        response=a.job/"qwen4-original-response.json"
+-        need(a.response_sha and sha(read(response,4194303))==a.response_sha,"RESPONSE_SHA_MISMATCH")
+-        brief=json.loads(spec["body"]["messages"][1]["content"])["creative_request"]
+-        brief_path=a.job/"review-brief.txt"
+-        write_new(brief_path,brief.encode("utf-8"))
+-        cap=",".join(str(spec["bounds"][k]) for k in ("width","height","depth"))
+-        subprocess.run(["node",str(a.converter),str(a.root/"site-massing-2314/review-landform.mjs"),
+-                        str(a.engine),str(response),a.response_sha,str(brief_path),
+-                        str(a.job/"reviewed"),cap,spec["generationKind"]],check=True,timeout=60)
++        review_completed(a,a.review,a.response_sha)
+     else:
+         spec,wire,runner=gate(a,a.execute_approved,os.environ.get("MAB_EXACT_USER_APPROVAL_MESSAGE"))
+         r=spec["runtimeReference"]
+         # Reuse the original ownership, resource and GPU residency checks,
+         # shard hashing, claim, one POST and cleanup without replacing them.
+         runner.H=a.job.resolve()
+-        runner.execute({"body":spec["body"],"wireBodySha256":spec["wireSha256"],
+-                        "weights":r["weightsRecordedNotRehashed"]},a.execute_approved)
+-        # Response review is deliberately a separate offline step.
++        class Capture(io.StringIO):
++            def write(self,value):
++                sys.__stdout__.write(value)
++                sys.__stdout__.flush()
++                return super().write(value)
++        capture=Capture()
++        with contextlib.redirect_stdout(capture):
++            runner.execute({"body":spec["body"],"wireBodySha256":spec["wireSha256"],
++                            "weights":r["weightsRecordedNotRehashed"]},a.execute_approved)
++        records=[]
++        for line in capture.getvalue().splitlines():
++            try:records.append(json.loads(line))
++            except ValueError:continue
++        response_sha=sha(read(a.job/"qwen4-original-response.json",4194303))
++        runner_evidence(records,a.execute_approved,response_sha)
++        write_new(a.job/"owned-run-evidence.json",canonical(records))
++        review_completed(a,a.execute_approved,response_sha)
++
+ if __name__=="__main__":main()
+ 
+--- a/app/main.py
++++ b/app/main.py
+@@ -2545,6 +2545,7 @@
+         except (OSError, ValueError):
+             # The GUI continues to work when a sync drive is offline.
+             pass
++        self._q4_check_ready()
+         self._v11_watch_after = self.after(120000, self._check_v11_ready_source)
+ 
+     def import_latest_v11_source(self):
+@@ -3499,6 +3500,53 @@
+                     '）。要素を変えず固定B143で再検証済み。')
+             return candidate, scene, note
+ 
++    def _q4_check_ready(self):
++        """Use the existing Studio ready-feed cadence; never launch a model."""
++        waiting=getattr(self,'_q4_waiting',None)
++        if not waiting or self.busy or self.pending_revision is not None or self.failed_generation is not None:
++            return
++        job,request_sha,engine,head_id,head_sha,prompt=waiting
++        if (self.manager.active_path != engine or self.manager.active_sha != V11_ENGINE_SHA
++                or self.prompt.get('1.0','end').strip()!=prompt):
++            return
++        from .q4_completed import RECEIPT, load_completed
++        from .core import ENGINE_FILE
++        if not (job/RECEIPT).is_file():return
++        head=self.history.head()
++        if ((head['revisionId'] if head else None)!=head_id or
++                (head.get('snapshotSha256') if head else None)!=head_sha):
++            return
++        self._q4_waiting=None  # one review attempt; no polling retries on failure
++        source=job/'reviewed'/'reviewed-source.json'
++        def work():
++            review,raw,receipt_sha=load_completed(job,request_sha,engine/ENGINE_FILE)
++            design,snapshot=read_pinned_external_source(str(source),allow_v11_shapes=True)
++            scene=run_bridge(engine,design)
++            if (scene['geometrySha256']!=review['geometrySha256'] or
++                    scene['sourceSha256']!=review['sourceSha256'] or
++                    scene['stats']['voxels']!=review['voxels'] or
++                    scene['worldContacts']!=0 or scene['BuildPlan']['operations']):
++                raise StudioError('Qwen4 reviewed SOURCE mismatch')
++            if source.read_bytes()!=raw or not confirm_exported_source_snapshot(str(source),snapshot):
++                raise StudioError('Qwen4 SOURCE changed during import')
++            return design,scene,receipt_sha,snapshot
++        def done(result):
++            design,scene,receipt_sha,snapshot=result
++            head=self.history.head()
++            if (self.manager.active_path!=engine or self.manager.active_sha!=V11_ENGINE_SHA
++                    or self.pending_revision is not None or self.failed_generation is not None
++                    or self.prompt.get('1.0','end').strip()!=prompt
++                    or (head['revisionId'] if head else None)!=head_id
++                    or (head.get('snapshotSha256') if head else None)!=head_sha):
++                raise StudioError('Qwen4 result context changed; proposal not adopted')
++            from .q4_completed import sha,read
++            if sha(read(job/RECEIPT))!=receipt_sha or not confirm_exported_source_snapshot(str(source),snapshot):
++                raise StudioError('Qwen4 receipt or SOURCE changed during import')
++            self._hold_generated_candidate(design,scene,'V11_EXTERNAL_SOURCE','Qwen4',head_id,
++                    source_note='Qwen4 completed local result; construction not approved.',
++                    expected_head_snapshot=head_sha)
++        self._start('Qwen4 completed result / B143 review',work,done)
++
+     def prepare_q4_building(self, kind="housing"):
+         if self.busy or self.pending_revision is not None or self.manager.active_sha != V11_ENGINE_SHA:
+             return
+@@ -3528,6 +3576,9 @@
+         tools = Path(__file__).resolve().parent / 'q4_runtime'
+         runner = candidate / 'graph-massing-2203' / 'qwen4-owned-desktop-replay-once.py'
+         state = self.manager.root
++        initial_head=self.history.head()
++        initial_id=initial_head['revisionId'] if initial_head else None
++        initial_sha=initial_head.get('snapshotSha256') if initial_head else None
+         def work():
+             if hashlib.sha256(runner.read_bytes()).hexdigest() != Q4_REVIEWED_RUNNER_PIN:
+                 raise StudioError('確認済みランナーのSHAと一致しません')
+@@ -3550,6 +3601,7 @@
+             job, receipt = result
+             if self.manager.active_path != engine or self.pending_revision is not None:
+                 return
++            self._q4_waiting=(job,receipt["requestSha256"],engine,initial_id,initial_sha,prompt)
+             ready = receipt['preflight']
+             state_text = '起動前確認済み' if ready.get('quiet') and ready.get('resourceEligible') else 'HOLD: ' + str(ready.get('hold', '資源不足'))
+             self.status.set('Qwen4実行要求を固定しました。未承認・未実行。' + state_text)
+--- /dev/null
++++ b/app/q4_completed.py
+@@ -0,0 +1,56 @@
++"""Local result validation. These hashes establish consistency, not remote attestation."""
++from pathlib import Path
++import hashlib, json, re
++
++PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
++RECEIPT="completed-review.json"
++def need(ok,code):
++    if not ok:raise ValueError(code)
++def sha(b):return hashlib.sha256(b).hexdigest()
++def read(p,limit=4194303):
++    with Path(p).open("rb") as f:b=f.read(limit+1)
++    need(len(b)<=limit,"RESULT_FILE_LIMIT")
++    return b
++def parse(b):return json.loads(b)
++def hexsha(s):return isinstance(s,str) and re.fullmatch("[a-f0-9]{64}",s)
++def validate_review(job,request_sha,raw_sha,spec):
++    job=Path(job)
++    need(hexsha(request_sha) and hexsha(raw_sha),"RESULT_SHA_FORMAT")
++    raw=read(job/"qwen4-original-response.json")
++    need(sha(raw)==raw_sha,"RESULT_RESPONSE_CHANGED")
++    review=read(job/"reviewed/offline-review.json")
++    doc=parse(review)
++    need(doc["schema"]=="mab-offline-site-review-v2" and doc["generationKind"]==spec["generationKind"],"RESULT_REVIEW_KIND")
++    need(doc["origin"]=="RESPONSE_PROVENANCE_NOT_VERIFIED" and doc["constructionApproved"] is False,"RESULT_REVIEW_POLICY")
++    need(doc["responseSha256"]==raw_sha,"RESULT_REVIEW_RESPONSE")
++    source=read(job/"reviewed/reviewed-source.json")
++    need(sha(source)==doc["sourceFileSha256"],"RESULT_SOURCE_CHANGED")
++    need(hexsha(doc["sourceSha256"]) and hexsha(doc["geometrySha256"]),"RESULT_GEOMETRY_SHA")
++    need(type(doc["voxels"]) is int and 0<doc["voxels"]<=160000,"RESULT_VOXELS")
++    bounds=parse(source)["bounds"]
++    need(all(type(bounds[k]) is int and 0<bounds[k]<=spec["bounds"][k] for k in ("width","height","depth")),"RESULT_BOUNDS")
++    return doc,source,sha(review)
++def runner_evidence(records,request_sha,raw_sha):
++    events=[x for x in records if isinstance(x,dict) and "responseSha" in x]
++    need(len(events)==1 and events[0]["requestSha"]==request_sha and events[0]["responseSha"]==raw_sha and events[0]["modelPosts"]==1,"RUN_RESPONSE_EVIDENCE")
++    last=records[-1]
++    need(last.get("modelPosts")==1 and last.get("retryCount")==0 and last.get("locksReleased") is True and last.get("guardStop") is None and last.get("worldWrites")==0,"RUN_CLEANUP_EVIDENCE")
++def load_completed(job,expected_request,engine):
++    job=Path(job).resolve(strict=True)
++    need(sha(read(engine,1000000))==PIN,"RESULT_FIXED_B143")
++    receipt_bytes=read(job/RECEIPT,1000000); receipt=parse(receipt_bytes)
++    need(receipt.get("schema")=="mab-q4-completed-review-v1" and receipt.get("constructionApproved") is False,"RESULT_RECEIPT_FORMAT")
++    req=read(job/"request.json",1000000);spec=parse(req)
++    need(hexsha(expected_request) and sha(req)==expected_request==receipt["requestSha256"],"RESULT_REQUEST_CHANGED")
++    need(spec["format"]=="mab-studio-q4-site-one-shot-v2" and spec["status"]=="AWAITING_INDIVIDUAL_APPROVAL" and spec["worldWritesAllowed"] is False and spec["maxAttempts"]==1 and spec["automaticRetry"] is False and spec["fixedB143Sha256"]==PIN,"RESULT_REQUEST_POLICY")
++    need(Path(spec["jobDirectory"]).resolve()==job,"RESULT_JOB_CHANGED")
++    need(sha(read(job/"wire.json",1000000))==spec["wireSha256"],"RESULT_WIRE_CHANGED")
++    claim=job/("approved-once-"+expected_request+".claim")
++    need(read(claim,128)==expected_request.encode("ascii"),"RESULT_RUN_CLAIM")
++    logs=read(job/"owned-run-evidence.json",1000000)
++    need(sha(logs)==receipt["runEvidenceSha256"],"RESULT_EVIDENCE_CHANGED")
++    evidence=parse(logs)
++    runner_evidence(evidence,expected_request,receipt["responseSha256"])
++    review,source,review_sha=validate_review(job,expected_request,receipt["responseSha256"],spec)
++    need(receipt["reviewSha256"]==review_sha and receipt["sourceFileSha256"]==sha(source) and receipt["geometrySha256"]==review["geometrySha256"],"RESULT_RECEIPT_CHANGED")
++    return review,source,sha(receipt_bytes)
