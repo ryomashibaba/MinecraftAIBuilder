@@ -1,5 +1,5 @@
-import {closeSync,constants,fstatSync,fsyncSync,linkSync,lstatSync,mkdtempSync,openSync,readSync,rmdirSync,unlinkSync,writeFileSync} from 'node:fs';
-import {basename,dirname,extname,join} from 'node:path';
+import {closeSync,constants,fstatSync,fsyncSync,linkSync,lstatSync,mkdtempSync,openSync,readSync,realpathSync,rmdirSync,unlinkSync,writeFileSync} from 'node:fs';
+import {basename,dirname,extname,isAbsolute,join,relative,sep} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {createHash} from 'node:crypto';
 import {parseUnambiguousJson} from '../source/ai/v46-unambiguous-json.mjs';
@@ -9,9 +9,9 @@ import {replayGenericReviewResponse} from '../source/ai/v46-generic-review.mjs';
 const MAX_ENVELOPE_BYTES=4*1024*1024;
 const OWNED_RECEIPT_NAME='BOUNDED_OWNED_RESULT.json';
 const USAGE='Usage: node scripts/v46-generic-replay.mjs --envelope <saved-response.json> [--envelope-sha256 <exact-file-sha256>] --bounds <X,Y,Z> [--previous-source <B143.json> [--previous-source-sha256 <exact-file-sha256>] [--edit-box <minX,minY,minZ:maxX,maxY,maxZ>]] [--output-source <new-review-source.json>]';
-const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> --receipt-sha256 <trusted-file-sha256> --request-sha256 <expected-wire-sha256> [--output-source <new-review-source.json>]';
-const LINEAGE_USAGE='       Append --prior-settled-run <folder> --prior-receipt-sha256 <trusted-file-sha256> --prior-request-sha256 <expected-wire-sha256> to verify that one independently pinned run produced the exact B143 base of this revision. It does not establish run order.';
-const SETTLED_HELP='Preserve the owner CLI replay-pin JSON line separately at capture time. Use receiptSha256 from that line and the originally approved request SHA; a digest from the recovered bundle is not an independent pin. Input evidence is read-only. An optional new SOURCE is unapproved and never authorizes a model or world action.';
+const SETTLED_USAGE='       node scripts/v46-generic-replay.mjs --settled-run <folder> (--receipt-sha256 <trusted-file-sha256> | --owner-pin <separately-captured-pin.json>) --request-sha256 <expected-wire-sha256> [--output-source <new-review-source.json>]';
+const LINEAGE_USAGE='       Append --prior-settled-run <folder> (--prior-receipt-sha256 <trusted-file-sha256> | --prior-owner-pin <separately-captured-pin.json>) --prior-request-sha256 <expected-wire-sha256> to verify that one independently pinned run produced the exact B143 base of this revision. It does not establish run order.';
+const SETTLED_HELP='Preserve the owner CLI replay-pin JSON line separately at capture time. Use that file as --owner-pin, or enter receiptSha256 directly, and always supply the originally approved request SHA separately; a digest from the recovered bundle is not an independent pin. Input evidence is read-only. An optional new SOURCE is unapproved and never authorizes a model or world action.';
 const RAW_PIN_HELP='Raw replay pins bind only local bytes, not approval or producer provenance. A rejected input can still have an exact byte SHA; no SOURCE approval is implied.';
 const OUTPUT_HELP='--output-source exports only a validated, unapproved B143 design for standalone Studio review. Raw mode requires exact file pins. Settled mode requires independent receipt/request pins and verifies any supplied predecessor before export. It never replaces a file or creates an owned receipt.';
 const SCOPE_HELP='Edit box endpoints are inclusive local block coordinates. Scope checks added, removed and replaced blocks only; it never approves or applies the revision.';
@@ -117,7 +117,7 @@ const SETTLED_ARTIFACTS={
  'B143_SOURCE_REVIEW_ONLY.json':1024*1024,'MODEL_RESPONSE_ORIGINAL.txt':300000,
  'BOUNDED_PROVIDER_RESPONSE_ORIGINAL.json':MAX_ENVELOPE_BYTES,'BOUNDED_RESPONSE_USAGE.json':300000,
 };
-const SETTLED_FLAGS=['--settled-run','--receipt-sha256','--request-sha256'];
+const SETTLED_FLAGS=['--settled-run','--receipt-sha256','--request-sha256','--owner-pin'];
 const PRIOR_FLAGS=SETTLED_FLAGS.map(flag=>'--prior-'+flag.slice(2));
 
 // Static labels only: output does not include paths, pins, prompts or content.
@@ -217,6 +217,27 @@ function verifySettledRun(dir,receiptPin,requestPin,run){
   ...(revisionDelta?{revisionDelta}:{})}};
 }
 
+// It is only independent if captured during execution and retained away
+// from the recovery bundle. The caller must still supply the approved SHA.
+function readSeparateOwnerPin(file,requestPin,runFolders){
+ const fileError='REPLAY_OWNER_PIN_FILE',pinError='REPLAY_OWNER_PIN_MISMATCH';
+ const item=readText(file,fileError,4096,true);
+ try{
+  const resolved=realpathSync(file);
+  for(const folder of runFolders.filter(Boolean)){
+   const delta=relative(realpathSync(folder),resolved);
+   if(!delta||!isAbsolute(delta)&&delta!=='..'&&!delta.startsWith('..'+sep))
+    throw Error();
+  }
+ }catch{throw Error(fileError);}
+ const record=parse(item.text,fileError);
+ if(!record||Object.keys(record).length!==3||
+    record.schema!=='mab-bounded-offline-replay-pin-v1'||
+    typeof record.receiptSha256!=='string'||!PIN.test(record.receiptSha256)||
+    record.requestSha256!==requestPin.toLowerCase())throw Error(pinError);
+ return record.receiptSha256.toLowerCase();
+}
+
 function settledReplay(argv){
  const allowed=new Set([...SETTLED_FLAGS,...PRIOR_FLAGS,'--output-source']),values=new Map();
  for(let i=0;i<argv.length;i+=2){
@@ -226,14 +247,19 @@ function settledReplay(argv){
  }
  const main=SETTLED_FLAGS.map(flag=>values.get(flag)),prior=PRIOR_FLAGS.map(flag=>values.get(flag));
  const wantPrior=prior.some(Boolean);
- const valid=([dir,receiptPin,requestPin])=>Boolean(dir&&PIN.test(receiptPin??'')&&PIN.test(requestPin??''));
+ const valid=([dir,receiptPin,requestPin,ownerFile])=>Boolean(dir&&PIN.test(requestPin??'')&&
+   (ownerFile ? receiptPin===undefined : PIN.test(receiptPin??'')));
  const outputSource=values.get('--output-source');
  if(!valid(main)||wantPrior&&!valid(prior)||outputSource!==undefined&&!validOutputSource(outputSource))
   throw Error('REPLAY_USAGE');
- const {design,record:current}=verifySettledRun(...main,'current');
+ const candidateFolders=[main[0],prior[0]];
+ const bind=([dir,receipt,request,ownerFile])=>[
+  dir,ownerFile?readSeparateOwnerPin(ownerFile,request,candidateFolders):receipt,request
+ ];
+ const {design,record:current}=verifySettledRun(...bind(main),'current');
  if(wantPrior){
   if(!current.previousSourceSha256)throw new SettledEvidenceError('REPLAY_SETTLED_LINEAGE_NOT_REVISION','current','lineage-kind');
-  const {record:predecessor}=verifySettledRun(...prior,'prior');
+  const {record:predecessor}=verifySettledRun(...bind(prior),'prior');
   if(current.receiptSha256===predecessor.receiptSha256||
      current.previousSourceSha256!==predecessor.sourceSha256||
      current.previousGeometrySha256!==predecessor.geometrySha256)
@@ -288,15 +314,15 @@ function run(){
    process.exitCode=2;
    return;
   }
-  if(outputSource!==undefined) exportReviewSource(outputSource,design);
+  const outputSourceFileSha256=outputSource===undefined?null:exportReviewSource(outputSource,design);
   out({status:'REPLAY_VALID_REVIEW_ONLY',envelopeSha256,responseSha256,
-   ...(outputSource!==undefined?{sourceExported:true}:{}),
+   ...(outputSourceFileSha256?{sourceExported:true,outputSourceFileSha256}:{}),
    sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,...capturedPins,
    ...(revisionDelta?{revisionDelta}:{})});
  }catch(error){
   const code=error?.message;
   // Do not echo JSON parse exceptions, paths, error details, or model text.
-  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|OUTPUT_SOURCE_FILE|ENVELOPE_FILE|ENVELOPE_SHA256_MISMATCH|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH|SETTLED_(?:RECEIPT_INVALID|RECEIPT_SHA256_MISMATCH|REQUEST_SHA256_MISMATCH|ARTIFACT_MISMATCH|LINEAGE_NOT_REVISION|LINEAGE_MISMATCH))|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
+  const reason=typeof code==='string'&&/^(?:REPLAY_(?:USAGE|OUTPUT_SOURCE_FILE|OWNER_PIN_FILE|OWNER_PIN_MISMATCH|ENVELOPE_FILE|ENVELOPE_SHA256_MISMATCH|ENVELOPE_SHAPE|PREVIOUS_SOURCE_FILE|PREVIOUS_SOURCE_SHA256_MISMATCH|SETTLED_(?:RECEIPT_INVALID|RECEIPT_SHA256_MISMATCH|REQUEST_SHA256_MISMATCH|ARTIFACT_MISMATCH|LINEAGE_NOT_REVISION|LINEAGE_MISMATCH))|(?:V46_GENERIC_REPLAY|V46_GENERIC_REVISION|B143|B198A|B198G_LOCAL)_[A-Z_0-9]{1,64})$/.test(code)
    ?code:'REPLAY_UNCLASSIFIED';
   out({status:'HOLD',reason,...(error instanceof SettledEvidenceError?{diagnostic:error.diagnostic}:{}),
    ...(envelopeSha256?{envelopeSha256}:{}),...(envelopePinMatched!==undefined?{envelopePinMatched}:{}),

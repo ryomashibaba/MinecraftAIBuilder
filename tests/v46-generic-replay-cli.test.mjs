@@ -341,6 +341,31 @@ test('settled replay proves exact pinned predecessor across create, scoped edit,
   assert.deepEqual(unrelated.scene.primitives,base.scene.primitives);
   assert.notEqual(unrelated.scene.sourceSha256,base.scene.sourceSha256);
   const lineage=(current,prior)=>[...current.opts(),...prior.opts('prior-')];
+  const ownerCapture=path.join(dir,'capture-from-owner.json');
+  const priorOwnerCapture=path.join(dir,'capture-from-prior-owner.json');
+  fs.writeFileSync(ownerCapture,JSON.stringify(edit.pin));
+  fs.writeFileSync(priorOwnerCapture,JSON.stringify(base.pin));
+  const separate=['--settled-run',edit.folder,'--owner-pin',ownerCapture,
+    '--request-sha256',edit.pin.requestSha256,'--prior-settled-run',base.folder,
+    '--prior-owner-pin',priorOwnerCapture,'--prior-request-sha256',base.pin.requestSha256];
+  const outputFromPin=path.join(dir,'source-by-owner-pin.json');
+  const viaPins=exercise([...separate,'--output-source',outputFromPin],{expectStatus:0});
+  assert.equal(viaPins.geometrySha256,edit.scene.geometrySha256);
+  assert.equal(viaPins.verifiedPrior.receiptSha256,base.pin.receiptSha256);
+  assert.equal(viaPins.outputSourceFileSha256,sha(fs.readFileSync(outputFromPin)));
+  const nearby=path.join(edit.folder,'untrusted-capture.json');
+  fs.writeFileSync(nearby,JSON.stringify(edit.pin));
+  const newSource=path.join(dir,'must-stay-absent.json');
+  for(const [file,expected,reason] of [
+    [nearby,edit.pin.requestSha256,'REPLAY_OWNER_PIN_FILE'],
+    [priorOwnerCapture,edit.pin.requestSha256,'REPLAY_OWNER_PIN_MISMATCH'],
+    [ownerCapture,'9'.repeat(64),'REPLAY_OWNER_PIN_MISMATCH']
+  ]){
+   const x=separate.map((value,i)=>i===3?file:i===5?expected:value);
+   exercise([...x,'--output-source',newSource],{expectStatus:2,reason});
+   assert.equal(fs.existsSync(newSource),false);
+  }
+  exercise([...separate,'--receipt-sha256',edit.pin.receiptSha256],{expectStatus:64,reason:'REPLAY_USAGE'});
   const one=exercise(lineage(edit,base),{expectStatus:0});
   assert.equal(one.verifiedPrior.receiptSha256,base.pin.receiptSha256);
   assert.equal(one.previousSourceSha256,base.scene.sourceSha256);
@@ -470,6 +495,7 @@ test('a pinned Japanese scoped replay exports only standalone review SOURCE with
   assert.equal(result.sourceExported,true);
   assert.equal(result.revisionDelta.counts.added,1);
   const exported=fs.readFileSync(output,'utf8');
+  assert.equal(result.outputSourceFileSha256,sha(exported));
   const source=JSON.parse(exported);
   assert.deepEqual(source,revised);
   const verified=compileDesign(source);
