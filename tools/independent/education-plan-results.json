@@ -1,0 +1,108 @@
+[
+  {
+    "name": "library",
+    "blocks": 5106,
+    "commands": 112,
+    "largestFill": 486,
+    "materials": {
+      "minecraft:stone": 3125,
+      "minecraft:oak_planks": 546,
+      "minecraft:white_concrete": 428,
+      "minecraft:glass": 244,
+      "minecraft:glowstone": 4,
+      "minecraft:iron_block": 759
+    },
+    "occupiedBounds": {
+      "x": [
+        -37,
+        -8
+      ],
+      "y": [
+        64,
+        80
+      ],
+      "z": [
+        81,
+        112
+      ]
+    },
+    "compression": 45.589285714285715,
+    "sourceSha256": "0644125e0262c007521f2bc246741b501f50f411ed3427b43cc2003fb4f68cb6",
+    "geometrySha256": "3e514fb6ba1808e5a01736d3bd9c88adf9165f477f6d0ee783fc271bde0f3fa7",
+    "relativeExample": false,
+    "worldContacts": 0,
+    "worldWrites": 0,
+    "constructionApproved": false,
+    "readbackVerified": false,
+    "collisionChecked": false
+  },
+  {
+    "name": "valley",
+    "blocks": 6247,
+    "commands": 114,
+    "largestFill": 651,
+    "materials": {
+      "minecraft:stone": 5761,
+      "minecraft:white_concrete": 486
+    },
+    "occupiedBounds": {
+      "x": [
+        -37,
+        -6
+      ],
+      "y": [
+        64,
+        76
+      ],
+      "z": [
+        81,
+        112
+      ]
+    },
+    "compression": 54.79824561403509,
+    "sourceSha256": "a9fecaaa68fe96a56d5f39ac4563f19d2d78f7dbfecdbea01a07f667564886b1",
+    "geometrySha256": "20e7cb56931fedf75bef192134816b009a90f33f77199ff9f1265a2f870adfbc",
+    "relativeExample": false,
+    "worldContacts": 0,
+    "worldWrites": 0,
+    "constructionApproved": false,
+    "readbackVerified": false,
+    "collisionChecked": false
+  },
+  {
+    "name": "courtyard",
+    "blocks": 3185,
+    "commands": 48,
+    "largestFill": 924,
+    "materials": {
+      "minecraft:stone": 2678,
+      "minecraft:oak_planks": 145,
+      "minecraft:white_concrete": 172,
+      "minecraft:glass": 16,
+      "minecraft:iron_block": 174
+    },
+    "occupiedBounds": {
+      "x": [
+        -35,
+        -11
+      ],
+      "y": [
+        64,
+        74
+      ],
+      "z": [
+        81,
+        112
+      ]
+    },
+    "compression": 66.35416666666667,
+    "sourceSha256": "7d4f8d503fb30ce970df2f10fb196c37d7fa5d35282bb0c024de7ca5f34a4e53",
+    "geometrySha256": "9129b03c518412934b3a815209d92fde03bcceec80c6cedc4e57ef32cfe7f789",
+    "relativeExample": false,
+    "worldContacts": 0,
+    "worldWrites": 0,
+    "constructionApproved": false,
+    "readbackVerified": false,
+    "collisionChecked": false
+  }
+]

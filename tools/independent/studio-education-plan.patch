@@ -1,0 +1,147 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -1022,6 +1022,9 @@
+                                   command=self.start_education_build,
+                                   style='Primary.TButton', state='disabled')
+         self.edu_btn.pack(fill='x', pady=(8, 4))
++        self.edu_plan_btn = ttk.Button(advanced, text='施工計画を確認（接続なし）',
++                                       command=self.inspect_education_plan, state='disabled')
++        self.edu_plan_btn.pack(fill='x', pady=(0, 4))
+         ttk.Checkbutton(advanced, text='プレイヤーの近くに配置',
+                         variable=self.use_player_position).pack(anchor='w', pady=(0, 6))
+         terrainbar = ttk.Frame(advanced)
+@@ -1888,6 +1891,11 @@
+                 state='normal' if not self.busy and (self.scene is not None
+                     or self.pending_revision.get('previousDraft') is not None) else 'disabled')
+         self.edu_live_btn.configure(state='normal' if not self.busy else 'disabled')
++        if hasattr(self,'edu_plan_btn'):
++            self.edu_plan_btn.configure(state='normal' if (not self.busy and self.manager.active_path
++                and self.manager.active_sha==V11_ENGINE_SHA and
++                (self.pending_revision is not None or (self.design is not None and self.scene is not None)))
++                else 'disabled')
+         self.edu_btn.configure(state='normal' if (FORMAL_ART_ADOPTION_VERIFIED and ready
+             and self.current_snapshot is not None and self.scene is not None
+             and self.design is not None and self.manager.active_path is not None) else 'disabled',
+@@ -2110,6 +2118,45 @@
+                     'Education接続未準備: '+str(exc),None,True,None))
+         threading.Thread(target=start,daemon=True).start()
+ 
++    def inspect_education_plan(self):
++        # This path does not use the session, transport or formal adoption flag.
++        if self.busy or self.manager.active_sha!=V11_ENGINE_SHA or self.manager.active_path is None:
++            return
++        candidate=self.pending_revision
++        design=candidate['design'] if candidate else self.design
++        scene=candidate['scene'] if candidate else self.scene
++        if not design or not scene:return
++        from .education_plan import inspect_plan
++        engine=self.manager.active_path
++        relative=self.use_player_position.get()
++        try:
++            origin=(0,64,0) if relative else parse_probe_coordinates(self.place_xyz.get().replace(',',' '))
++        except StudioError as exc:
++            messagebox.showerror('配置位置',str(exc),parent=self)
++            return
++        captured=copy.deepcopy(design)
++        identity={k:scene[k] for k in ('sourceSha256','geometrySha256')}
++        def work():return inspect_plan(engine,captured,identity,origin,relative=relative)
++        def done(result):
++            current=self.pending_revision['scene'] if self.pending_revision else self.scene
++            if (self.pending_revision is not candidate or self.manager.active_path!=engine
++                    or self.manager.active_sha!=V11_ENGINE_SHA or not current
++                    or any(current[k]!=identity[k] for k in identity)
++                    or self.use_player_position.get()!=relative
++                    or (not relative and parse_probe_coordinates(self.place_xyz.get().replace(',',' '))!=origin)):
++                self.status.set('作品・配置条件が変わったため古い施工計画を破棄しました。')
++                return
++            bounds=result['occupiedBounds']
++            material=' / '.join(k.split(':')[-1]+': '+str(v) for k,v in sorted(result['materials'].items()))
++            box=' / '.join(k.upper()+': '+str(a[0])+'..'+str(a[1]) for k,a in bounds.items())
++            self.status.set(f'オフライン施工計画: {result["blocks"]:,}セル / {result["commands"]:,}コマンド。実施工不可。')
++            messagebox.showinfo('Education施工計画（未承認・接続なし）',
++                f'配置対象: {result["blocks"]:,}セル\nコマンド数: {result["commands"]:,}\n'
++                f'最大一括配置: {result["largestFill"]:,}セル\n{box}\n{material}\n\n'
++                + ('プレイヤー位置は未取得。座標は仮の例です。\n' if relative else '')
++                + '元作品と全配置セル・材質を照合済み。\n既存地形との衝突・空洞の既存ブロック・実機読戻しは未確認。\n施工許可ではありません。',parent=self)
++        self._start('Education施工計画の全セル照合（接続なし）',work,done)
++
+     def start_education_build(self):
+         """One button to place the selected, approved SOURCE in Minecraft Education."""
+         if not FORMAL_ART_ADOPTION_VERIFIED:
+--- /dev/null
++++ b/app/education_plan.py
+@@ -0,0 +1,59 @@
++"""Data-only Education plan inspection. Never connects to a game or executes commands."""
++from pathlib import Path
++import hashlib,json,subprocess,tempfile,re,os
++from app.core import StudioError,run_bridge,node_binary,ENGINE_FILE
++from app.education_build import build_payload,BUILD_BRIDGE_SHA256,bridge_path
++
++FIXED="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
++MATERIALS=('minecraft:stone','minecraft:white_concrete','minecraft:iron_block','minecraft:glass','minecraft:oak_planks','minecraft:glowstone','minecraft:orange_concrete')
++LAYERS=('B143_STONE','B143_CONCRETE','B143_METAL','B143_GLASS','B143_WOOD','B143_GLOW','B143_ACCENT')
++def need(ok,reason):
++    if not ok:raise StudioError('オフライン施工計画: '+reason)
++def sha(b):return hashlib.sha256(b).hexdigest()
++def verify_plan(payload,compiled):
++    # Independent expansion, not a reuse of the planner's cuboid merge.
++    need(compiled.get('sourceSha256')==payload['sourceSha256'] and compiled.get('geometrySha256')==payload['geometrySha256'] and compiled.get('origin')==payload['origin'],'PLAN_IDENTITY')
++    need(tuple(payload['layerNames'])==LAYERS,'LAYER_NAMES')
++    o=payload['origin'];offset=tuple(o[k] for k in ('x','y','z'))
++    expected={(x+offset[0],y+offset[1],z+offset[2]):MATERIALS[m] for x,y,z,m,_ in payload['primitives']}
++    need(len(expected)==payload['voxels']==compiled.get('blocks'),'CELL_COUNT')
++    remaining=dict(expected); counts={}; largest=0
++    commands=compiled.get('commands')
++    need(isinstance(commands,list) and 0<len(commands)<=len(expected),'COMMAND_COUNT')
++    for entry in commands:
++        tokens=entry['command'].split()
++        op=tokens[0]
++        need((op=='setblock' and len(tokens)==5) or (op=='fill' and len(tokens)==8),'COMMAND_FORM')
++        need(all(re.fullmatch(r'-?(?:0|[1-9][0-9]*)',v) for v in tokens[1:-1]),'COORDINATES')
++        lo=tuple(map(int,tokens[1:4]));hi=lo if op=='setblock' else tuple(map(int,tokens[4:7]))
++        material=tokens[-1]
++        need(material in MATERIALS and all(a<=b for a,b in zip(lo,hi)),'MATERIAL_OR_BOUNDS')
++        n=(hi[0]-lo[0]+1)*(hi[1]-lo[1]+1)*(hi[2]-lo[2]+1)
++        need(0<n<=32768 and n==entry['blocks'] and n<=len(remaining),'FILL_VOLUME')
++        need(-64<=lo[1]<=hi[1]<=319 and all(abs(v)<=30000000 for v in (lo[0],hi[0],lo[2],hi[2])),'WORLD_COORDINATES')
++        for x in range(lo[0],hi[0]+1):
++            for y in range(lo[1],hi[1]+1):
++                for z in range(lo[2],hi[2]+1):
++                    need(remaining.pop((x,y,z),None)==material,'EXTRA_DUPLICATE_OR_WRONG_CELL')
++        largest=max(largest,n);counts[material]=counts.get(material,0)+n
++    need(not remaining,'MISSING_CELLS')
++    bounds={k:[min(p[i] for p in expected),max(p[i] for p in expected)] for i,k in enumerate(('x','y','z'))}
++    return {'blocks':len(expected),'commands':len(commands),'largestFill':largest,'materials':counts,'occupiedBounds':bounds,'compression':len(expected)/len(commands)}
++def inspect_plan(engine,design,displayed,origin,*,relative=False):
++    engine=Path(engine)
++    need(sha((engine/ENGINE_FILE).read_bytes())==FIXED,'FIXED_B143')
++    scene=run_bridge(engine,design)
++    need(all(scene[k]==displayed[k] for k in ('sourceSha256','geometrySha256')),'DISPLAYED_SOURCE_CHANGED')
++    need(scene['worldContacts']==0 and scene['BuildPlan']['operations']==[] and scene['stats']['constructionApproved'] is False,'DESIGN_ONLY')
++    bridge=bridge_path()
++    need(sha(bridge.read_bytes())==BUILD_BRIDGE_SHA256,'BRIDGE_SHA')
++    payload=build_payload(scene,origin,use_player_position=False)
++    with tempfile.TemporaryDirectory(prefix='mab-offline-plan-') as tmp:
++        path=Path(tmp)/'payload.json';path.write_text(json.dumps(payload,separators=(',',':')),encoding='utf-8')
++        helper=bridge.with_name('offline_plan.mjs')
++        env={k:v for k,v in os.environ.items() if not k.upper().startswith('NODE_')}
++        r=subprocess.run([node_binary(),'--permission','--allow-fs-read='+str(bridge.parent),'--allow-fs-read='+str(path),str(helper),str(path)],capture_output=True,timeout=60,env=env,creationflags=0x08000000 if os.name=='nt' else 0)
++        need(r.returncode==0,'PLANNER_REJECTED '+r.stderr.decode('utf-8',errors='replace')[-300:])
++        need(len(r.stdout)<=32*1024*1024,'PLAN_SIZE')
++        summary=verify_plan(payload,json.loads(r.stdout))
++    return {**summary,'sourceSha256':scene['sourceSha256'],'geometrySha256':scene['geometrySha256'],'relativeExample':relative,'worldContacts':0,'worldWrites':0,'constructionApproved':False,'readbackVerified':False,'collisionChecked':False}
+--- /dev/null
++++ b/app/education_runtime/offline_plan.mjs
+@@ -0,0 +1,12 @@
++// Offline entry point: only the pure, pinned planner is invoked.
++import fs from 'node:fs';
++import {createHash} from 'node:crypto';
++import {plan} from './build.mjs';
++const args=process.argv.slice(2);
++if(args.length!==1)throw Error('OFFLINE_PLAN_ARGS');
++const bridge=new URL('./build.mjs',import.meta.url);
++if(createHash('sha256').update(fs.readFileSync(bridge)).digest('hex')!=='89f61542ac11eac182b1277316312c16e9aa7b3c6deee749f2c7248fb56d6ab1')throw Error('OFFLINE_BRIDGE_SHA');
++const raw=fs.readFileSync(args[0]);
++if(raw.length>9*1024*1024)throw Error('OFFLINE_PAYLOAD_LIMIT');
++const result=plan(JSON.parse(raw));
++process.stdout.write(JSON.stringify(result));
