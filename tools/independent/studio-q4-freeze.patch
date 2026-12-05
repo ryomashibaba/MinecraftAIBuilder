@@ -1,0 +1,79 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -716,7 +716,7 @@
+             style='Primary.TButton')
+         self.generic_prepare_btn.pack(fill='x', pady=(0, 3))
+         self.q4_prepare_btn = ttk.Button(self._creation_actions,
+-            text='Qwen4建築要求の準備（試作・実行なし）', command=self.prepare_q4_building)
++            text='Qwen4建築要求を固定（実行なし）', command=self.prepare_q4_building)
+         self.q4_prepare_btn.pack(fill='x', pady=(0, 3))
+         self.generic_execute_btn = ttk.Button(self._creation_actions,
+             text='準備済み要求を承認して1回実行',
+@@ -3496,27 +3496,60 @@
+     def prepare_q4_building(self):
+         if self.busy or self.pending_revision is not None or self.manager.active_sha != V11_ENGINE_SHA:
+             return
++        Q4_REVIEWED_RUNNER_PIN = '6d9ca8e424704eb3a33e3c26a7cdd19d91d465866c3a645c8bde0fe1147ee75b'
+         from .q4_building_prepare import prepare, save
+         from .core import ENGINE_FILE
++        import hashlib, json, subprocess, sys, uuid
+         prompt = self.prompt.get('1.0', 'end').strip()
++        engine = self.manager.active_path
+         text = simpledialog.askstring('Qwen4建築のXYZ上限',
+-            '建築試作のみ。X,Y,Z: 最大32,20,32。推論は実行しません。',
++            '建築試作のみ。X,Y,Z: 最大32,20,32。要求を固定しますが、推論は実行しません。',
+             initialvalue='32,20,32', parent=self)
+         if text is None:
+             return
+-        folder = filedialog.askdirectory(title='Qwen4候補の比較フォルダを選択', parent=self)
++        folder = filedialog.askdirectory(title='確認済みQwen4候補の比較フォルダを選択', parent=self)
+         if not folder:
++            return
++        if self.busy or self.pending_revision is not None or self.manager.active_path != engine:
+             return
+         try:
+             xyz = tuple(int(v.strip()) for v in text.split(','))
+-            payload = prepare(Path(folder), self.manager.active_path / ENGINE_FILE, prompt, xyz)
+-            path, sha = save(payload, self.manager.root / 'q4-preparations')
++            payload = prepare(Path(folder), engine / ENGINE_FILE, prompt, xyz)
+         except (ValueError, OSError, KeyError, TypeError) as exc:
+             messagebox.showerror('Qwen4要求準備', str(exc), parent=self)
+             return
+-        self.status.set('Qwen4建築要求を準備しました。未実行・未承認。')
+-        messagebox.showinfo('Qwen4要求準備（実行不可）',
+-            f'準備データSHA: {sha}\n{path}\n実行用SHAではありません。真正推論には別途実行経路の検証と個別承認が必要です。', parent=self)
++        candidate = Path(folder).resolve()
++        tools = Path(__file__).resolve().parent / 'q4_runtime'
++        runner = candidate / 'graph-massing-2203' / 'qwen4-owned-desktop-replay-once.py'
++        state = self.manager.root
++        def work():
++            if hashlib.sha256(runner.read_bytes()).hexdigest() != Q4_REVIEWED_RUNNER_PIN:
++                raise StudioError('確認済みランナーのSHAと一致しません')
++            path, prep_sha = save(payload, state / 'q4-preparations')
++            jobs = state / 'q4-jobs'
++            jobs.mkdir(exist_ok=True)
++            job = jobs / uuid.uuid4().hex
++            result = subprocess.run([sys.executable, '-B', str(tools/'q4_studio_one_shot.py'),
++                '--preparation', str(path), '--preparation-sha', prep_sha,
++                '--root', str(candidate), '--engine', str(engine/ENGINE_FILE),
++                '--runner', str(runner), '--converter', str(tools/'bounded_facade_to_source.mjs'),
++                '--job', str(job), '--freeze'], capture_output=True, timeout=90,
++                encoding='utf-8', errors='replace', check=True, creationflags=0x08000000)
++            receipt = json.loads(result.stdout)
++            actual = hashlib.sha256((job/'request.json').read_bytes()).hexdigest()
++            if receipt.get('requestSha256') != actual or receipt.get('executionAuthorized') is not False or receipt.get('modelPosts') != 0:
++                raise StudioError('要求固定の結果が一致しません')
++            return job, receipt
++        def done(result):
++            job, receipt = result
++            if self.manager.active_path != engine or self.pending_revision is not None:
++                return
++            ready = receipt['preflight']
++            state_text = '起動前確認済み' if ready.get('quiet') and ready.get('resourceEligible') else 'HOLD: ' + str(ready.get('hold', '資源不足'))
++            self.status.set('Qwen4実行要求を固定しました。未承認・未実行。' + state_text)
++            messagebox.showinfo('Qwen4実行要求（未承認）',
++                f'要求SHA: {receipt["requestSha256"]}\n{job}\n{state_text}\n別途このSHAへの個別承認が必要です。', parent=self)
++        self._start('Qwen4実行要求を固定中（推論なし）', work, done)
+ 
+     def prepare_generic_design(self, *, revision=False, draft=False):
+         if self.busy or (self.pending_revision is not None and not draft):
