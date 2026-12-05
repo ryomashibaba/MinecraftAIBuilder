@@ -889,7 +889,8 @@ export async function prepareR125StudioNewRequest({model,prompt,headSha}={}, {on
 export async function prepareOwnedGenericReviewRequest({model,prompt,headSha,boundsLimit,outDir,previousDesign=null,editBox=null}={}, {onWireBody=null}={}){
  if(model!==MODEL||!HEAD_RE.test(headSha??''))throw Error('GENERIC_OWNED_REQUEST_INVALID');
  const previous=previousDesign===null?null:compileDesign(previousDesign);
- const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,previousDesign,editBox,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS},{onWireBody});
+ const request=await prepareGenericReviewRequest({model,prompt,boundsLimit,previousDesign,editBox,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,
+  ...(previousDesign===null?{reasoningEffort:'none'}:{})},{onWireBody});
  return {...request,purpose:'GENERIC_B143_REVIEW',headSha,briefSha256:shaText(prompt),
   ...(previous?{previousSourceSha256:previous.sourceSha256,previousGeometrySha256:previous.geometrySha256}:{}),
   ...(outDir?{outDir:path.resolve(outDir)}:{})};
@@ -914,6 +915,7 @@ async function runOwnedGenericReview(args,{fetcher,timeoutMs}){
  };
  const proposal=await generateGenericReview({model:args.model,prompt:args.prompt,
   boundsLimit:args.boundsLimit,previousDesign:args.previousDesign??null,editBox:args.editBox??null,endpoint:OWNED_ENDPOINT,maxOutputTokens:MAX_OUTPUT_TOKENS,timeoutMs,fetcher:trackedFetch,
+  ...(args.previousDesign==null?{reasoningEffort:'none'}:{}),
   onRawModelResponse:raw=>write('MODEL_RESPONSE_ORIGINAL.txt',raw)});
  write('B143_SOURCE_REVIEW_ONLY.json',JSON.stringify(proposal.design,null,2));
  const report={schema:'mab-generic-review-run-v1',status:'SOURCE_READY_REVIEW_ONLY',

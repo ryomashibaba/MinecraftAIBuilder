@@ -192,6 +192,7 @@ test('owned generic preparation binds exact model, head, prompt, endpoint and di
  assert.equal(request.briefSha256,createHash('sha256').update(prompt).digest('hex'));
  assert.equal(JSON.parse(wire).response_format.type,'json_object');
  assert.equal(JSON.parse(wire).max_tokens,4096);
+ assert.equal(JSON.parse(wire).reasoning_effort,'none');
 });
 test('owned generic runner stops before transport for mismatched request or lease',async()=>{
  const {prepareOwnedGenericReviewRequest,runR125ArchitecturePlanOwned}=await import('../scripts/r125-local-architecture-plan-owned.mjs');
@@ -234,7 +235,8 @@ test('owned generic lifecycle (injected only): '+scenario, {timeout:15000}, asyn
  const boundedStudio={async loadEvidence({request:boundRequest,wireBody,modelDigest,runtimeSha256,contextLength,maxOutputTokens,responseFormat}){assert.equal(boundRequest.requestSha256,request.requestSha256);assert.equal(createHash('sha256').update(wireBody).digest('hex'),request.requestSha256);assert.equal(modelDigest,digest);assert.equal(runtimeSha256,controller.ollamaExecutableSha256);assert.equal(contextLength,16384);assert.equal(maxOutputTokens,4096);assert.equal(responseFormat,'json_object');return {schema:'r125-studio-bounded-private-evidence-v1',provenanceVerified:true,headSha,requestSha256:request.requestSha256,history,tokenObservation,responseFormatScope:'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED'};},async verifyApproval(value){approvals++;assert.equal(value.purpose,'GENERIC_B143_REVIEW');assert.equal(value.mode,scoped?'revision':'creation');assert.equal(value.responseFormat,'json_object');assert.equal(value.responseFormatScope,'JSON_SCHEMA_TO_JSON_OBJECT_UNCALIBRATED');assert.equal(value.requestSha256,request.requestSha256);assert.equal(value.inputTokens,tokenObservation.inputUpperBound);assert.equal(value.headSha,headSha);assert.equal(value.outDir,outDir);assert.equal(value.model,model);assert.equal(value.modelDigest,digest);assert.equal(value.endpoint,request.endpoint);assert.equal(value.briefSha256,request.briefSha256);assert.equal(value.ollamaExecutableSha256,controller.ollamaExecutableSha256);assert.equal(value.contextLength,16384);assert.equal(value.maxOutputTokens,4096);assert.equal(value.maxPosts,1);assert.equal(value.automaticRetries,0);assert.deepEqual(value.effectiveBoundsLimit,request.effectiveBoundsLimit);assert.equal(createHash('sha256').update(value.wireBody).digest('hex'),request.requestSha256);assert.equal(value.resourceBudgetMiB.gpuFree,15425);assert.equal(value.inferenceMemoryPeakCalibrated,false);return true;}};
  const fetcher=async(url,init)=>{
   if(init.method==='POST'){
-   assert.equal(url,request.endpoint);assert.equal(createHash('sha256').update(init.body).digest('hex'),request.requestSha256);assert.equal(JSON.parse(init.body).response_format.type,'json_object');posts++;
+   assert.equal(url,request.endpoint);assert.equal(createHash('sha256').update(init.body).digest('hex'),request.requestSha256);assert.equal(JSON.parse(init.body).response_format.type,'json_object');
+   assert.equal(JSON.parse(init.body).reasoning_effort,request.mode==='creation'?'none':undefined);posts++;
    if(socketFault){
     const disconnected=Object.assign(Error('synthetic disconnected transport'),{code:'ECONNRESET'});
     if(scenario==='socket-before-headers')throw disconnected;
