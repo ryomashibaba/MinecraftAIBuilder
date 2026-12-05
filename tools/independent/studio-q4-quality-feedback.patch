@@ -1,0 +1,126 @@
+--- a/app/q4_building_prepare.py
++++ b/app/q4_building_prepare.py
+@@ -18,6 +18,22 @@
+     return {**FILES,"terrain-graph-2214":TERRAIN_DEPS,
+             SITE:(kind+".schema.json",kind+".gbnf",kind+"-prompt-draft.json","review-landform.mjs","landform.mjs")}
+ def schema_path(kind):return SITE+"/"+kind+".schema.json"
++def quality_system(system,kind):
++    """One concise purpose-first review instruction; no extra output fields."""
++    if kind=="housing":
++        changes=(
++            ("Give one unambiguous route from street through a living space to the garden.",
++             "Give one unambiguous route between the required exterior access points through the spaces relevant to this brief."),
++            ("Make the street and garden elevations actually different in depth, height, or opening placement for a reason. For example an offset sheltered mass may meet the street while a lower garden volume opens to the light; this is a strategy, not a required arrangement.",
++             "Let each elevation respond to its actual orientation, purpose, daylight and approach; asymmetry is optional, not a recipe."),
++        )
++        for old,new in changes:
++            if system.count(old)!=1:raise ValueError("Upstream prompt changed: review quality guidance before reuse")
++            system=system.replace(old,new)
++        return system+"\n\nFinal design check: match the actual use, not a house by default. Shape the spatial sequence and height before trim. Check each window against later roof, trim and terrain solids; keep both faces clear unless a reveal is intentional. Check furniture supports, interior headroom and all required thresholds. Use materials on surfaces that will remain visible."
++    if kind=="terrain":
++        return system+"\n\nFinal design check: use variation in transverse slopes, ridgelines and longitudinal extent where appropriate to the landform. Keep geological material bands on surfaces that will remain visible after later solids; a buried cap does not express strata. Use the existing profile/landform geometry rather than redundant overlapping volumes. Maintain walkable connections and supports. Avoid uniform terracing unless the brief calls for it."
++    raise ValueError("Unknown generation kind")
+ def digest(b):return hashlib.sha256(b).hexdigest()
+ def canonical(o):return json.dumps(o,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode("utf-8")
+ def prepare(root,engine,prompt,xyz,kind="housing"):
+@@ -44,7 +60,7 @@
+     bounds=dict(zip(("width","height","depth"),xyz))
+     draft=json.loads(contents[SITE+"/"+kind+"-prompt-draft.json"])
+     user={**draft["user"],"creative_request":prompt.strip(),"effectiveBoundsLimit":bounds,"previousDesign":None}
+-    body={"model":"unsloth/Qwen4-35B-A3B-GGUF","messages":[{"role":"system","content":draft["system"]},{"role":"user","content":canonical(user).decode()}],"n":1,"stream":False,"temperature":0.35,"max_tokens":6144,"reasoning_effort":"low","reasoning_budget_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}}}
++    body={"model":"unsloth/Qwen4-35B-A3B-GGUF","messages":[{"role":"system","content":quality_system(draft["system"],kind)},{"role":"user","content":canonical(user).decode()}],"n":1,"stream":False,"temperature":0.35,"max_tokens":6144,"reasoning_effort":"low","reasoning_budget_tokens":1024,"response_format":{"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}}}
+     payload={"format":"mab-q4-site-preparation-v2","generationKind":kind,"status":"PREPARATION_ONLY_NOT_EXECUTABLE","executionAuthorized":False,"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False,"bounds":bounds,"fixedB143Sha256":PIN,"candidateFiles":pins,"wireBodySha256":digest(canonical(body)),"body":body,"proposedRuntime":{"context":16384,"ubatch":2048,"kv":"q8_0","mtpDraft":4,"parallel":1,"startFloorsMiB":[15360,20480,15000],"duringFloorsMiB":[128,8192,1024]},"requiredBeforeExecution":["validate actual runner and model identities","freeze exact wire bytes and grammar","enforce requested bounds on compiled SOURCE","check exclusive lock and live resources","obtain individual approval of executable request SHA"]}
+     return payload
+ def save(payload,folder):
+--- a/app/q4_runtime/bind_q4_runtime.py
++++ b/app/q4_runtime/bind_q4_runtime.py
+@@ -4,7 +4,7 @@
+ from datetime import datetime, timezone
+ 
+ sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
+-from q4_building_prepare import candidate_files, schema_path, SITE
++from q4_building_prepare import candidate_files, schema_path, SITE, quality_system
+ 
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+ def need(ok,msg):
+@@ -51,7 +51,7 @@
+     schema=load_json(root/schema_path(kind))
+     need(body["response_format"]=={"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":schema}},"SCHEMA_MISMATCH")
+     draft=load_json(root/SITE/(kind+"-prompt-draft.json"))
+-    need(messages[0]["content"]==draft["system"],"SYSTEM_PROMPT_MISMATCH")
++    need(messages[0]["content"]==quality_system(draft["system"],kind),"SYSTEM_PROMPT_MISMATCH")
+     need(user=={**draft["user"],"creative_request":user["creative_request"],"effectiveBoundsLimit":bounds,"previousDesign":None},"USER_PROMPT_MISMATCH")
+     return doc
+ def bind(doc,runner_path,root):
+--- a/app/q4_runtime/bounded_facade_to_source.mjs
++++ b/app/q4_runtime/bounded_facade_to_source.mjs
+@@ -35,8 +35,39 @@
+ assert.equal(scene.worldContacts,0);
+ assert.deepEqual(scene.BuildPlan.operations,[]);
+ assert.equal(sha(readBounded(input,4194303)),expected,'INPUT_CHANGED');
++// Diagnostics on final compiled cells, not an aesthetic score or acceptance gate.
++const cells=new Map(scene.primitives.map(([x,y,z,m])=>[[x,y,z].join(','),m]));
++const at=(p)=>cells.get(p.join(','));
++const exteriorMaterials={};
++const materialNames=['stone','concrete','metal','glass','wood','glow','accent'];
++for(const [x,y,z,m] of scene.primitives){
++ if([[1,0,0],[-1,0,0],[0,1,0],[0,0,1],[0,0,-1]].some(([a,b,c])=>at([x+a,y+b,z+c])===undefined)){
++  const label=materialNames[m]??String(m);
++  exteriorMaterials[label]=(exteriorMaterials[label]??0)+1;
++ }
++}
++const glazing=[];
++for(const [room,face,pct,width,sill,height,material] of design.facade??[]){
++ if(material!=='glass')continue;
++ const [o,size]=design.design.rooms[room],a=face.endsWith('x')?0:2,c=2-a;
++ const sign=face.startsWith('+')?1:-1,pos=[...o];
++ pos[a]+=sign===1?size[a]-1:0;pos[c]+=1+Math.round((size[c]-2-width)*pct/100);pos[1]+=sill;
++ let intact=0,adjacentAir=0;
++ for(let i=0;i<width;i++)for(let j=0;j<height;j++){
++  const p=[...pos];p[c]+=i;p[1]+=j;
++  if(at(p)!==3)continue;
++  intact++;
++  const q=[...p],r=[...p];q[a]+=sign;r[a]-=sign;
++  if(at(q)===undefined&&at(r)===undefined)adjacentAir++;
++ }
++ glazing.push({room,face,sill,declared:width*height,intact,adjacentAir});
++}
++const sum=(key)=>glazing.reduce((n,v)=>n+v[key],0);
++const qualityDiagnostics={exposedMaterialCells:exteriorMaterials,
++ glazing:{declared:sum('declared'),intact:sum('intact'),adjacentAir:sum('adjacentAir'),inserts:glazing},
++ interpretation:'Counts of final exposed cells and local adjacent air only; not daylight, structural engineering or aesthetic scores.'};
+ const sourceBytes=Buffer.from(JSON.stringify(source,null,2));
+-const receipt={schema:'mab-offline-site-review-v2',generationKind:kind,origin:'RESPONSE_PROVENANCE_NOT_VERIFIED',responseSha256:expected,sourceFileSha256:sha(sourceBytes),sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,report,constructionApproved:false};
++const receipt={schema:'mab-offline-site-review-v2',generationKind:kind,origin:'RESPONSE_PROVENANCE_NOT_VERIFIED',responseSha256:expected,sourceFileSha256:sha(sourceBytes),sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,voxels:scene.stats.voxels,report,qualityDiagnostics,constructionApproved:false};
+ fs.mkdirSync(output); // unique directory only, never overwrite an existing result
+ fs.writeFileSync(path.join(output,'reviewed-source.json'),sourceBytes,{flag:'wx'});
+ fs.writeFileSync(path.join(output,'offline-review.json'),JSON.stringify(receipt,null,2),{flag:'wx'});
+--- a/app/main.py
++++ b/app/main.py
+@@ -3529,9 +3529,16 @@
+                 raise StudioError('Qwen4 reviewed SOURCE mismatch')
+             if source.read_bytes()!=raw or not confirm_exported_source_snapshot(str(source),snapshot):
+                 raise StudioError('Qwen4 SOURCE changed during import')
+-            return design,scene,receipt_sha,snapshot
++            q=review.get('qualityDiagnostics',{})
++            g=q.get('glazing',{})
++            note=''
++            if g.get('declared',0):
++                note=f" / 窓の残存 {g['intact']}/{g['declared']}、両側に空気 {g['adjacentAir']}セル"
++            elif q.get('exposedMaterialCells'):
++                note=" / 表面露出素材 "+str(len(q['exposedMaterialCells']))+"種"
++            return design,scene,receipt_sha,snapshot,note
+         def done(result):
+-            design,scene,receipt_sha,snapshot=result
++            design,scene,receipt_sha,snapshot,note=result
+             head=self.history.head()
+             if (self.manager.active_path!=engine or self.manager.active_sha!=V11_ENGINE_SHA
+                     or self.pending_revision is not None or self.failed_generation is not None
+@@ -3543,7 +3550,7 @@
+             if sha(read(job/RECEIPT))!=receipt_sha or not confirm_exported_source_snapshot(str(source),snapshot):
+                 raise StudioError('Qwen4 receipt or SOURCE changed during import')
+             self._hold_generated_candidate(design,scene,'V11_EXTERNAL_SOURCE','Qwen4',head_id,
+-                    source_note='Qwen4 completed local result; construction not approved.',
++                    source_note='Qwen4結果（施工未承認）'+note,
+                     expected_head_snapshot=head_sha)
+         self._start('Qwen4 completed result / B143 review',work,done)
