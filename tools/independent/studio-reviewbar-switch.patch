@@ -1,0 +1,22 @@
+--- a/app/main.py
++++ b/app/main.py
+@@ -867,6 +867,9 @@
+         self.generic_note_btn = ttk.Button(self.reviewbar, text='形状点検',
+             command=self.show_shape_inspection, style='Quiet.TButton', state='disabled')
+         self.generic_note_btn.grid(row=1, column=2, sticky='w', pady=(6, 0))
++        self.switch_draft_btn = ttk.Button(self.reviewbar, text='保存して別の案を開く',
++            command=self.open_saved_unapproved_draft, style='Quiet.TButton', state='disabled')
++        self.switch_draft_btn.grid(row=2, column=0, columnspan=3, sticky='w', pady=(6, 0))
+         self._reviewbar_visible = False
+         self.viewer_host = ttk.Frame(right, style='Panel.TFrame')
+         self.viewer_host.pack(fill='both', expand=True)
+@@ -1837,6 +1840,9 @@
+             state='normal' if not self.busy and self.manager.active_path else 'disabled',
+             text='現在の案を保存して別の未承認案を開く' if self.pending_revision is not None
+                  else '保存した未承認案を開く')
++        if hasattr(self, 'switch_draft_btn'):
++            self.switch_draft_btn.configure(state='normal' if not self.busy
++                and self.pending_revision is not None and self.manager.active_path else 'disabled')
+         self.load_btn.configure(state='normal' if ready else 'disabled')
+         self.browse_btn.configure(state='normal' if ready else 'disabled')
+         self.approve_draft_btn.configure(state='normal' if not self.busy and self.pending_revision else 'disabled')
