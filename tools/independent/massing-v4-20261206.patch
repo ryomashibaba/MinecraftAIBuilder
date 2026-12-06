@@ -1,0 +1,336 @@
+--- a/candidate/reserved-route.mjs
++++ b/candidate/reserved-route.mjs
+@@ -64,18 +64,20 @@
+  }
+  return op;
+ }
+-export function composeReservedRoute(compile,source,reserved){
++export function composeReservedRoute(compile,source,reserved,{foundation=false,rooms=[]}={}){
+  const original=compile(source), before=points(original.primitives), fixed=new Map(before),cut=new Map(),add=new Map();
+  for(const [k,p] of reserved.air)if(fixed.delete(k))cut.set(k,p);
+  const groundedBefore=rooted(fixed);
++ let foundationCells=0;
+  for(const [x,y,z] of reserved.columns.values()){
+   let a=y;
+   while(a>=0&&!groundedBefore.has(key([x,a,z])))a--;
+-  assert.ok(y-a<=5,`ROUTE_SUPPORT_GAP x=${x} y=${y} z=${z} rootedBelow=${a}`);
++  const extended=y-a>5;
++  assert.ok(!extended||foundation&&y-a<=8&&rooms.every(({origin:o,size:s})=>x<o[0]||x>=o[0]+s[0]||z<o[2]||z>=o[2]+s[2]||y<=o[1]),`ROUTE_SUPPORT_GAP x=${x} y=${y} z=${z} rootedBelow=${a}`);
+   for(let h=a+1;h<=y;h++){
+    const p=[x,h,z],k=key(p);
+    assert.ok(reserved.owns(p)&&!reserved.air.has(k),'ROUTE_SUPPORT_OUTSIDE');
+-   if(!fixed.has(k)){fixed.set(k,p);add.set(k,p);}
++   if(!fixed.has(k)){if(extended){assert.ok(++foundationCells<=256,'ROUTE_FOUNDATION_BUDGET');}fixed.set(k,p);add.set(k,p);}
+   }
+  }
+  const protectedShape=[...source.elements,...pack(cut,'cut'),...pack(add,'add',reserved.material)];
+@@ -90,7 +92,7 @@
+   const k=key(r.slice(0,3));
+   return (add.has(k)||priorAppearance.get(k)===JSON.stringify(r.slice(3)))&&(!previously.has(k)||groundedAfter.has(k));
+  }),'ROUTE_CHANGED_OR_UNGROUNDED_EXISTING_SHAPE');
+- return {source:output,scene,route:{steps:reserved.path.length-1,added:add.size,removed:cut.size,landmarks:reserved.landmarks,levelSteps:reserved.levelSteps}};
++ return {source:output,scene,route:{steps:reserved.path.length-1,added:add.size,removed:cut.size,landmarks:reserved.landmarks,levelSteps:reserved.levelSteps,...(foundation?{foundationCells}:{})}};
+ }
+ 
+ 
+--- a/candidate/protected-rooms.mjs
++++ b/candidate/protected-rooms.mjs
+@@ -11,7 +11,7 @@
+    for(let z=e.origin[2];z<e.origin[2]+e.size[2];z++)out.push([x,y,z]);
+  return out;
+ };
+-export function composeProtectedRooms(compile,base,rooms,route,details=[]){
++export function composeProtectedRooms(compile,base,rooms,route,details=[],options={}){
+  assert.ok(rooms.length>=1&&rooms.length<=4&&Array.isArray(details)&&details.length<=12,'ROOM_CONTRACT');
+  const reserved=reserveRoute(base.bounds,route);
+  const clear=rooms.map(({origin,size},i)=>{
+@@ -23,7 +23,7 @@
+  const doorAir=new Set(doors.flatMap(e=>occupied(e).map(key)));
+  const original=compile(base);
+  const structure={...base,elements:[...base.elements,...clear]};
+- const arranged=composeReservedRoute(compile,structure,reserved);
++ const arranged=composeReservedRoute(compile,structure,reserved,{...options,rooms});
+  const structural=new Map(arranged.scene.primitives.map(r=>[key(r),JSON.stringify(r.slice(3))]));
+  const routeSupport=new Set([...reserved.columns.values()].map(key));
+  const detailCells=new Set();
+--- a/candidate/review.mjs
++++ b/candidate/review.mjs
+@@ -15,6 +15,7 @@
+ import {deriveWallInserts} from './wall-insert.mjs';
+ import {allocateWallInserts} from './wall-preference.mjs';
+ import {MAX_DERIVED_SURFACE_PARTS,lowerCrossSurface} from './cross-surface.mjs';
++import {lowerMassing} from './massing.mjs';
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+ const fixed=process.env.Q4_FIXED_B143;
+ assert.equal(sha(fs.readFileSync(fixed)),'477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d');
+@@ -25,11 +26,15 @@
+  const doc=JSON.parse(r.choices[0].message.content);
+  assert.ok(doc?.design?.bounds&&Array.isArray(doc?.design?.ops),'DESIGN_FIELDS');
+  assert.ok(allowHistoricalStairs||!doc.design.ops.some(e=>e[0]==='staircase'),'RAW_STAIR_FORBIDDEN');
+- const {details,network,landforms=[],banked=[],facade=[],trim=[],surfaces=[],lightwells=[],...creative}=doc;
++ const {details,network,landforms=[],banked=[],facade=[],trim=[],surfaces=[],lightwells=[],masses=[],foundation,...creative}=doc;
+  assert.ok(!("route" in creative)&&!("doors" in creative.design),"GRAPH_ONLY_RELATION_AUTHORITY");
+  denyAmbiguousForms(creative.design.form);
+  const itinerary=resolveConnectionGraph(creative.design.rooms,lowerOrderedNetwork(network,creative.design.rooms,creative.design.bounds),creative.design.bounds,{enforceShell:Array.isArray(network.sequence)});
+  const a=creative.design;
++ assert.ok(foundation===undefined||foundation==="bounded","FOUNDATION_POLICY");
++ assert.ok(Array.isArray(masses)&&masses.length<=3,"MASS_LIST");
++ const massOps=masses.flatMap(m=>lowerMassing(a.bounds,a.rooms,m));
++ assert.ok(massOps.length<=48,"MASS_PART_BUDGET");
+  assert.ok(Array.isArray(landforms)&&landforms.length<=3&&Array.isArray(trim)&&trim.length<=12,'DRAFT_LAYER_SHAPES');
+  assert.ok(a.ops.length+trim.length<=32,'DRAFT_OPERATION_BUDGET');
+  assert.ok(allowHistoricalStairs||!trim.some(e=>e[0]==='staircase'),'RAW_STAIR_FORBIDDEN');
+@@ -44,13 +49,13 @@
+  const preferred=Array.isArray(network.sequence)&&["preferred","adaptive"].includes(network.facadePlacement);
+  const allocated=preferred?allocateWallInserts(doc,facade,itinerary,{adaptive:network.facadePlacement==="adaptive"}):null;
+  const apertures=allocated?allocated.ops:deriveWallInserts(doc,facade,itinerary);
+- const {source:shape,rooms}=expandCompactDesign({...creative,design:{...a,doors:itinerary.doors,ops:[...grade,...a.ops,...apertures,...trim,...panelOps]},route:[]},brief,{mechanicalExpansion:grade.length+apertures.length,derivedSurfaceParts:panelOps.length});
++ const {source:shape,rooms}=expandCompactDesign({...creative,design:{...a,doors:itinerary.doors,ops:[...grade,...massOps,...a.ops,...apertures,...trim,...panelOps]},route:[]},brief,{mechanicalExpansion:grade.length+apertures.length,derivedSurfaceParts:panelOps.length,massingParts:massOps.length});
+  const intake=stageLightwells(compileDesign,shape,rooms,lightwells);
+  let compiled;
+- if(rooms.length)compiled=composeProtectedRooms(compileDesign,intake.source,rooms,itinerary.route,details);
++ if(rooms.length)compiled=composeProtectedRooms(compileDesign,intake.source,rooms,itinerary.route,details,{foundation:foundation==="bounded"});
+  else{
+   assert.ok(Array.isArray(details)&&!details.length,'TERRAIN_NO_ROOM_DETAILS');
+-  compiled={...composeReservedRoute(compileDesign,shape,itinerary.reservation),detailCells:0};
++  compiled={...composeReservedRoute(compileDesign,shape,itinerary.reservation,{foundation:foundation==="bounded"}),detailCells:0};
+  }
+  const {source,scene,route,detailCells}=compiled;
+  const daylightColumns=proveLightwells(scene,intake.proof,source.bounds);
+@@ -58,7 +63,7 @@
+  const verifiedBranches=proveOrderedBranches(network,creative.design.rooms,itinerary,scene);
+  assert.equal(scene.worldContacts,0);
+  assert.deepEqual(scene.BuildPlan.operations,[]);
+- return {source,report:{route,verifiedCrossings,...(Array.isArray(network.sequence)?{verifiedBranches}:{}),...(allocated?{facadeAllocation:allocated.report}:{}),daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
++ return {source,report:{route,verifiedCrossings,...(Array.isArray(network.sequence)?{verifiedBranches}:{}),...(allocated?{facadeAllocation:allocated.report}:{}),...(masses.length?{massingParts:massOps.length}:{}),daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
+ }
+ if(process.argv[2]==='review'){
+  const f=n=>new URL(n,import.meta.url);
+--- a/candidate/compact-decode.mjs
++++ b/candidate/compact-decode.mjs
+@@ -16,9 +16,10 @@
+   'site-profile':['axis','stations'],
+ };
+ const materials=['stone','concrete','metal','glass','wood','glow','accent'];
+-export function expandCompactDesign(doc,brief,{mechanicalExpansion=0,derivedSurfaceParts=0}={}){
++export function expandCompactDesign(doc,brief,{mechanicalExpansion=0,derivedSurfaceParts=0,massingParts=0}={}){
+   assert.ok(Number.isInteger(mechanicalExpansion)&&mechanicalExpansion>=0&&mechanicalExpansion<=78,'MECHANICAL_SHAPES');
+   assert.ok(Number.isInteger(derivedSurfaceParts)&&derivedSurfaceParts>=0&&derivedSurfaceParts<=MAX_DERIVED_SURFACE_PARTS,'SURFACE_SHAPES');
++  assert.ok(Number.isInteger(massingParts)&&massingParts>=0&&massingParts<=48,"MASS_PART_BUDGET");
+   assert.ok(doc&&typeof doc==='object'&&!Array.isArray(doc));
+   assert.deepEqual(Object.keys(doc).sort(),['assumptions','design','explanation','route']);
+   assert.equal(typeof doc.explanation,'string');assert.ok(doc.explanation.length<=320);
+@@ -29,8 +30,8 @@
+   assert.deepEqual(Object.keys(a.bounds).sort(),['depth','height','width']);
+   assert.ok(Object.entries(a.bounds).every(([k,n])=>Number.isSafeInteger(n)&&n>=8&&n<=(k==='height'?20:32)));
+   assert.ok(typeof brief==='string'&&brief.length>0&&brief.length<=500&&!/[\x00-\x1f<>]/.test(brief));
+-  assert.ok(Array.isArray(a.ops)&&a.ops.length<=32+mechanicalExpansion+derivedSurfaceParts);
+-  assert.ok(Array.isArray(a.form)&&(derivedSurfaceParts>0||a.form.length>=1)&&a.form.length<=4&&a.form.every(op=>Array.isArray(op)&&['site-profile','profile','joined-profile'].includes(op[0])),'expected a principal profile or folded surface');
++  assert.ok(Array.isArray(a.ops)&&a.ops.length<=32+mechanicalExpansion+derivedSurfaceParts+massingParts);
++  assert.ok(Array.isArray(a.form)&&(massingParts>0||derivedSurfaceParts>0||a.form.length>=1)&&a.form.length<=4&&a.form.every(op=>Array.isArray(op)&&['site-profile','profile','joined-profile'].includes(op[0])),'expected a principal profile or folded surface');
+   let last, redundantAdjacent=0;
+   const elements=[...a.ops,...a.form].flatMap((op,i)=>{
+     assert.ok(Array.isArray(op));
+--- /dev/null
++++ b/candidate/massing.mjs
+@@ -0,0 +1,81 @@
++import assert from 'node:assert/strict';
++const mats=new Set(['stone','wood','concrete','metal','glass','glow','accent']);
++const vec=(p,n)=>Array.isArray(p)&&p.length===n&&p.every(Number.isSafeInteger);
++const key=p=>p.join(',');
++const cross=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
++const on=(a,b,c)=>cross(a,b,c)===0&&c.every((x,i)=>x>=Math.min(a[i],b[i])&&x<=Math.max(a[i],b[i]));
++function intersects(a,b,c,d){
++ return on(a,b,c)||on(a,b,d)||on(c,d,a)||on(c,d,b)||
++  cross(a,b,c)*cross(a,b,d)<0&&cross(c,d,a)*cross(c,d,b)<0;
++}
++function footprint(poly,bounds){
++ assert.ok(Array.isArray(poly)&&poly.length>=3&&poly.length<=8&&poly.every(p=>vec(p,2)&&p[0]>=0&&p[0]<=bounds.width&&p[1]>=0&&p[1]<=bounds.depth),'MASS_POLYGON');
++ assert.equal(new Set(poly.map(key)).size,poly.length,'MASS_DUPLICATE_VERTEX');
++ const n=poly.length;
++ for(let i=0;i<n;i++){
++  assert.notEqual(cross(poly[(i+n-1)%n],poly[i],poly[(i+1)%n]),0,'MASS_COLLINEAR_VERTEX');
++  for(let j=i+1;j<n;j++){
++   if(j===i+1||i===0&&j===n-1)continue;
++   assert.ok(!intersects(poly[i],poly[(i+1)%n],poly[j],poly[(j+1)%n]),'MASS_SELF_INTERSECTION');
++  }
++ }
++ const out=new Map();
++ for(let x=Math.min(...poly.map(p=>p[0]));x<Math.max(...poly.map(p=>p[0]));x++)
++ for(let z=Math.min(...poly.map(p=>p[1]));z<Math.max(...poly.map(p=>p[1]));z++){
++  const px=x+.5,pz=z+.5;let inside=false;
++  for(let i=0,j=n-1;i<n;j=i++){
++   const [a,b]=poly[i],[c,d]=poly[j];
++   if((b>pz)!==(d>pz)&&px<(c-a)*(pz-b)/(d-b)+a)inside=!inside;
++  }
++  if(inside)out.set(key([x,z]),[x,z]);
++ }
++ assert.ok(out.size,'MASS_EMPTY');
++ const q=[out.values().next().value],seen=new Set(q.map(key));
++ for(let i=0;i<q.length;i++){
++  const [x,z]=q[i];
++  for(const v of [[x-1,z],[x+1,z],[x,z-1],[x,z+1]])if(out.has(key(v))&&!seen.has(key(v))){seen.add(key(v));q.push(v);}
++ }
++ assert.equal(seen.size,out.size,'MASS_DISCONNECTED_FOOTPRINT');return out;
++}
++// [material, solid|shell, absolute anchor or room-base reference, bands]
++// Each band is [relative bottom Y, height, polygon of relative XZ vertices].
++// Polygon vertices are block boundaries, not block centers.
++export function lowerMassing(bounds,rooms,spec){
++ assert.ok(Array.isArray(spec)&&spec.length===4,'MASS_TUPLE');
++ const [mat,kind,anchor,bands]=spec;
++ assert.ok(mats.has(mat)&&['solid','shell'].includes(kind),'MASS_STYLE');
++ let base;
++ if(vec(anchor,3))base=anchor;
++ else{
++  assert.ok(Array.isArray(anchor)&&anchor.length===3&&anchor[0]==='room-base'&&Number.isSafeInteger(anchor[1])&&rooms[anchor[1]]&&vec(anchor[2],3),'MASS_ANCHOR');
++  base=rooms[anchor[1]][0].map((v,i)=>v+anchor[2][i]);
++ }
++ assert.ok(Array.isArray(bands)&&bands.length>=1&&bands.length<=4,'MASS_BANDS');
++ const all=new Map();let previous=null,top=null;
++ for(const band of bands){
++  assert.ok(Array.isArray(band)&&band.length===3,'MASS_BAND');
++  const [dy,h,poly]=band,y=base[1]+dy;
++  assert.ok(Number.isSafeInteger(dy)&&Number.isSafeInteger(h)&&h>=1&&y>=0&&y+h<=bounds.height&&(top===null||y===top),'MASS_HEIGHT');
++  assert.ok(Array.isArray(poly)&&poly.every(p=>vec(p,2)),'MASS_POLYGON');
++  const layer=footprint(poly.map(([x,z])=>[x+base[0],z+base[2]]),bounds);
++  assert.ok(!previous||[...layer.keys()].some(k=>previous.has(k)),'MASS_DISCONNECTED_BAND');
++  for(let j=y;j<y+h;j++)for(const [x,z] of layer.values()){const p=[x,j,z];all.set(key(p),p);}
++  previous=layer;top=y+h;
++ }
++ const solid=new Map([...all].filter(([,p])=>kind==='solid'||[[-1,0,0],[1,0,0],[0,-1,0],[0,1,0],[0,0,-1],[0,0,1]].some(v=>!all.has(key(p.map((x,i)=>x+v[i]))))));
++ const boxes=[];
++ for(const [k,[x,y,z]] of solid){
++  if(!solid.has(k))continue;
++  let X=x+1,Y=y+1,Z=z+1;
++  const has=(a,b,c)=>solid.has(key([a,b,c]));
++  while(has(X,y,z))X++;
++  const row=(b,c)=>{for(let a=x;a<X;a++)if(!has(a,b,c))return false;return true;};
++  while(row(y,Z))Z++;
++  const plane=b=>{for(let c=z;c<Z;c++)if(!row(b,c))return false;return true;};
++  while(plane(Y))Y++;
++  for(let a=x;a<X;a++)for(let b=y;b<Y;b++)for(let c=z;c<Z;c++)solid.delete(key([a,b,c]));
++  boxes.push(['box','+',mat,[x,y,z],[X-x,Y-y,Z-z]]);
++  assert.ok(boxes.length<=48,'MASS_PART_BUDGET');
++ }
++ return boxes;
++}
+--- /dev/null
++++ b/massing.test.mjs
+@@ -0,0 +1,89 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {pathToFileURL} from 'node:url';
++import {check} from './candidate/review.mjs';
++import {lowerMassing} from './candidate/massing.mjs';
++import {assessGeometry} from './candidate/route-review.mjs';
++const {compileDesign,verifyCompiled}=await import(pathToFileURL(process.env.Q4_FIXED_B143));
++const sha=b=>createHash('sha256').update(b).digest('hex');
++const bounds={width:32,height:20,depth:32};
++const wire=d=>Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++const raw=fs.readFileSync(new URL('../chat_portal_approach_20261206/library-genuine-candidate/qwen4-original-response.json',import.meta.url));
++assert.equal(sha(raw),'3c16592d4ac914e38e01dc801348b6f847cace4e755233ca83e3532ea4db5d75');
++const library=JSON.parse(JSON.parse(raw).choices[0].message.content);
++const polygon=[[0,0],[8,0],[8,3],[5,3],[5,8],[0,8]];
++const octagon=[[2,0],[6,0],[8,2],[8,6],[6,8],[2,8],[0,6],[0,2]];
++const cells=ops=>{
++ const set=new Set();
++ for(const [,,,o,s] of ops)for(let x=o[0];x<o[0]+s[0];x++)for(let y=o[1];y<o[1]+s[1];y++)for(let z=o[2];z<o[2]+s[2];z++){
++ const k=[x,y,z].join(',');assert.ok(!set.has(k));set.add(k);
++ }return set;
++};
++test('concave building mass and stepped upper floor; solid footprint exact',()=>{
++ const ops=lowerMassing(bounds,[],['stone','solid',[8,0,8],[[0,5,polygon],[5,3,[[0,0],[5,0],[5,5],[0,5]]]]]);
++ const p=cells(ops);assert.equal(p.size,49*5+25*3);
++ assert.ok(!p.has('14,2,14')&&!p.has('14,6,9')&&p.has('10,6,10'));
++});
++test('octagonal shell has hollow interior and capped ends; reversed winding equivalent',()=>{
++ const spec=['wood','shell',[8,0,8],[[0,8,octagon]]];
++ const p=cells(lowerMassing(bounds,[],spec)),q=cells(lowerMassing(bounds,[],['wood','shell',[8,0,8],[[0,8,[...octagon].reverse()]]]));
++ assert.deepEqual([...p].sort(),[...q].sort());
++ assert.ok(!p.has('12,3,12')&&p.has('12,0,12')&&p.has('12,7,12')&&p.has('8,3,12'));
++});
++test('unsafe polygons, disjoint tiers, out of bounds rejected',()=>{
++ for(const poly of [[[0,0],[8,8],[0,8],[8,0]],[[0,0],[8,0],[40,5]]])
++ assert.throws(()=>lowerMassing(bounds,[],['stone','solid',[0,0,0],[[0,3,poly]]]),/MASS_/);
++ assert.throws(()=>lowerMassing(bounds,[],['stone','solid',[0,0,0],[[0,3,polygon],[3,3,[[20,20],[25,20],[25,25],[20,25]]]]]),/MASS_DISCONNECTED_BAND/);
++});
++function full(masses,label){
++ const d={network:{width:1,material:'stone',sequence:[[2,0,2],[2,0,15],[2,0,27]]},assumptions:[],design:{bounds,rooms:[],form:[],ops:[['box','+','stone',[0,0,0],[32,1,32]]]},facade:[],explanation:'Hand-authored isolated test',details:[],masses};
++ const b=wire(d),o=check(b,sha(b),label),scene=compileDesign(o.source);
++ assert.ok(verifyCompiled(o.source,scene));assert.equal(scene.worldContacts,0);
++ const g=assessGeometry(scene.primitives,d.network.sequence,bounds);
++ assert.equal(g.floating,0);assert.equal(g.route,'connected-markers');
++ const f=new URL(label+'-source.json',import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(o.source,null,2),{flag:'wx'});
++ console.log('MASS_FIXTURE',JSON.stringify({label,...o.report,floating:g.floating}));
++}
++test('nonrectangular modern building and castle tower compile in fixed B143',()=>{
++ full([['concrete','shell',[8,1,8],[[0,5,polygon],[5,3,[[0,0],[5,0],[5,5],[0,5]]]]]],'modern-mass');
++ full([['stone','shell',[10,1,10],[[0,8,octagon],[8,3,[[1,1],[7,1],[7,7],[1,7]]]]]],'castle-mass');
++});
++test('foundation policy extends a limited low unsupported route, never implicit',()=>{
++ const d={network:{width:1,material:'stone',sequence:[[2,6,2],[2,6,5],[2,6,8]]},assumptions:[],design:{bounds,rooms:[],form:[['profile','+','stone','x',[15,0,15],[[0,0,0,2,1],[2,0,0,2,1]]]],ops:[]},facade:[],explanation:'Support test',details:[]};
++ let b=wire(d);assert.throws(()=>check(b,sha(b),'strict support'),/ROUTE_SUPPORT_GAP/);
++ d.foundation='bounded';b=wire(d);const o=check(b,sha(b),'bounded support');
++ assert.ok(o.report.route.foundationCells>0);
++ const scene=compileDesign(o.source),g=assessGeometry(scene.primitives,d.network.sequence,bounds);
++ assert.equal(g.floating,0);assert.equal(g.route,'connected-markers');
++ console.log('FOUNDATION_FIXTURE',JSON.stringify(o.report));
++ d.network.sequence=d.network.sequence.map(([x,y,z])=>[x,8,z]);b=wire(d);
++ assert.throws(()=>check(b,sha(b),'excessive support'),/ROUTE_SUPPORT_GAP/);
++});
++test('library original remains protected; new-contract diagnostic isolated',()=>{
++ assert.throws(()=>check(raw,sha(raw),'Original library'),/WALL_INSERT_OVERLAP/);
++ const d=structuredClone(library);d.network.facadePlacement='adaptive';d.foundation='bounded';
++ const b=wire(d);
++ try{const o=check(b,sha(b),'Diagnostic copy only');console.log('LIBRARY_DIAGNOSTIC',JSON.stringify(o.report));}
++ catch(e){console.log('LIBRARY_DIAGNOSTIC_REJECTED',e.message);}
++});
++test('room-based polygon wing preserves actual room, route and all windows',()=>{
++ const d=structuredClone(library);
++ d.network.facadePlacement='adaptive';
++ d.design.form=[];
++ d.design.ops=[['box','+','stone',[0,0,0],[32,4,32]]];
++ d.landforms=[];d.details=[];
++ d.surfaces=[
++ ['z',['room-top',0,[0,-1,0]],6,1,'wood',[[0,0],[3,2],[7,0]],'joined'],
++ ['z',['room-top',1,[0,-1,0]],7,1,'wood',[[0,0],[5,3],[11,0]],'joined']];
++ d.masses=[['concrete','solid',['room-base',0,[7,0,0]],[[0,4,[[0,0],[4,0],[5,2],[4,4],[0,4]]],[4,2,[[0,0],[3,0],[3,3],[0,3]]]]]];
++ const b=wire(d),o=check(b,sha(b),'Hand-authored room and polygon wing'),scene=compileDesign(o.source);
++ assert.ok(verifyCompiled(o.source,scene));
++ assert.equal(o.report.verifiedCrossings,4);assert.equal(o.report.facadeAllocation.distinct,6);
++ assert.ok(o.report.rooms.every(q=>q.filled===0));
++ const g=assessGeometry(scene.primitives,d.network.sequence.filter(Array.isArray).flatMap((v,i)=>i?[v]:[v,[14,4,12]]),bounds);
++ assert.equal(g.floating,0);assert.equal(g.route,'connected-markers');
++ const f=new URL('room-wing-source.json',import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(o.source,null,2),{flag:'wx'});
++ console.log('ROOM_WING',JSON.stringify({...o.report,floating:g.floating}));
++});
+--- /dev/null
++++ b/draft_schema.py
+@@ -0,0 +1,24 @@
++from pathlib import Path
++import json
++p=Path(__file__).parent
++schema=json.loads((p/'candidate/ordered.schema.json').read_text(encoding='utf8'))
++props=schema['properties']
++props['network']['properties']['facadePlacement']={'enum':['preferred','adaptive']}
++def integer(lo,hi): return {'type':'integer','minimum':lo,'maximum':hi}
++def tup(*items): return {'type':'array','prefixItems':list(items),'minItems':len(items),'maxItems':len(items)}
++def arr(item,lo,hi):return {'type':'array','items':item,'minItems':lo,'maxItems':hi}
++xyz=tup(*[integer(0,31)]*3)
++offset=tup(integer(-31,31),integer(-19,19),integer(-31,31))
++anchor={'anyOf':[xyz,tup({'const':'room-base'},integer(0,3),offset)]}
++polygon=arr(tup(integer(-32,32),integer(-32,32)),3,8)
++band=tup(integer(-19,19),integer(1,20),polygon)
++props['masses']=arr(tup({'enum':['stone','wood','concrete','metal','glass','glow','accent']},{'enum':['solid','shell']},anchor,arr(band,1,4)),0,3)
++props['foundation']={'const':'bounded'}
++(p/'massing-draft.schema.json').write_text(json.dumps(schema,indent=2),encoding='utf8')
++q=json.loads((p/'candidate/ordered-prompt.json').read_text(encoding='utf8'))
++s=q['system'].replace('opposing wall planes one block apart','aligned opposing wall planes one to five blocks apart').replace('Larger gaps or rises need','Larger gaps, misaligned walls or rises need').replace('form is 1 to 4 profile','form is 0 to 4 profile').replace('Otherwise use a principal profile.','Otherwise use a principal profile or masses.').replace('while retaining exact width, sill, height, fill and relief.','while retaining exact width, sill, height, fill and relief in preferred mode.')
++s+='\\nOptional masses specifies up to three principal building volumes, not only roofs. Each is [material, "solid" or "shell", anchor, bands]. Anchor is absolute XYZ or ["room-base",roomIndex,[dx,dy,dz]]. Each band is [relativeBottomY,height,polygonXZ]; polygon is 3 to 8 ordered simple vertices relative to anchor, with integer block-boundary coordinates. Adjacent bands touch vertically and overlap horizontally. A shell has a one-block outer skin and closed ends; it does not declare a usable room or new doors. It can create a setback, wing, angled wall or tapered tier. Use rooms for required interior spaces; do not hide route or glazing behind an extra shell. MAB rasterizes and packs the polygons. Keep the actual mass grounded and within bounds. If windows are flexible, choose network.facadePlacement="adaptive"; MAB first tries exact widths, then may minimally shrink widths on the same wall, never deletes windows or changes fill, sill or height. Optional foundation="bounded" allows narrowly bounded vertical support below the declared route where ground is missing, only if such a foundation is acceptable; do not use for a required open channel or unsupported bridge span.'
++q['system']=s
++q['user']['output']='Complete JSON: existing fields, optionally masses, foundation, trim, surfaces, lightwells and banked.'
++(p/'massing-draft-prompt.json').write_text(json.dumps(q,ensure_ascii=False,indent=2),encoding='utf8')
++print('DRAFT_SCHEMA_PROMPT_OK')
