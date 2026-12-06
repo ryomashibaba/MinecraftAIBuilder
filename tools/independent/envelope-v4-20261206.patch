@@ -1,0 +1,335 @@
+--- a/spatial.mjs
++++ b/spatial.mjs
+@@ -105,5 +105,5 @@
+  });
+  const masses=d.masses??[];need(Array.isArray(masses)&&masses.length<=3&&masses.every(m=>Array.isArray(m[2])&&m[2][0]==='room-base'&&int(m[2][1],0,rooms.length-1)),'MASSES');
+  const lowered={network,assumptions:d.assumptions,explanation:d.explanation,design:{bounds,rooms:layout,form,ops},landforms:[],facade,details,masses,detailsPlacement:'adaptive',foundation:'bounded'};
+- return {lowered,report:{layout,main:path,branches,anchors:[start,end],court:court??null,roles:rooms.map(r=>r.role),stations:itinerary.reservation.path.length}};
++ return {lowered,report:{layout,main:path,branches,anchors:[start,end],court:court??null,pads,roofMax:roofSpecs.map(q=>Math.max(...q[2].map(v=>v[1]))),roles:rooms.map(r=>r.role),stations:itinerary.reservation.path.length}};
+ }
+--- /dev/null
++++ b/envelope.mjs
+@@ -0,0 +1,142 @@
++import assert from 'node:assert/strict';
++import {MATERIALS} from './candidate/materials.mjs';
++import {requireGrounding} from './candidate/grounding.mjs';
++const key=p=>p.slice(0,3).join(',');
++const integer=(x,a,b)=>Number.isSafeInteger(x)&&x>=a&&x<=b;
++const need=(x,m)=>assert.ok(x,'ENVELOPE_'+m);
++const mat=m=>MATERIALS.includes(m);
++const fields=(x,s)=>x&&typeof x==='object'&&!Array.isArray(x)&&Object.keys(x).sort().join(',')===s;
++const inBox=(p,o,s)=>p.every((v,i)=>v>=o[i]&&v<o[i]+s[i]);
++const neighbors=[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];
++const point=(x,y,z)=>[x,y,z];
++function pack(points,mode,material,prefix){
++ const m=new Map(points.map(p=>[key(p),p])),out=[];
++ for(const [k,[x,y,z]] of m){
++  let X=x+1,Y=y+1,Z=z+1;
++  while(m.has(key([X,y,z])))X++;
++  const row=(y,z)=>{for(let i=x;i<X;i++)if(!m.has(key([i,y,z])))return false;return true;};
++  while(row(y,Z))Z++;
++  const plane=y=>{for(let j=z;j<Z;j++)if(!row(y,j))return false;return true;};
++  while(plane(Y))Y++;
++  for(let i=x;i<X;i++)for(let j=y;j<Y;j++)for(let k=z;k<Z;k++)m.delete(key([i,j,k]));
++  out.push({id:prefix+'_'+out.length,shape:'box',mode,origin:[x,y,z],size:[X-x,Y-y,Z-z],...(mode==='add'?{material}:{})});
++ }
++ return out;
++}
++// New isolated post-lowering geometry pass. Only modifies explicitly selected
++// exterior room corners, approved roof bridges and peripheral ground.
++export function applyEnvelope(compile,source,layout,spec){
++ need(fields(spec,'corners,roofLinks,terrain'),'FIELDS');
++ const before=compile(source),cells=new Map(before.primitives.map(p=>[key(p),p]));
++ const bounds=source.bounds,lim=[bounds.width,bounds.height,bounds.depth];
++ const within=p=>p.every((n,i)=>n>=0&&n<lim[i]);
++ const rooms=layout.layout,cut=new Map(),add=new Map(),cornerReports=[];
++ const protectedMaterials=new Set([MATERIALS.indexOf('glass')]);
++ const get=p=>add.get(key(p))??(!cut.has(key(p))?cells.get(key(p)):undefined);
++ function remove(p){const k=key(p);need(!add.has(k),'OVERLAP');if(cells.has(k))cut.set(k,p);}
++ function place(p,m){need(within(p)&&mat(m),'ADD_BOUNDS');const k=key(p);need(!cut.has(k),'ADD_CUT_CONFLICT');add.set(k,[...p,MATERIALS.indexOf(m),0]);}
++ const reserved=(p)=>rooms.some(([o,s])=>inBox(p,o.map(v=>v+1),s.map(v=>v-2)));
++ const cornerSet=new Set();
++ need(Array.isArray(spec.corners)&&spec.corners.length<=8,'CORNERS');
++ for(const c of spec.corners){
++  need(Array.isArray(c)&&c.length===4&&integer(c[0],0,rooms.length-1)&&[-1,1].includes(c[1])&&[-1,1].includes(c[2])&&integer(c[3],1,3),'CORNER');
++  const [i,sx,sz,n]=c,[o,s,floor,wall,ceiling]=rooms[i];
++  need(!cornerSet.has(c.slice(0,3).join(',')),'DUP_CORNER');cornerSet.add(c.slice(0,3).join(','));
++  need(n*2+3<=Math.min(s[0],s[2]),'CORNER_SIZE');
++  const x0=sx<0?o[0]:o[0]+s[0]-1,z0=sz<0?o[2]:o[2]+s[2]-1;
++  const P=(a,b,y)=>[x0-sx*a,y,z0-sz*b];
++  // Remove the full corner prism only where it is not a door, window,
++  // other room, or furniture. Add a diagonal stepped boundary.
++  let removed=0;
++  for(let a=0;a<n;a++)for(let b=0;b<n-a;b++){
++   for(let y=o[1];y<o[1]+s[1]+layout.roofMax[i];y++){
++    const p=P(a,b,y),v=get(p);
++    need(!rooms.some(([q,t],j)=>j!==i&&inBox(p,q,t)),'CORNER_OTHER_ROOM');
++    if(y>o[1]&&y<o[1]+s[1]-1&&(a===0||b===0)){
++     need(v&&v[3]===MATERIALS.indexOf(wall),'CORNER_OPENING');
++    }
++    if(y>o[1]&&y<o[1]+s[1]-1&&a>0&&b>0)need(!v,'CORNER_FURNITURE');
++    if(v){need(!protectedMaterials.has(v[3]),'CORNER_GLAZING');remove(p);removed++;}
++   }
++  }
++  for(let a=0;a<=n;a++){
++   const b=n-a;
++   for(let y=o[1]+1;y<o[1]+s[1]-1;y++){
++    const p=P(a,b,y),v=get(p);
++    need(!rooms.some(([q,t],j)=>j!==i&&inBox(p,q,t)),'CORNER_OTHER_ROOM');
++    if(a===0||b===0)need(v&&v[3]===MATERIALS.indexOf(wall),'CORNER_BOUNDARY_OPENING');
++    else need(!v,'CORNER_BOUNDARY_OCCUPIED');
++    place(p,wall);
++    // Adjacent step bridges prevent a diagonal-only wall with walk-through holes.
++    if(a>0){const q=P(a,b+1,y);need(!get(q),'CORNER_BRIDGE_OCCUPIED');place(q,wall);}
++   }
++  }
++  cornerReports.push({room:i,sx,sz,depth:n,removed});
++ }
++ need(Array.isArray(spec.roofLinks)&&spec.roofLinks.length<=3,'ROOF_LINKS');
++ let roofCells=0;
++ for(const l of spec.roofLinks){
++  need(Array.isArray(l)&&l.length===3&&integer(l[0],0,rooms.length-1)&&integer(l[1],0,rooms.length-1)&&l[0]!==l[1]&&mat(l[2]),'ROOF_LINK');
++  const [i,j,m]=l,[a,s]=rooms[i],[b,t]=rooms[j];
++  let k=-1,lo,hi,crossLo,crossHi;
++  for(const axis of [0,2]){
++   const c=2-axis,A=a[axis]+s[axis]-1,B=b[axis]+t[axis]-1;
++   const start=A<b[axis]?A+1:B<a[axis]?B+1:null,end=A<b[axis]?b[axis]-1:B<a[axis]?a[axis]-1:null;
++   const x=Math.max(a[c],b[c]),X=Math.min(a[c]+s[c]-1,b[c]+t[c]-1);
++   if(start!==null&&end-start+1>=1&&end-start+1<=4&&X-x+1>=3){need(k===-1,'ROOF_AMBIGUOUS');k=axis;lo=start;hi=end;crossLo=x;crossHi=X;}
++  }
++  need(k!==-1,'ROOF_NO_GAP');
++  const c=2-k,y=Math.max(a[1]+s[1]-1,b[1]+t[1]-1);
++  need(a[1]+s[1]===b[1]+t[1],'ROOF_LEVEL');
++  // Bridge at the common ceiling datum and require both ends to touch
++  // existing solid roof cells along the entire chosen cross section.
++  for(let u=crossLo;u<=crossHi;u++){
++   const P=(v)=>{const p=[0,y,0];p[k]=v;p[c]=u;return p;};
++   need(get(P(lo-1))&&get(P(hi+1)),'ROOF_ANCHOR');
++   for(let v=lo;v<=hi;v++){const p=P(v);need(!get(p)&&!reserved(p),'ROOF_OCCUPIED');place(p,m);roofCells++;}
++  }
++ }
++ // Optional explicitly authorized tapered site boundary; preserve all room,
++ // court, entrance, exit and route footprint columns plus a buffer.
++ let terrainRemoved=0;
++ if(spec.terrain!==null){
++  const t=spec.terrain;need(fields(t,'cap,depth,material')&&integer(t.depth,1,3)&&mat(t.material)&&mat(t.cap),'TERRAIN');
++  const protectedCols=new Set();
++  const protect=(x,z)=>protectedCols.add(x+','+z);
++  for(const [o,s] of rooms)for(let x=o[0]-1;x<=o[0]+s[0];x++)for(let z=o[2]-1;z<=o[2]+s[2];z++)protect(x,z);
++  for(const p of layout.anchors)for(let x=p[0]-2;x<=p[0]+2;x++)for(let z=p[2]-2;z<=p[2]+2;z++)protect(x,z);
++  for(const {o,s} of layout.pads)for(let x=o[0];x<o[0]+s[0];x++)for(let z=o[2];z<o[2]+s[2];z++)protect(x,z);
++  const ground=new Map();
++  for(const p of cells.values()){const k=p[0]+','+p[2];if(!ground.has(k)||p[1]>ground.get(k)[1])ground.set(k,p);}
++  const valid=p=>p&&[MATERIALS.indexOf(t.cap),MATERIALS.indexOf(t.material)].includes(p[3]);
++  for(const [k,p] of ground){
++   if(protectedCols.has(k)||!valid(p))continue;
++   const [x,y,z]=p;
++   let distance=Infinity;
++   for(let dx=-t.depth;dx<=t.depth;dx++)for(let dz=-t.depth;dz<=t.depth;dz++){
++    const n=Math.abs(dx)+Math.abs(dz);if(n&&n<=t.depth&&!ground.has((x+dx)+','+(z+dz)))distance=Math.min(distance,n);
++   }
++   if(distance>t.depth)continue;
++   const h=Math.min(y,t.depth-distance+1);
++   if(h<=0)continue;
++   let safe=true;
++   for(let i=y-h;i<=y;i++)if(!valid(get([x,i,z])))safe=false;
++   if(!safe)continue;
++   for(let i=y-h+1;i<=y;i++){remove([x,i,z]);terrainRemoved++;}
++   place([x,y-h,z],t.cap);
++  }
++ }
++ const ops=[...pack([...cut.values()],'cut',null,'env_cut')];
++ for(const m of MATERIALS){
++  const pts=[...add.values()].filter(p=>p[3]===MATERIALS.indexOf(m)).map(p=>p.slice(0,3));
++  ops.push(...pack(pts,'add',m,'env_'+m));
++ }
++ need(source.elements.length+ops.length<=160,'ELEMENT_BUDGET');
++ const next={...source,elements:[...source.elements,...ops]},scene=compile(next);
++ requireGrounding(scene.primitives);
++ const after=new Map(scene.primitives.map(p=>[key(p),p]));
++ need([...cells].every(([k,p])=>cut.has(k)||add.has(k)||JSON.stringify(after.get(k))===JSON.stringify(p)),'OUTSIDE_CHANGED');
++ need([...cut.keys()].every(k=>!after.has(k)),'CUT_FAILED');
++ need([...add].every(([k,p])=>after.get(k)?.[3]===p[3]),'ADD_FAILED');
++ return {source:next,scene,report:{corners:cornerReports,roofCells,terrainRemoved,parts:ops.length,removed:cut.size,added:add.size}};
++}
+--- /dev/null
++++ b/review_envelope.mjs
+@@ -0,0 +1,36 @@
++import {lowerOrderedNetwork,proveOrderedBranches} from './candidate/ordered-network.mjs';
++import {resolveConnectionGraph} from './candidate/connection-graph.mjs';
++import {proveCompiledCrossings} from './candidate/semantic-exit.mjs';
++import {reviewSpatial} from './review_spatial.mjs';
++import {applyEnvelope} from './envelope.mjs';
++import {compileDesign,verifyCompiled,MATERIALS} from './palette-engine.mjs';
++import {createHash} from 'node:crypto';
++import assert from 'node:assert/strict';
++const sha=b=>createHash('sha256').update(b).digest('hex');
++const key=p=>p.slice(0,3).join(',');
++export function reviewEnvelope(raw,expected,brief){
++ assert.ok(raw.length<4194304&&sha(raw)===expected,'ENVELOPE_RESPONSE_SHA');
++ const packet=JSON.parse(raw);assert.ok(packet.choices?.length===1&&packet.choices[0].finish_reason==='stop','ENVELOPE_INCOMPLETE');
++ const {envelope,...d}=JSON.parse(packet.choices[0].message.content);
++ const bytes=Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++ const base=reviewSpatial(bytes,sha(bytes),brief);
++ if(envelope===undefined)return {...base,rawResponseSha256:expected};
++ const next=applyEnvelope(compileDesign,base.source,base.layout,envelope);
++ const {network,design:{rooms,bounds}}=base.lowered;
++ const itinerary=resolveConnectionGraph(rooms,lowerOrderedNetwork(network,rooms,bounds),bounds,{enforceShell:true});
++ const a=new Map(base.scene.primitives.map(p=>[key(p),p])),b=new Map(next.scene.primitives.map(p=>[key(p),p]));
++ const same=p=>assert.deepEqual(b.get(key(p)),a.get(key(p)),'ENVELOPE_PROTECTED_CELL');
++ for(const p of itinerary.reservation.columns.values())same(p);
++ for(const p of itinerary.reservation.air.values())same(p);
++ assert.equal(proveCompiledCrossings(next.scene,itinerary),base.report.verifiedCrossings);
++ assert.equal(proveOrderedBranches(network,rooms,itinerary,next.scene),base.report.verifiedBranches);
++ for(const p of a.values())if(p[3]===MATERIALS.indexOf('glass')){
++  same(p);
++  for(const [dx,dy,dz] of [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]]){const q=[p[0]+dx,p[1]+dy,p[2]+dz];if(!a.has(key(q)))same(q);}
++ }
++ for(const e of base.source.elements.filter(e=>/^furnishing_/.test(e.id)))for(let x=e.origin[0];x<e.origin[0]+e.size[0];x++)for(let y=e.origin[1];y<e.origin[1]+e.size[1];y++)for(let z=e.origin[2];z<e.origin[2]+e.size[2];z++)same([x,y,z]);
++ for(const {o,s} of base.layout.pads)for(let x=o[0];x<o[0]+s[0];x++)for(let z=o[2];z<o[2]+s[2];z++)same([x,o[1],z]);
++ if(base.layout.court){const {o,s}=base.layout.court;for(let x=o[0];x<o[0]+s[0];x++)for(let z=o[2];z<o[2]+s[2];z++)for(let y=o[1];y<bounds.height;y++)same([x,y,z]);}
++ assert.ok(verifyCompiled(next.source,next.scene)&&next.scene.worldContacts===0&&next.scene.BuildPlan.operations.length===0);
++ return {...base,...next,baseReport:base.report,rawResponseSha256:expected,derivedResponseSha256:sha(bytes)};
++}
+--- /dev/null
++++ b/envelope.test.mjs
+@@ -0,0 +1,41 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {reviewEnvelope} from './review_envelope.mjs';
++const read=n=>JSON.parse(fs.readFileSync(new URL(n,import.meta.url)));
++const wire=d=>Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++const sha=b=>createHash('sha256').update(b).digest('hex');
++const run=(label,d)=>{const b=wire(d),r=reviewEnvelope(b,sha(b),label);console.log('ENVELOPE_CASE',JSON.stringify({label,blocks:r.scene.primitives.length,...r.report}));for(const [suffix,v] of [['intent',d],['source',r.source],['scene',r.scene]]){const f=new URL(label+'-'+suffix+'.json',import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(v,null,2),{flag:'wx'});}return r;};
++test('chamfered corners on actual occupied rooms',()=>{
++ const d=read('courtyard-L-intent.json');d.envelope={corners:[[0,-1,-1,1],[2,1,1,1]],roofLinks:[],terrain:null};
++ const r=run('chamfered-court',d);assert.equal(r.report.corners.length,2);assert.ok(r.report.removed>0);
++});
++test('continuous roof over a real connector',()=>{
++ const d=read('stepped-turn-intent.json');d.rooms[1].size[1]=5;d.rooms[2].size[1]=6;d.envelope={corners:[],roofLinks:[[0,1,'spruce'],[1,2,'spruce']],terrain:null};
++ const r=run('linked-roof',d);assert.ok(r.report.roofCells>0);
++});
++test('terrain taper preserves court and route',()=>{
++ const d=read('courtyard-L-intent.json');d.site.margin=4;d.envelope={corners:[],roofLinks:[],terrain:{depth:3,material:'dirt',cap:'grass'}};
++ const r=run('tapered-court',d);assert.ok(r.report.terrainRemoved>0);
++});
++test('corner cannot erase adjacent room or opening',()=>{
++ const d=read('courtyard-L-intent.json');d.envelope={corners:[[0,1,1,3]],roofLinks:[],terrain:null};
++ const b=wire(d);assert.throws(()=>reviewEnvelope(b,sha(b),'invalid corner'),/ENVELOPE_/);
++});
++
++test('deeper chamfer alters true usable interior and keeps roof connected',()=>{
++ const d=read('courtyard-L-intent.json');
++ d.rooms=[structuredClone(d.rooms[0])];d.rooms[0].size=[12,7,12];d.rooms[0].windows=[['+x',50,30,50,'glass']];d.rooms[0].furniture=[[[50,50],[1,1,2],'oak_log']];
++ d.route.exit=[0,'+z',3];delete d.court;d.site.margin=3;
++ d.envelope={corners:[[0,-1,-1,3],[0,-1,1,3],[0,1,-1,3],[0,1,1,3]],roofLinks:[],terrain:{depth:2,material:'dirt',cap:'grass'}};
++ const r=run('octagonal-room',d);
++ assert.equal(r.report.corners.length,4);
++ assert.ok(r.report.removed>100);assert.equal(r.baseReport.verifiedCrossings,2);
++ const [o,sz]=r.layout.layout[0],cells=new Set(r.scene.primitives.map(p=>p.slice(0,3).join(',')));
++ for(const sx of [-1,1])for(const szn of [-1,1]){
++  const x=sx<0?o[0]:o[0]+sz[0]-1,z=szn<0?o[2]:o[2]+sz[2]-1;
++  assert.ok(!cells.has([x,o[1]+1,z].join(',')));
++  assert.ok(cells.has([x-sx,o[1]+1,z-2*szn].join(',')));
++ }
++});
+--- /dev/null
++++ b/make_envelope_schema.py
+@@ -0,0 +1,22 @@
++from pathlib import Path
++import json
++p=Path(__file__).parent
++s=json.loads((p/'spatial-draft.schema.json').read_text(encoding='utf8'))
++def integer(a,b):return dict(type='integer',minimum=a,maximum=b)
++def enum(*v):return dict(enum=list(v))
++def tup(*v):return dict(type='array',prefixItems=list(v),minItems=len(v),maxItems=len(v))
++def arr(v,n):return dict(type='array',items=v,minItems=0,maxItems=n)
++def obj(v):return dict(type='object',properties=v,required=list(v),additionalProperties=False)
++mat=s['properties']['site']['properties']['material']
++s['properties']['envelope']=obj(dict(corners=arr(tup(integer(0,3),enum(-1,1),enum(-1,1),integer(1,3)),8),roofLinks=arr(tup(integer(0,3),integer(0,3),mat),3),terrain={'anyOf':[{'type':'null'},obj(dict(depth=integer(1,3),material=mat,cap=mat))]}))
++(p/'envelope-draft.schema.json').write_text(json.dumps(s,ensure_ascii=False,separators=(',',':')),encoding='utf8')
++q=json.loads((p/'spatial-draft.prompt.json').read_text(encoding='utf8'))
++q['system']+='\nOptional envelope modifies actual exterior geometry: {corners:[[roomIndex,xSide,zSide,depth],...],roofLinks:[[roomA,roomB,material],...],terrain:null or {depth,material,cap}}. Corner signs -1/+1 select low/high X and Z. Depth 1–3, at most eight, room width/depth >=2*depth+3. Chamfers remove corner floor, walls and roof and replace boundary; use only outside corners with no nearby doors, glazing or furniture. Roof link spans a 1–4-cell gap between equal ceiling heights, supported at both ends. Terrain taper depth 1–3 uses exact site materials, preserving pads and routes. Omit envelope if not useful; do not add ornament merely to satisfy a feature. Use varied heights, distinct exposed facades and connected volume intentionally.'
++(p/'envelope-draft.prompt.json').write_text(json.dumps(q,ensure_ascii=False,indent=2),encoding='utf8')
++v=(p/'validate_spatial_schema.py').read_text(encoding='utf8').split("if __name__=='__main__':")[0].replace("spatial-draft.schema.json","envelope-draft.schema.json")
++(p/'validate_envelope_schema.py').write_text(v+"""if __name__=='__main__':
++ for n in ['chamfered-court','linked-roof','tapered-court','octagonal-room']:
++  validate(SCHEMA,json.loads((P/(n+'-intent.json')).read_text(encoding='utf8')))
++  print('SCHEMA_PASS',n)
++""",encoding='utf8')
++print('PROMPT_CHARS',len(q['system']))
+--- /dev/null
++++ b/validate_envelope_schema.py
+@@ -0,0 +1,38 @@
++import json,hashlib,sys
++from pathlib import Path
++P=Path(__file__).parent
++SCHEMA=json.loads((P/'envelope-draft.schema.json').read_text(encoding='utf8'))
++def validate(s,v,path='$'):
++ def need(ok,msg):
++  if not ok:raise ValueError(path+': '+msg)
++ if 'anyOf' in s:
++  for option in s['anyOf']:
++   try:validate(option,v,path);break
++   except ValueError:pass
++  else:raise ValueError(path+': anyOf')
++ if 'const' in s:need(v==s['const'],'const')
++ if 'enum' in s:need(v in s['enum'],'enum')
++ t=s.get('type')
++ if t=='object':
++  need(isinstance(v,dict),'object')
++  props=s['properties'];need(set(s.get('required',[]))<=set(v),'required')
++  if s.get('additionalProperties') is False:need(set(v)<=set(props),'unknown property')
++  for k,x in v.items():
++   if k in props:validate(props[k],x,path+'.'+k)
++ elif t=='array':
++  need(isinstance(v,list),'array');need(s.get('minItems',0)<=len(v)<=s.get('maxItems',10**8),'array length')
++  for i,x in enumerate(v):
++   pref=s.get('prefixItems',[])
++   if i<len(pref):validate(pref[i],x,path+'['+str(i)+']')
++   elif isinstance(s.get('items'),dict):validate(s['items'],x,path+'['+str(i)+']')
++ elif t=='integer':
++  need(type(v) is int,'integer');need(s.get('minimum',-10**10)<=v<=s.get('maximum',10**10),'integer bound')
++ elif t=='string':
++  need(isinstance(v,str),'string');need(len(v)<=s.get('maxLength',10**8),'string length')
++ elif t=='null':need(v is None,'null')
++ elif t=='boolean':need(type(v) is bool,'boolean')
++ elif t is not None:raise ValueError(path+': unknown type '+t)
++if __name__=='__main__':
++ for n in ['chamfered-court','linked-roof','tapered-court','octagonal-room']:
++  validate(SCHEMA,json.loads((P/(n+'-intent.json')).read_text(encoding='utf8')))
++  print('SCHEMA_PASS',n)
+--- /dev/null
++++ b/envelope_preview.py
+@@ -0,0 +1,29 @@
++from pathlib import Path
++import json,sys,tkinter as tk,math
++from PIL import Image,ImageDraw
++p=Path(__file__).parent
++sys.path.insert(0,str(p.parent/'chat_portal_approach_20261206'))
++from app.preview import VoxelPreview
++from app.gpu_viewer import render_offline_html
++palette=[x['color'] for x in json.loads((p/'materials.json').read_text(encoding='utf8'))]
++root=tk.Tk();root.attributes('-alpha',.01);root.geometry('640x420-4000+0')
++v=VoxelPreview(root);v.pack(fill='both',expand=True);root.update()
++labels=['chamfered-court','linked-roof','tapered-court','octagonal-room']
++sheet=Image.new('RGB',(1280,1260),'#f2f5f8')
++def draw(label,n):
++ items=v.find_withtag('geometry');assert items
++ img=Image.new('RGB',(640,420),'#f2f5f8');d=ImageDraw.Draw(img)
++ for item in items:
++  q=v.coords(item);d.polygon(list(zip(q[::2],q[1::2])),fill=v.itemcget(item,'fill'))
++ d.rectangle((0,0,640,28),fill='#e9edf2');d.text((12,8),label,fill='#17212b')
++ sheet.paste(img,((n%2)*640,(n//2)*420));print(label,len(items))
++try:
++ for i,label in enumerate(labels):
++  scene=json.loads((p/(label+'-scene.json')).read_text(encoding='utf8'));scene['previewPalette']=palette;scene['previewLabel']=label
++  f=p/(label+'-preview.html')
++  with f.open('x',encoding='utf8') as a:a.write(render_offline_html(scene))
++  v.show(scene);root.update();draw(label,i)
++ v.angle+=math.pi;v.draw();root.update();draw('octagonal room opposite',4)
++ v.elevation=math.radians(65);v.draw();root.update();draw('octagonal room overhead',5)
++ with (p/'envelope-comparison.png').open('xb') as f:sheet.save(f,format='PNG')
++finally:root.destroy()
