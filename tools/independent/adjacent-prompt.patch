@@ -1,0 +1,26 @@
+--- a/app/q4_building_prepare.py
++++ b/app/q4_building_prepare.py
+@@ -6,7 +6,7 @@
+ import uuid
+ 
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+-MIXED="MAB-0914-source-budget"
++MIXED="candidate"
+ KINDS=("housing","terrain")
+ MIXED_DEPS=("review.mjs","compact-decode.mjs","connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs","landform.mjs","wall-insert.mjs","cross-surface.mjs","lightwells.mjs","banked-section.mjs","compact-source-boxes.mjs")
+ def candidate_files(kind):
+@@ -53,6 +53,14 @@
+ def build_messages(draft,kind,prompt,bounds,ctx=None):
+     validate_revision(ctx,bounds)
+     system=quality_system(draft["system"],kind)
++    if kind=="housing":
++        old="Keep distinct floor levels as an intentional outdoor approach, not an unsupported shared wall."
++        if system.count(old)!=1:raise ValueError("Upstream connection guidance changed")
++        system=system.replace(old,"A direct indoor link needs aligned facing walls: shared wall with equal floor Y, or adjacent wall planes one cell apart with floor Y differing by at most one. MAB computes the two aligned openings and step. For larger gaps or height differences, use a real intervening space and supported route. Never declare a direct link between detached rooms.")
++        anchor="Aperture position is a percentage of the usable common opening span: 0 first legal start, 100 last, width exact."
++        if system.count(anchor)!=1:raise ValueError("Upstream aperture guidance changed")
++        system=system.replace(anchor,anchor+" For EVERY portal, the last number is width in blocks and must be at least network.width; it is NOT a coordinate. For width 3, [50,3] is a centered three-block opening. Select a feasible wall span and avoid facade inserts on that opening.")
++        system+="\nBefore returning, trace the two actual wall planes, floor Y, overlapping wall span and width of every link. A roof intended to cover a room belongs at or above the room-top anchor, not at floor level. Check visible shape, openings and supports."
+     user={**draft["user"],"creative_request":prompt,"effectiveBoundsLimit":bounds,"previousDesign":None}
+     if ctx is not None:
+         user.update(mode="revision",previousDesign=ctx["sourceJson"],

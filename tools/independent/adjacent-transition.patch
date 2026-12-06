@@ -1,0 +1,147 @@
+--- a/connection-graph.mjs
++++ b/connection-graph.mjs
+@@ -47,6 +47,34 @@
+  return out;
+ }
+ 
++function adjacentPair(rooms,owner,other,spec){
++ if(owner.room===undefined||other.room===undefined)return null;
++ const [o,s]=rooms[owner.room],[p,d]=rooms[other.room];
++ const possible=[];
++ for(const side of faces){
++  const axis=side.endsWith('x')?0:2,cross=2-axis,sign=side[0]==='+'?1:-1;
++  const a=o[axis]+(sign===1?s[axis]-1:0),b=p[axis]+(sign===-1?d[axis]-1:0);
++  const first=Math.max(o[cross]+1,p[cross]+1),last=Math.min(o[cross]+s[cross]-2,p[cross]+d[cross]-2);
++  if(b-a===sign&&first<=last)possible.push({side,axis,cross,sign,first,last});
++ }
++ if(!possible.length)return null;
++ assert.ok(Array.isArray(spec)&&(spec.length===2||spec.length===3),'GRAPH_PORTAL');
++ const explicit=spec.length===3?spec[0]:null;
++ const pick=explicit?possible.filter(v=>v.side===explicit):possible;
++ assert.equal(pick.length,1,'GRAPH_ADJACENT_FACE');
++ assert.ok(Math.abs(o[1]-p[1])<=1&&s[1]>=5&&d[1]>=5,'GRAPH_ADJACENT_GRADE_OR_HEADROOM');
++ const {side,cross,first,last}=pick[0],opposite=(side[0]==='+'?'-':'+')+side[1];
++ const [pct,w]=spec.slice(-2);
++ assert.ok(Number.isSafeInteger(pct)&&pct>=0&&pct<=100&&Number.isSafeInteger(w)&&w>=1&&w<=6&&last-first+1>=w,'PORTAL_INTENT');
++ const at=first+Math.round((last-first+1-w)*pct/100);
++ return [[owner.room,side,o,s],[other.room,opposite,p,d]].map(([room,face,origin,size])=>{
++  const off=at-origin[cross],span=size[cross]-w-2;
++  const fraction=span===0?0:Math.round(100*(off-1)/span);
++  const aperture=[room,face,fraction,w];
++  assert.equal(resolveDoors(rooms,[aperture])[0][2],off,'GRAPH_PORTAL_PRECISION');
++  return aperture;
++ });
++}
+ export function resolveConnectionGraph(rooms,graph,bounds){
+  assert.ok(fields(graph,'envelope,from,links,material,spaces,to,width'),'GRAPH_FIELDS');
+  const {from,to,spaces,links,width,envelope,material}=graph;
+@@ -63,7 +91,7 @@
+   nodes.set(s.id,s);
+  }
+  assert.ok(from!==to&&nodes.get(from)?.at&&nodes.get(to)?.at,'GRAPH_TERMINI');
+- const adj=new Map(spaces.map(s=>[s.id,[]])), pairs=new Set(), apertures=[], clearances=new Set();
++ const adj=new Map(spaces.map(s=>[s.id,[]])), pairs=new Set(), apertures=[], clearances=new Set(), paired=new Map();
+  for(const e of links){
+   assert.ok((fields(e,'from,portal,to')||fields(e,'from,to'))&&e.from!==e.to&&nodes.has(e.from)&&nodes.has(e.to),'GRAPH_LINK');
+   const key=[e.from,e.to].sort().join(':');
+@@ -77,15 +105,24 @@
+   }
+   assert.ok(owner.room!==undefined&&('portal' in e),'GRAPH_PORTAL');
+   const i=apertures.length;
+-  adj.get(e.from).push({i,next:e.to,direction:owner===a?'exit':'enter'});
+-  adj.get(e.to).push({i,next:e.from,direction:owner===b?'exit':'enter'});
+-  apertures.push(opening(rooms,owner,other,e.portal));
+-  const [,side,offset,w]=resolveDoors(rooms,[apertures.at(-1)])[0];
+-  const [o,size]=rooms[owner.room], axis=side.endsWith('x')?0:2, cross=2-axis;
+-  const sign=side.startsWith('+')?1:-1, plane=o[axis]+(sign===1?size[axis]-1:0);
+-  for(let n=offset;n<offset+w;n++){
+-   const p=[axis,plane,o[1],o[cross]+n].join(':');
+-   assert.ok(!clearances.has(p),'GRAPH_DUPLICATE_APERTURE'); clearances.add(p);
++  const pair=adjacentPair(rooms,owner,other,e.portal);
++  if(pair){
++   apertures.push(...pair);
++   paired.set(i,i+1);paired.set(i+1,i);
++   adj.get(e.from).push({pair:[i,i+1],next:e.to});
++   adj.get(e.to).push({pair:[i+1,i],next:e.from});
++  }else{
++   adj.get(e.from).push({i,next:e.to,direction:owner===a?'exit':'enter'});
++   adj.get(e.to).push({i,next:e.from,direction:owner===b?'exit':'enter'});
++   apertures.push(opening(rooms,owner,other,e.portal));
++  }
++  for(const [room,side,offset,w] of resolveDoors(rooms,apertures.slice(i))){
++   const [o,size]=rooms[room], axis=side.endsWith('x')?0:2,cross=2-axis;
++   const sign=side.startsWith('+')?1:-1,plane=o[axis]+(sign===1?size[axis]-1:0);
++   for(let n=offset;n<offset+w;n++){
++    const p=[axis,plane,o[1],o[cross]+n].join(':');
++    assert.ok(!clearances.has(p),'GRAPH_DUPLICATE_APERTURE');clearances.add(p);
++   }
+   }
+  }
+  let path;const visited=new Set([from]);
+@@ -101,16 +138,16 @@
+  for(const edge of path){
+   const n=nodes.get(edge.next);
+   if(edge.terrain){steps.push(['point',n.at,0]);continue;}
+-  steps.push(['portal',edge.i,edge.direction]);
++  if(edge.pair){steps.push(['portal',edge.pair[0],'exit'],['portal',edge.pair[1],'enter']);}else steps.push(['portal',edge.i,edge.direction]);
+   if(n.at)steps.push(['point',n.at,0]);
+   // A room is traversed between its declared portal landings. No duplicate
+   // waypoint or center is imposed on rooms as part of their declaration.
+  }
+  const mixed=rooms.length>0&&path.some((edge,i)=>i<path.length-1&&nodes.get(edge.next).at);
+- const routeDoors=new Set(path.filter(e=>!e.terrain).map(e=>e.i));
++ const routeDoors=new Set(path.filter(e=>!e.terrain).flatMap(e=>e.pair??[e.i]));
+  const physicalDoors=resolveDoors(rooms,apertures).filter((_door,i)=>routeDoors.has(i));
+  const result=resolveItinerary(rooms,apertures,{width,envelope,material,steps},bounds,
+-  mixed?candidate=>keepAuthoredShell(rooms,physicalDoors,candidate):undefined);
++  (mixed||paired.size)?candidate=>keepAuthoredShell(rooms,physicalDoors,candidate):undefined,paired);
+  return {...result,spaceOrder:[from,...path.map(e=>e.next)]};
+ }
+ 
+--- a/semantic-exit.mjs
++++ b/semantic-exit.mjs
+@@ -5,10 +5,10 @@
+ const k=p=>p.slice(0,3).join(',');
+ const vec=p=>Array.isArray(p)&&p.length===3&&p.every(Number.isSafeInteger);
+ 
+-export function resolveItinerary(rooms,portals,input,bounds,admitReservation){
++export function resolveItinerary(rooms,portals,input,bounds,admitReservation,paired=new Map()){
+  assert.ok(input&&Object.keys(input).sort().join(',')==='envelope,material,steps,width','ITINERARY_FIELDS');
+  const {width,steps,envelope,material}=input;
+- assert.ok([1,3].includes(width)&&Array.isArray(steps)&&steps.length>=3&&steps.length<=10,'ITINERARY_STEPS');
++ assert.ok([1,3].includes(width)&&Array.isArray(steps)&&steps.length>=3&&steps.length<=14,'ITINERARY_STEPS');
+  assert.ok(Array.isArray(envelope)&&envelope.length===2&&envelope.every(vec)&&envelope[0].every((v,i)=>v<=envelope[1][i]),'ITINERARY_ENVELOPE');
+  const doors=resolveDoors(rooms,portals);
+  const axes=[bounds.width,bounds.height,bounds.depth];
+@@ -18,7 +18,7 @@
+    if(stations.length&&k(stations.at(-1))===k(p)){flex[flex.length-1]=Math.min(band,flex.at(-1));return;}
+    stations.push(p);flex.push(band);
+  };
+- for(const step of steps){
++ for(const [stepIndex,step] of steps.entries()){
+   assert.ok(Array.isArray(step),'ITINERARY_STEP');
+   if(step[0]==='point'){
+    const [,p,band]=step;
+@@ -37,7 +37,21 @@
+   p[across]+=distance+Math.floor((doorWidth-1)/2);
+   const inside=[...p],outside=[...p];
+   inside[axis]-=normal;outside[axis]+=normal;
+-  if(direction==='enter') [outside,p,inside].forEach(v=>push(v,0));
++  if(paired.has(index)){
++   const other=paired.get(index),[otherRoom,otherSide,otherOffset,otherWidth]=doors[other];
++   const [q,t]=rooms[otherRoom],otherAxis=otherSide.endsWith('x')?0:2;
++   const otherWall=q[otherAxis]+(otherSide[0]==='+'?t[otherAxis]-1:0);
++   assert.ok(otherAxis===axis&&otherSide[0]!==side[0]&&outside[axis]===otherWall&&
++      p[across]===q[across]+otherOffset+Math.floor((otherWidth-1)/2)&&otherWidth===doorWidth&&Math.abs(q[1]-p[1])<=1,'ITINERARY_PAIRED_GEOMETRY');
++   outside[1]=q[1];
++   if(direction==='exit'){
++    assert.deepEqual(steps[stepIndex+1],['portal',other,'enter'],'ITINERARY_PAIR_ORDER');
++    [inside,p].forEach(v=>push(v,0));
++   }else{
++    assert.deepEqual(steps[stepIndex-1],['portal',other,'exit'],'ITINERARY_PAIR_ORDER');
++    [p,inside].forEach(v=>push(v,0));
++   }
++  }else if(direction==='enter') [outside,p,inside].forEach(v=>push(v,0));
+   else [inside,p,outside].forEach(v=>push(v,0));
+   required.push({index,direction,inside,threshold:p,outside});
+  }
