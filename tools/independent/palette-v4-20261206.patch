@@ -1,0 +1,631 @@
+--- a/candidate/compact-decode.mjs
++++ b/candidate/compact-decode.mjs
+@@ -1,3 +1,4 @@
++import {MATERIALS} from './materials.mjs';
+ // Model authors shape and material; MAB assigns identifiers and expands profiles.
+ import assert from 'node:assert/strict';
+ import {MAX_DERIVED_SURFACE_PARTS} from './cross-surface.mjs';
+@@ -15,7 +16,7 @@
+   profile:['axis','anchor','stations'],'joined-profile':['axis','anchor','stations'],
+   'site-profile':['axis','stations'],
+ };
+-const materials=['stone','concrete','metal','glass','wood','glow','accent'];
++const materials=MATERIALS;
+ export function expandCompactDesign(doc,brief,{mechanicalExpansion=0,derivedSurfaceParts=0,massingParts=0}={}){
+   assert.ok(Number.isInteger(mechanicalExpansion)&&mechanicalExpansion>=0&&mechanicalExpansion<=78,'MECHANICAL_SHAPES');
+   assert.ok(Number.isInteger(derivedSurfaceParts)&&derivedSurfaceParts>=0&&derivedSurfaceParts<=MAX_DERIVED_SURFACE_PARTS,'SURFACE_SHAPES');
+--- a/candidate/cross-surface.mjs
++++ b/candidate/cross-surface.mjs
+@@ -1,6 +1,7 @@
++import {MATERIALS} from './materials.mjs';
+ import assert from 'node:assert/strict';
+ export const MAX_DERIVED_SURFACE_PARTS=120;
+-const mats=['stone','concrete','metal','glass','wood','glow','accent'];
++const mats=MATERIALS;
+ export function lowerCrossSurface(bounds,rooms,spec){
+  assert.ok(Array.isArray(spec)&&[7,8].includes(spec.length),'CROSS_SURFACE_ARGUMENTS');
+  const [axis,anchor,length,thickness,mat,points,closure,details]=spec;
+--- a/candidate/explicit-spaces.mjs
++++ b/candidate/explicit-spaces.mjs
+@@ -1,6 +1,7 @@
++import {MATERIALS} from './materials.mjs';
+ // Optional intent-to-geometry operations. Ordinary B143 elements remain unchanged.
+ const as=(v,msg)=>{if(!v)throw Error('SPACES_'+msg)};
+-const list=['stone','concrete','metal','glass','wood','glow','accent'];
++const list=MATERIALS;
+ const trip=(v,min)=>Array.isArray(v)&&v.length===3&&v.every(n=>Number.isInteger(n)&&n>=min&&n<=128);
+ const named=(o,keys)=>Object.keys(o).length===keys.length&&keys.every(k=>Object.hasOwn(o,k));
+ export function expandExplicitSpaces(d){
+--- a/candidate/landform.mjs
++++ b/candidate/landform.mjs
+@@ -1,6 +1,7 @@
++import {MATERIALS} from './materials.mjs';
+ import assert from 'node:assert/strict';
+ const range=(v,l,h)=>Number.isSafeInteger(v)&&v>=l&&v<=h;
+-const material=new Set(['stone','concrete','metal','glass','wood','glow','accent']);
++const material=new Set(MATERIALS);
+ // A landform is a solid between a datum and its surface. A cap follows the
+ // same authored contour instead of asking the designer to repeat coordinates.
+ // [axis, datum, bodyMaterial, [[along,start,width,topExclusive],...], [capMaterial,depth]?]
+--- a/candidate/massing.mjs
++++ b/candidate/massing.mjs
+@@ -1,5 +1,6 @@
++import {MATERIALS} from './materials.mjs';
+ import assert from 'node:assert/strict';
+-const mats=new Set(['stone','wood','concrete','metal','glass','glow','accent']);
++const mats=new Set(MATERIALS);
+ const vec=(p,n)=>Array.isArray(p)&&p.length===n&&p.every(Number.isSafeInteger);
+ const key=p=>p.join(',');
+ const cross=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+--- a/candidate/protected-rooms.mjs
++++ b/candidate/protected-rooms.mjs
+@@ -1,8 +1,9 @@
++import {MATERIALS} from './materials.mjs';
+ import assert from 'node:assert/strict';
+ import {reserveRoute,composeReservedRoute} from './reserved-route.mjs';
+ const key=p=>p.slice(0,3).join(',');
+ const xyz=p=>Array.isArray(p)&&p.length===3&&p.every(Number.isSafeInteger);
+-const materials=new Set(['stone','wood','concrete','metal','glass','glow','accent']);
++const materials=new Set(MATERIALS);
+ const addbox=(id,origin,size,mode,material)=>({id,shape:'box',mode,origin,size,...(mode==='add'?{material}:{})});
+ const occupied=e=>{
+  const out=[];
+@@ -27,11 +28,22 @@
+  const structural=new Map(arranged.scene.primitives.map(r=>[key(r),JSON.stringify(r.slice(3))]));
+  const routeSupport=new Set([...reserved.columns.values()].map(key));
+  const detailCells=new Set();
++ let movedDetails=0;
+  const furniture=details.map(([room,offset,size,material],i)=>{
+   assert.ok(Number.isInteger(room)&&room>=0&&room<clear.length&&xyz(offset)&&xyz(size)&&materials.has(material),'DETAIL_FORM');
+   const a=clear[room];
+   assert.ok(offset.every((n,j)=>n>=0&&size[j]>0&&n+size[j]<=a.size[j]),'DETAIL_OUTSIDE_ROOM');
+-  const e=addbox('furnishing_'+i,offset.map((n,j)=>n+a.origin[j]),size,'add',material);
++  const make=off=>addbox('furnishing_'+i,off.map((n,j)=>n+a.origin[j]),size,'add',material);
++  const legal=e=>occupied(e).every(p=>{const k=key(p);return !reserved.air.has(k)&&!doorAir.has(k)&&!routeSupport.has(k)&&!structural.has(k)&&!detailCells.has(k);})&&
++    occupied(e).filter(p=>p[1]===e.origin[1]).every(([x,y,z])=>structural.has(key([x,y-1,z]))||detailCells.has(key([x,y-1,z])));
++  let e=make(offset);
++  if(options.adaptiveDetails&&!legal(e)){
++   const candidates=[];
++   for(let x=0;x<=a.size[0]-size[0];x++)for(let z=0;z<=a.size[2]-size[2];z++)candidates.push([x,offset[1],z]);
++   candidates.sort((u,v)=>Math.abs(u[0]-offset[0])+Math.abs(u[2]-offset[2])-Math.abs(v[0]-offset[0])-Math.abs(v[2]-offset[2])||u[0]-v[0]||u[2]-v[2]);
++   e=candidates.map(make).find(legal);
++   assert.ok(e,'DETAIL_NO_LEGAL_POSITION');movedDetails++;
++  }
+   for(const p of occupied(e)){
+    const k=key(p);
+    assert.ok(!reserved.air.has(k)&&!doorAir.has(k)&&!routeSupport.has(k)&&!structural.has(k)&&!detailCells.has(k),'DETAIL_BLOCKS_OR_OVERWRITES');
+@@ -52,7 +64,7 @@
+   if(!reserved.owns(k.split(',').map(Number)))assert.equal(next.get(k),v,'OUTSIDE_REMOVED');
+  assert.equal(next.size,structural.size+detailCells.size,'DETAIL_MATERIALIZATION');
+  assert.ok([...structural].every(([k,v])=>next.get(k)===v),'DETAIL_REPAINT');
+- return {source,scene,route:arranged.route,detailCells:detailCells.size};
++ return {source,scene,route:arranged.route,detailCells:detailCells.size,...(options.adaptiveDetails?{movedDetails}:{})};
+ }
+ export function denyAmbiguousForms(form){
+  const shapeKey=v=>JSON.stringify(v);
+--- a/candidate/reserved-route.mjs
++++ b/candidate/reserved-route.mjs
+@@ -1,7 +1,8 @@
++import {MATERIALS} from './materials.mjs';
+ import {fitLandings} from './portal-landing.mjs';
+ import assert from 'node:assert/strict';
+ const key=p=>p.join(',');
+-const mats=new Set(['stone','wood','concrete','metal','glass','glow','accent']);
++const mats=new Set(MATERIALS);
+ const vec=p=>Array.isArray(p)&&p.length===3&&p.every(Number.isSafeInteger);
+ function boundsCheck(p,b){return p.every((v,i)=>v>=0&&v<[b.width,b.height,b.depth][i]);}
+ function rooted(solid){
+--- a/candidate/section-sweeps.mjs
++++ b/candidate/section-sweeps.mjs
+@@ -1,3 +1,4 @@
++import {MATERIALS} from './materials.mjs';
+ // Optional authoring-layer primitive; expands into ordinary B143 boxes.
+ // Coordinate convention: section rect = [minA,minB,maxAExclusive,maxBExclusive].
+ // A and B are the global axes other than "axis", in X,Y,Z order.
+@@ -23,7 +24,7 @@
+     required(validKeys(e,['id','shape','axis','sections','mode','material'])&&e.id.length<=35,'FIELDS');
+     const axis=names.indexOf(e.axis), cross=[0,1,2].filter(i=>i!==axis);
+     required(axis>=0&&['add','cut'].includes(e.mode)&&
+-      (e.mode==='add'?['stone','concrete','metal','glass','wood','glow','accent'].includes(e.material):!Object.hasOwn(e,'material')),'AXIS_OR_MODE');
++      (e.mode==='add'?MATERIALS.includes(e.material):!Object.hasOwn(e,'material')),'AXIS_OR_MODE');
+     const series=e.sections;
+     required(Array.isArray(series)&&integer(series.length,2,8),'SECTIONS');
+     series.forEach((s,i)=>{
+--- a/candidate/wall-insert.mjs
++++ b/candidate/wall-insert.mjs
+@@ -1,8 +1,9 @@
++import {MATERIALS} from './materials.mjs';
+ import assert from 'node:assert/strict';
+ 
+ 
+ const originId=(x,y,z)=>[x,y,z].join(',');
+-const materials=new Set(['stone','wood','concrete','metal','glass','glow','accent']);
++const materials=new Set(MATERIALS);
+ const faces=new Set(['-x','+x','-z','+z']);
+ const inRange=(n,lo,hi)=>Number.isInteger(n)&&n>=lo&&n<=hi;
+ 
+--- a/candidate/review.mjs
++++ b/candidate/review.mjs
+@@ -17,8 +17,8 @@
+ import {MAX_DERIVED_SURFACE_PARTS,lowerCrossSurface} from './cross-surface.mjs';
+ import {lowerMassing} from './massing.mjs';
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+-const fixed=process.env.Q4_FIXED_B143;
+-assert.equal(sha(fs.readFileSync(fixed)),'477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d');
++const fixed=process.env.Q4_PALETTE_ENGINE||process.env.Q4_FIXED_B143;
++assert.equal(sha(fs.readFileSync(fixed)) ,process.env.Q4_PALETTE_ENGINE?'651a12c72d2ece9fec3cfe026edd85544b9c71df9c158146bfee99615f4cdb85':'477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d');
+ const {compileDesign}=await import(pathToFileURL(fixed).href);
+ export function check(bytes,responseSha,brief,{allowHistoricalStairs=false}={}){
+  assert.ok(bytes.length<4194304&&sha(bytes)===responseSha,'RESPONSE_SHA');
+@@ -26,11 +26,12 @@
+  const doc=JSON.parse(r.choices[0].message.content);
+  assert.ok(doc?.design?.bounds&&Array.isArray(doc?.design?.ops),'DESIGN_FIELDS');
+  assert.ok(allowHistoricalStairs||!doc.design.ops.some(e=>e[0]==='staircase'),'RAW_STAIR_FORBIDDEN');
+- const {details,network,landforms=[],banked=[],facade=[],trim=[],surfaces=[],lightwells=[],masses=[],foundation,...creative}=doc;
++ const {details,network,landforms=[],banked=[],facade=[],trim=[],surfaces=[],lightwells=[],masses=[],foundation,detailsPlacement,...creative}=doc;
+  assert.ok(!("route" in creative)&&!("doors" in creative.design),"GRAPH_ONLY_RELATION_AUTHORITY");
+  denyAmbiguousForms(creative.design.form);
+  const itinerary=resolveConnectionGraph(creative.design.rooms,lowerOrderedNetwork(network,creative.design.rooms,creative.design.bounds),creative.design.bounds,{enforceShell:Array.isArray(network.sequence)});
+  const a=creative.design;
++ assert.ok(detailsPlacement===undefined||detailsPlacement==="adaptive","DETAIL_POLICY");
+  assert.ok(foundation===undefined||foundation==="bounded","FOUNDATION_POLICY");
+  assert.ok(Array.isArray(masses)&&masses.length<=3,"MASS_LIST");
+  const massOps=masses.flatMap(m=>lowerMassing(a.bounds,a.rooms,m));
+@@ -52,18 +53,18 @@
+  const {source:shape,rooms}=expandCompactDesign({...creative,design:{...a,doors:itinerary.doors,ops:[...grade,...massOps,...a.ops,...apertures,...trim,...panelOps]},route:[]},brief,{mechanicalExpansion:grade.length+apertures.length,derivedSurfaceParts:panelOps.length,massingParts:massOps.length});
+  const intake=stageLightwells(compileDesign,shape,rooms,lightwells);
+  let compiled;
+- if(rooms.length)compiled=composeProtectedRooms(compileDesign,intake.source,rooms,itinerary.route,details,{foundation:foundation==="bounded"});
++ if(rooms.length)compiled=composeProtectedRooms(compileDesign,intake.source,rooms,itinerary.route,details,{foundation:foundation==="bounded",adaptiveDetails:detailsPlacement==="adaptive"});
+  else{
+   assert.ok(Array.isArray(details)&&!details.length,'TERRAIN_NO_ROOM_DETAILS');
+   compiled={...composeReservedRoute(compileDesign,shape,itinerary.reservation,{foundation:foundation==="bounded"}),detailCells:0};
+  }
+- const {source,scene,route,detailCells}=compiled;
++ const {source,scene,route,detailCells,movedDetails}=compiled;
+  const daylightColumns=proveLightwells(scene,intake.proof,source.bounds);
+  const verifiedCrossings=proveCompiledCrossings(scene,itinerary);
+  const verifiedBranches=proveOrderedBranches(network,creative.design.rooms,itinerary,scene);
+  assert.equal(scene.worldContacts,0);
+  assert.deepEqual(scene.BuildPlan.operations,[]);
+- return {source,report:{route,verifiedCrossings,...(Array.isArray(network.sequence)?{verifiedBranches}:{}),...(allocated?{facadeAllocation:allocated.report}:{}),...(masses.length?{massingParts:massOps.length}:{}),daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
++ return {source,report:{route,verifiedCrossings,...(Array.isArray(network.sequence)?{verifiedBranches}:{}),...(allocated?{facadeAllocation:allocated.report}:{}),...(masses.length?{massingParts:massOps.length}:{}),daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,...(movedDetails===undefined?{}:{movedDetails}),rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
+ }
+ if(process.argv[2]==='review'){
+  const f=n=>new URL(n,import.meta.url);
+--- /dev/null
++++ b/candidate/materials.mjs
+@@ -0,0 +1 @@
++export const MATERIALS=Object.freeze(["stone","concrete","metal","glass","wood","glow","accent","cobblestone","stone_bricks","mossy_stone_bricks","smooth_stone","granite","diorite","andesite","deepslate","deepslate_bricks","sandstone","red_sandstone","bricks","quartz","spruce","birch","jungle","acacia","dark_oak","oak_log","spruce_log","black_concrete","gray_concrete","light_gray_concrete","red_concrete","blue_concrete","green_concrete","yellow_concrete","terracotta","dirt","grass","sand","gravel","oak_leaves","snow","sea_lantern"]);
+--- /dev/null
++++ b/materials.json
+@@ -0,0 +1,254 @@
++[
++  {
++    "id": "stone",
++    "block": "minecraft:stone",
++    "color": "#9ba4a7",
++    "educationStatus": "legacy_mapping"
++  },
++  {
++    "id": "concrete",
++    "block": "minecraft:white_concrete",
++    "color": "#e1d8ce",
++    "educationStatus": "legacy_mapping"
++  },
++  {
++    "id": "metal",
++    "block": "minecraft:iron_block",
++    "color": "#718391",
++    "educationStatus": "legacy_mapping"
++  },
++  {
++    "id": "glass",
++    "block": "minecraft:glass",
++    "color": "#6dcce2",
++    "educationStatus": "legacy_mapping"
++  },
++  {
++    "id": "wood",
++    "block": "minecraft:oak_planks",
++    "color": "#b78b5b",
++    "educationStatus": "legacy_mapping"
++  },
++  {
++    "id": "glow",
++    "block": "minecraft:glowstone",
++    "color": "#ffe18b",
++    "educationStatus": "legacy_mapping"
++  },
++  {
++    "id": "accent",
++    "block": "minecraft:orange_concrete",
++    "color": "#e88777",
++    "educationStatus": "legacy_mapping"
++  },
++  {
++    "id": "cobblestone",
++    "block": "minecraft:cobblestone",
++    "color": "#777b7d",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "stone_bricks",
++    "block": "minecraft:stone_bricks",
++    "color": "#93918c",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "mossy_stone_bricks",
++    "block": "minecraft:mossy_stone_bricks",
++    "color": "#74816a",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "smooth_stone",
++    "block": "minecraft:smooth_stone",
++    "color": "#b1b0ac",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "granite",
++    "block": "minecraft:granite",
++    "color": "#ad796a",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "diorite",
++    "block": "minecraft:diorite",
++    "color": "#d0cec5",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "andesite",
++    "block": "minecraft:andesite",
++    "color": "#818286",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "deepslate",
++    "block": "minecraft:deepslate",
++    "color": "#53535a",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "deepslate_bricks",
++    "block": "minecraft:deepslate_bricks",
++    "color": "#414149",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "sandstone",
++    "block": "minecraft:sandstone",
++    "color": "#d5c18a",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "red_sandstone",
++    "block": "minecraft:red_sandstone",
++    "color": "#b96937",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "bricks",
++    "block": "minecraft:brick_block",
++    "color": "#a7513d",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "quartz",
++    "block": "minecraft:quartz_block",
++    "color": "#ece7df",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "spruce",
++    "block": "minecraft:spruce_planks",
++    "color": "#765333",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "birch",
++    "block": "minecraft:birch_planks",
++    "color": "#d6c48c",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "jungle",
++    "block": "minecraft:jungle_planks",
++    "color": "#ac8153",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "acacia",
++    "block": "minecraft:acacia_planks",
++    "color": "#b86d45",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "dark_oak",
++    "block": "minecraft:dark_oak_planks",
++    "color": "#4a3525",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "oak_log",
++    "block": "minecraft:oak_log",
++    "color": "#756044",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "spruce_log",
++    "block": "minecraft:spruce_log",
++    "color": "#5b4935",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "black_concrete",
++    "block": "minecraft:black_concrete",
++    "color": "#26282b",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "gray_concrete",
++    "block": "minecraft:gray_concrete",
++    "color": "#565a60",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "light_gray_concrete",
++    "block": "minecraft:light_gray_concrete",
++    "color": "#9a9a96",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "red_concrete",
++    "block": "minecraft:red_concrete",
++    "color": "#a72e30",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "blue_concrete",
++    "block": "minecraft:blue_concrete",
++    "color": "#3556a0",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "green_concrete",
++    "block": "minecraft:green_concrete",
++    "color": "#526c32",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "yellow_concrete",
++    "block": "minecraft:yellow_concrete",
++    "color": "#edc742",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "terracotta",
++    "block": "minecraft:hardened_clay",
++    "color": "#a47760",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "dirt",
++    "block": "minecraft:dirt",
++    "color": "#79573b",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "grass",
++    "block": "minecraft:grass_block",
++    "color": "#72934a",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "sand",
++    "block": "minecraft:sand",
++    "color": "#ded09a",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "gravel",
++    "block": "minecraft:gravel",
++    "color": "#8c898a",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "oak_leaves",
++    "block": "minecraft:oak_leaves",
++    "color": "#517c38",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "snow",
++    "block": "minecraft:snow",
++    "color": "#f5f8fa",
++    "educationStatus": "candidate_unverified"
++  },
++  {
++    "id": "sea_lantern",
++    "block": "minecraft:sea_lantern",
++    "color": "#bce6d7",
++    "educationStatus": "candidate_unverified"
++  }
++]--- /dev/null
++++ b/palette.test.mjs
+@@ -0,0 +1,61 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {pathToFileURL} from 'node:url';
++import {check} from './candidate/review.mjs';
++import {assessGeometry} from './candidate/route-review.mjs';
++import {MATERIALS} from './candidate/materials.mjs';
++const fixed=await import(pathToFileURL(process.env.Q4_FIXED_B143));
++const engine=await import('./palette-engine.mjs');
++const catalog=JSON.parse(fs.readFileSync(new URL('materials.json',import.meta.url)));
++const sha=b=>createHash('sha256').update(b).digest('hex');
++const raw=fs.readFileSync(new URL('../chat_portal_approach_20261206/library-genuine-candidate/qwen4-original-response.json',import.meta.url));
++assert.equal(sha(raw),'3c16592d4ac914e38e01dc801348b6f847cace4e755233ca83e3532ea4db5d75');
++const wire=d=>Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++function save(n,v){const f=new URL(n,import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(v,null,2),{flag:'wx'});}
++test('42 distinct IDs and original seven indexes stay intact',()=>{
++ assert.equal(MATERIALS.length,42);assert.equal(new Set(MATERIALS).size,42);
++ assert.deepEqual(MATERIALS,engine.MATERIALS);
++ assert.deepEqual(MATERIALS.slice(0,7),fixed.MATERIALS);
++ assert.deepEqual(catalog.map(x=>x.id),MATERIALS);
++ assert.ok(catalog.every(x=>/^#[a-f0-9]{6}$/.test(x.color)&&/^minecraft:[a-z0-9_]+$/.test(x.block)));
++});
++test('all palette IDs materialize, verify, and survive JSON roundtrip',()=>{
++ const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'palette-v4',title:'Material swatch',brief:'Hand-authored material swatch',designOnly:true,bounds:{width:21,height:8,depth:8},elements:MATERIALS.map((material,i)=>({id:'swatch_'+i,shape:'box',mode:'add',material,origin:[(i%7)*3,0,Math.floor(i/7)],size:[2,1,1]}))};
++ const s=engine.compileDesign(design);
++ assert.ok(engine.verifyCompiled(design,s));assert.equal(s.primitives.length,84);
++ assert.equal(new Set(s.primitives.map(p=>p[3])).size,42);
++ assert.deepEqual(s.layerNames,MATERIALS.map(m=>'B143_'+m.toUpperCase()));
++ const legacy={...design,elements:design.elements.slice(0,7)};
++ const a=fixed.compileDesign(legacy),b=engine.compileDesign(legacy);
++ assert.deepEqual(a.primitives,b.primitives);
++ assert.ok(engine.verifyCompiled(JSON.parse(JSON.stringify(design)),s));
++ assert.equal(s.worldContacts,0);
++ save('palette-swatch-source.json',design);save('palette-swatch-scene.json',s);
++ console.log('PALETTE_SWATCH',JSON.stringify({blocks:s.primitives.length,layers:s.layerNames.length,legacyGeometryEqual:a.geometrySha256===b.geometrySha256,legacyPrimitivesEqual:true}));
++});
++test('expanded palette flows through the actual draft converter',()=>{
++ const d=JSON.parse(JSON.parse(raw).choices[0].message.content);
++ d.network.facadePlacement='adaptive';d.foundation='bounded';d.detailsPlacement='adaptive';
++ d.design.rooms[0][2]='spruce';d.design.rooms[0][3]='stone_bricks';d.design.rooms[1][2]='birch';d.design.rooms[1][3]='sandstone';
++ d.design.rooms[0][4]='quartz';d.details[0][3]='dark_oak';d.landforms[0][2]='dirt';
++ d.landforms[0][4]=['grass',1];d.design.form[0][2]='gray_concrete';
++ d.design.form[1][2]='spruce';d.design.ops[0][2]='deepslate';
++ const b=wire(d),out=check(b,sha(b),'Diagnostic copy with adaptive placement and materials');
++ assert.ok(engine.verifyCompiled(out.source,engine.compileDesign(out.source)));
++ assert.ok(out.report.movedDetails>0);
++ assert.equal(out.report.verifiedCrossings,4);
++ assert.equal(out.report.facadeAllocation.distinct,6);
++ assert.equal(out.report.detailCells,d.details.reduce((n,a)=>n+a[2].reduce((x,y)=>x*y,1),0));
++ const scene=engine.compileDesign(out.source);
++ const g=assessGeometry(scene.primitives,[[14,3,4],[14,4,12],[14,6,26]],out.source.bounds);
++ console.log('LIBRARY_DIAGNOSTIC',JSON.stringify({...out.report,...g,materials:[...new Set(scene.primitives.map(p=>MATERIALS[p[3]]))]}));
++ save('library-adaptive-diagnostic-source.json',out.source);save('library-adaptive-diagnostic-scene.json',scene);
++ assert.equal(g.route,'connected-markers');
++});
++test('invalid material stays rejected and original strict response stays unchanged',()=>{
++ assert.throws(()=>check(raw,sha(raw),'Original strict library'),/WALL_INSERT_OVERLAP/);
++ const design={schema:'minecraftaibuilder-b143-building-dsl-v1',id:'bad',title:'Bad',brief:'Bad material',designOnly:true,bounds:{width:8,height:8,depth:8},elements:[{id:'bad',shape:'box',mode:'add',material:'not_a_real_material',origin:[0,0,0],size:[1,1,1]}]};
++ assert.throws(()=>engine.compileDesign(design));
++});
+--- /dev/null
++++ b/offline_preview.py
+@@ -0,0 +1,34 @@
++from pathlib import Path
++import sys,json,hashlib
++p=Path(__file__).parent
++sys.path.insert(0,str(p.parent/'chat_portal_approach_20261206'))
++from app.gpu_viewer import render_offline_html,compact_display_data
++from app.preview import greedy_visible_mesh
++catalog=json.loads((p/'materials.json').read_text(encoding='utf8'))
++for label in ['palette-swatch','library-adaptive-diagnostic']:
++ scene=json.loads((p/(label+'-scene.json')).read_text(encoding='utf8'))
++ scene['previewPalette']=[x['color'] for x in catalog]
++ scene['previewLabel']=label+' (isolated, not approved)'
++ view=compact_display_data(scene)
++ assert len(view['palette'])==42
++ assert all(0<=v[3]<42 for v in view['voxels'])
++ quads=greedy_visible_mesh(scene['primitives'],1,1)
++ assert quads and all(0<=q[1]<42 for q in quads)
++ html=render_offline_html(scene)
++ dest=p/(label+'-preview.html')
++ if not dest.exists():dest.write_text(html,encoding='utf8')
++ else: assert dest.read_text(encoding='utf8')==html
++ # Data-only candidate commands. No runtime bridge, approval or world contact.
++ expected={(x,y,z):catalog[m]['block'] for x,y,z,m,_ in scene['primitives']}
++ commands=[f'setblock {x} {y} {z} {block}' for (x,y,z),block in sorted(expected.items())]
++ actual={}
++ for cmd in commands:
++  op,x,y,z,block=cmd.split()
++  key=(int(x),int(y),int(z))
++  assert op=='setblock' and key not in actual
++  actual[key]=block
++ assert actual==expected
++ report=dict(label=label,voxels=len(expected),previewColors=len(view['palette']),visibleQuads=len(quads),candidatePlanCells=len(actual),distinctBlocks=len(set(actual.values())),worldContacts=0,worldWrites=0,constructionApproved=False,educationRuntimeVerified=False)
++ out=p/(label+'-offline-report.json')
++ if not out.exists():out.write_text(json.dumps(report,indent=2),encoding='utf8')
++ print(json.dumps(report))
+--- /dev/null
++++ b/make_plan_only.py
+@@ -0,0 +1,18 @@
++from pathlib import Path
++import json,re,hashlib
++p=Path(__file__).parent
++old=p.parent/'chat_portal_approach_20261206'/'app/education_runtime'
++cat=json.loads((p/'materials.json').read_text(encoding='utf8'))
++decl=old/'node_modules/@minecraft/vanilla-data/lib/mojang-block.d.ts'
++txt=decl.read_text(encoding='utf8')
++assert all('"'+x['block']+'"' in txt for x in cat)
++print('BEDROCK_DATA_1.26.60',len(cat),'MATCHED', 'NOT_EDUCATION_RUNTIME_VERIFICATION')
++f=old/'build.mjs'
++assert hashlib.sha256(f.read_bytes()).hexdigest()=='89f61542ac11eac182b1277316312c16e9aa7b3c6deee749f2c7248fb56d6ab1'
++s=f.read_text(encoding='utf8').split('function report(type,body={})')[0]
++s=s[s.index('export const SCHEMA='):]
++s=re.sub(r'export const MATERIALS=Object.freeze\(\[.*?\]\);', 'export const MATERIALS=Object.freeze('+json.dumps([x['block'] for x in cat])+');',s,count=1,flags=re.S)
++s=re.sub(r'const LAYERS=Object.freeze\(\[.*?\]\);','const LAYERS=Object.freeze('+json.dumps(['B143_'+x['id'].upper() for x in cat])+');',s,count=1,flags=re.S)
++# Exclude all execution functions and network code rather than relying on a flag.
++assert 'listen(' not in s and 'runCommand' not in s and 'socket-be' not in s
++(p/'palette-plan-only.mjs').write_text('// Pure research planner; no execution or network API.\n'+s,encoding='utf8')
+--- /dev/null
++++ b/palette-plan.test.mjs
+@@ -0,0 +1,22 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {plan} from './palette-plan-only.mjs';
++const catalog=JSON.parse(fs.readFileSync(new URL('materials.json',import.meta.url)));
++for(const label of ['palette-swatch','library-adaptive-diagnostic'])test('pure planner exact cell and material coverage: '+label,()=>{
++ const scene=JSON.parse(fs.readFileSync(new URL(label+'-scene.json',import.meta.url)));
++ const origin={x:12,y:10,z:-17};
++ const payload={schema:'mab-studio-education-placement-v1',sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,layerNames:scene.layerNames,primitives:scene.primitives,voxels:scene.primitives.length,origin};
++ const result=plan(payload);
++ const expected=new Map(scene.primitives.map(([x,y,z,m])=>[[x+origin.x,y+origin.y,z+origin.z].join(','),catalog[m].block]));
++ for(const entry of result.commands){
++  const [op,...args]=entry.command.split(' '), mat=args.pop(), v=args.map(Number);
++  assert.ok(op==='fill'||op==='setblock');assert.ok(v.every(Number.isSafeInteger));
++  const lo=v.slice(0,3),hi=op==='fill'?v.slice(3):lo;let n=0;
++  for(let x=lo[0];x<=hi[0];x++)for(let y=lo[1];y<=hi[1];y++)for(let z=lo[2];z<=hi[2];z++){
++   const k=[x,y,z].join(',');assert.equal(expected.get(k),mat);expected.delete(k);n++;
++  }assert.equal(n,entry.blocks);
++ }
++ assert.equal(expected.size,0);assert.equal(result.blocks,scene.primitives.length);
++ console.log('PLAN_ONLY',JSON.stringify({label,blocks:result.blocks,commands:result.commands.length,worldWrites:0,constructionApproved:false,educationRuntimeVerified:false}));
++});
+--- /dev/null
++++ b/adaptive_details.py
+@@ -0,0 +1,26 @@
++from pathlib import Path
++p=Path(__file__).parent/'candidate'
++f=p/'protected-rooms.mjs';s=f.read_text(encoding='utf8')
++s=s.replace('const furniture=details.map','let movedDetails=0;\n const furniture=details.map')
++a="const e=addbox('furnishing_'+i,offset.map((n,j)=>n+a.origin[j]),size,'add',material);"
++b="""const make=off=>addbox('furnishing_'+i,off.map((n,j)=>n+a.origin[j]),size,'add',material);
++  const legal=e=>occupied(e).every(p=>{const k=key(p);return !reserved.air.has(k)&&!doorAir.has(k)&&!routeSupport.has(k)&&!structural.has(k)&&!detailCells.has(k);})&&
++    occupied(e).filter(p=>p[1]===e.origin[1]).every(([x,y,z])=>structural.has(key([x,y-1,z]))||detailCells.has(key([x,y-1,z])));
++  let e=make(offset);
++  if(options.adaptiveDetails&&!legal(e)){
++   const candidates=[];
++   for(let x=0;x<=a.size[0]-size[0];x++)for(let z=0;z<=a.size[2]-size[2];z++)candidates.push([x,offset[1],z]);
++   candidates.sort((u,v)=>Math.abs(u[0]-offset[0])+Math.abs(u[2]-offset[2])-Math.abs(v[0]-offset[0])-Math.abs(v[2]-offset[2])||u[0]-v[0]||u[2]-v[2]);
++   e=candidates.map(make).find(legal);
++   assert.ok(e,'DETAIL_NO_LEGAL_POSITION');movedDetails++;
++  }"""
++assert s.count(a)==1;s=s.replace(a,b)
++s=s.replace('route:arranged.route,detailCells:detailCells.size','route:arranged.route,detailCells:detailCells.size,...(options.adaptiveDetails?{movedDetails}:{})')
++f.write_text(s,encoding='utf8')
++f=p/'review.mjs';s=f.read_text(encoding='utf8')
++s=s.replace('masses=[],foundation,...creative','masses=[],foundation,detailsPlacement,...creative')
++s=s.replace('const a=creative.design;','const a=creative.design;\n assert.ok(detailsPlacement===undefined||detailsPlacement==="adaptive","DETAIL_POLICY");')
++s=s.replace('foundation:foundation==="bounded"});','foundation:foundation==="bounded",adaptiveDetails:detailsPlacement==="adaptive"});',1)
++s=s.replace('const {source,scene,route,detailCells}=compiled;','const {source,scene,route,detailCells,movedDetails}=compiled;')
++s=s.replace('spaceOrder:itinerary.spaceOrder,detailCells,','spaceOrder:itinerary.spaceOrder,detailCells,...(movedDetails===undefined?{}:{movedDetails}),')
++f.write_text(s,encoding='utf8')
