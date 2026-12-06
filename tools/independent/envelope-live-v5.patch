@@ -1,0 +1,164 @@
+--- /dev/null
++++ b/envelope-live.prompt.json
+@@ -0,0 +1,17 @@
++{
++  "system": "Design a coherent original building with 1–4 rooms and an exterior-to-exterior route. Use relative room attachments, not global positions. The first room attach is null; each subsequent attach=[earlierRoomIndex,face,gap,grade,lateralOffset]. Face is -x/+x/-z/+z in the earlier room frame; gap=-1 shares one wall, 0 adjacent separate walls, 1–4 empty cells. Grade -1..1; shared wall must have equal floor heights. Offset is lateral center shift -4..4. Example attach [0,\"+z\",0,0,0] then [1,\"+x\",0,0,0] makes a turn; use only when appropriate. Every room on the main path is an ancestor of exit room; branch rooms must attach directly to a main-path room by a shared wall. No loop or disconnected room. \nRoute entry/exit=[roomIndex,face,distance], entry room 0, distances 2–5, width 1 or 3. Keep route and portal width feasible; choose exit facing a useful outdoor destination. Bounds width/depth <=32, height<=20; room size XYZ each >=5, max20. Room sizes and relative offsets are exact; MAB centers the whole layout. Finish=[floor,wall,ceiling]. Roof=[axis,material,[[percent,rise],...]]; 2–4 increasing percentages 0..100, rise 0–4 with at least one zero; MAB fits to room. First floor Y=site.base (1–8); site material, cap, margin 0–4. Window=[face,positionPercent,widthPercent,heightPercent,material]; flexible width, choose exposed walls away from doors. Furniture=[[xPercent,zPercent],[X,Y,Z],material]; exact size, flexible floor location. Optional outdoor pads [objects {end:\"entry\"|\"exit\",role,width,material}] fit outside endpoint wall. Optional court={anchor:roomIndex,offset:[dx,dz],size:[width,depth],material} from room origin, preserve open sky and floor; choose exit facing court if access is required. Optional masses anchored to room-base: [material,\"solid\"|\"shell\",[\"room-base\",index,[dx,dy,dz]],bands] with bands=[relativeBottomY,height,[[x,z],...]] simple polygon, successive bands touch and overlap. Do not obstruct courtyard, windows, rooms, or route. Vary architectural volume and materials deliberately, not by adding arbitrary decoration. Output only complete JSON. Available materials: stone, concrete, metal, glass, wood, glow, accent, cobblestone, stone_bricks, mossy_stone_bricks, smooth_stone, granite, diorite, andesite, deepslate, deepslate_bricks, sandstone, red_sandstone, bricks, quartz, spruce, birch, jungle, acacia, dark_oak, oak_log, spruce_log, black_concrete, gray_concrete, light_gray_concrete, red_concrete, blue_concrete, green_concrete, yellow_concrete, terracotta, dirt, grass, sand, gravel, oak_leaves, snow, sea_lantern.\nOptional envelope modifies actual exterior geometry: {corners:[[roomIndex,xSide,zSide,depth],...],roofLinks:[[roomA,roomB,material],...],terrain:null or {depth,material,cap}}. Corner signs -1/+1 select low/high X and Z. Depth 1–3, at most eight, room width/depth >=2*depth+3. Chamfers remove corner floor, walls and roof and replace boundary; use only outside corners with no nearby doors, glazing or furniture. Roof link spans a 1–4-cell gap between equal ceiling heights, supported at both ends. Terrain taper depth 1–3 uses exact site materials, preserving pads and routes. Omit envelope if not useful; do not add ornament merely to satisfy a feature. Use varied heights, distinct exposed facades and connected volume intentionally.\nBefore output, mentally check the combined horizontal extent of all rooms, entrance/exit distance and outdoor pads leaves 2 cells inside bounds on both axes. For every room, floor Y + room height + maximum roof rise must fit height; a furniture dimension cannot exceed corresponding room dimension minus 2. Adjacent rooms need overlapping clear interior wall span at least route.width; avoid windows on attachment walls and avoid optional corner cuts near portals or furniture. Roof stations must map to distinct cells. Outdoor pads must not overlap rooms; place actual road and reading terrace at the requested endpoints. Use a meaningful level difference and terrain taper where suitable for a slope, not an arbitrary tall rectangular plinth. Use clear glass for daylight. Select only useful optional features; prefer a coherent distinctive volume over unnecessary complexity. Include assumptions and explanation fields. Do not output unsupported fields or absolute room origins.",
++  "user": {
++    "attempt": 1,
++    "creative_request": "斜面に小さな図書館を作って。道路から入口を通って閲覧室に入り、庭の読書テラスへ歩けるように。外観、屋根の形、採光、素材、地形との調和は自由に設計して。",
++    "effectiveBoundsLimit": {
++      "width": 32,
++      "height": 20,
++      "depth": 32
++    },
++    "maxAttempts": 1,
++    "mode": "creation",
++    "output": "One complete JSON design following schema.",
++    "previousDesign": null,
++    "strictCompilerFeedback": []
++  }
++}--- /dev/null
++++ b/envelope_once.py
+@@ -0,0 +1,82 @@
++from pathlib import Path
++import json,hashlib,sys,os,importlib.util,io,contextlib,subprocess,re
++from validate_envelope_schema import validate,SCHEMA
++P=Path(__file__).resolve().parent
++OLD=P.parent/'chat_portal_approach_20261206'
++RUNNER=OLD/'graph-massing-2203/qwen4-owned-desktop-replay-once.py'
++ENGINE=Path(os.environ['LOCALAPPDATA'])/'DotIsolated/MAB-Studio-0814/product-journey-v25/compiler/source/ai/b143-building-dsl.mjs'
++JOB=P/'genuine-envelope-job'
++sys.path.insert(0,str(OLD))
++from app.q4_completed import runner_evidence
++PIN='477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d'
++def sha(b):return hashlib.sha256(b).hexdigest()
++def digest(p):return sha(p.read_bytes())
++def canon(v):return json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf8')
++def need(ok,msg):
++ if not ok:raise ValueError(msg)
++def write(p,b):
++ with p.open('xb') as f:f.write(b)
++def materialize():
++ need(digest(ENGINE)==PIN,'FIXED_ENGINE_CHANGED')
++ mod=importlib.util.spec_from_file_location('reference_runner',RUNNER)
++ r=importlib.util.module_from_spec(mod);mod.loader.exec_module(r)
++ old=r.prepare()
++ need(old['runnerScriptSha256']==digest(RUNNER)=='5079313a49b76f664a7b10bcb34c4b91ba144862fe8df6f86ba7e4e03321575b','RUNNER_CHANGED')
++ need(old['startFloorsMiB']==(15360,20480,15000) and old['duringFloorsMiB']==(128,8192,1024),'FLOORS_CHANGED')
++ need(old['portPolicy']=='os-loopback-after-lock-v1','PORT_POLICY')
++ pair=json.loads((P/'envelope-live.prompt.json').read_text(encoding='utf8'))
++ body=dict(old['body'],messages=[dict(role='system',content=pair['system']),dict(role='user',content=canon(pair['user']).decode('utf8'))])
++ body['response_format']={'type':'json_schema','json_schema':{'name':'mab_envelope_design','strict':True,'schema':SCHEMA}}
++ need(body['n']==1 and body['max_tokens']==6144 and body['reasoning_budget_tokens']==1024 and body['reasoning_effort']=='low' and body['stream'] is False,'BODY_SETTINGS')
++ wire=r.wirebytes(body)
++ names=['envelope-draft.schema.json','envelope-live.prompt.json','validate_envelope_schema.py','review_envelope_live.mjs','envelope_once.py','palette-engine.mjs','materials.json','review_envelope.mjs','review_spatial.mjs','spatial.mjs','envelope.mjs']
++ files={n:digest(P/n) for n in names}
++ files.update({'candidate/'+f.name:digest(f) for f in sorted((P/'candidate').glob('*.mjs')) if not f.name.endswith('.test.mjs')})
++ spec=dict(format='mab-v5-envelope-one-shot-v1',job=str(JOB),fixedB143Sha256=PIN,candidateFiles=files,runtimeReference={k:old[k] for k in ['runnerScriptSha256','jobImplementationSha256','serverFlags','portPolicy','startFloorsMiB','duringFloorsMiB','runner','weights']},evidenceValidatorSha256=digest(OLD/'app/q4_completed.py'),body=body,wireSha256=sha(wire),maxAttempts=1,automaticRetry=False,worldWritesAllowed=False)
++ return spec,wire,r
++def preflight(r):
++ try:
++  r.check_quiet(r.owner_api());m=r.meters()
++  return dict(quiet=True,resourcesMiB=m,eligible=r.enough(m,r.START))
++ except Exception as e:return dict(quiet=False,eligible=False,hold=str(e))
++def verify(expected):
++ saved=(JOB/'request.json').read_bytes();need(sha(saved)==expected,'REQUEST_SHA')
++ spec,wire,r=materialize()
++ need(canon(spec)==saved and (JOB/'wire.json').read_bytes()==wire,'FROZEN_CHANGED')
++ return spec,wire,r
++def main():
++ args=sys.argv[1:]
++ if args==['--freeze']:
++  spec,wire,r=materialize();JOB.mkdir(exist_ok=False)
++  data=canon(spec);write(JOB/'request.json',data);write(JOB/'wire.json',wire)
++  print(json.dumps(dict(requestSha256=sha(data),wireSha256=sha(wire),candidateFiles=len(spec['candidateFiles']),preflight=preflight(r),modelPosts=0,executionAuthorized=False)),flush=True)
++ elif len(args)==2 and args[0]=='--check':
++  spec,wire,r=verify(args[1]);print(json.dumps(dict(requestSha256=args[1],preflight=preflight(r),modelPosts=0,executionAuthorized=False)),flush=True)
++ elif len(args)==2 and args[0]=='--execute-approved':
++  expected=args[1]
++  # This gate is valid only when the host has received the exact current user message.
++  need(re.fullmatch('[0-9a-f]{64}',expected) and os.environ.get('MAB_EXACT_USER_APPROVAL_TEXT')=='要求SHA '+expected+' のV5真正生成1回を承認します。','EXACT_USER_APPROVAL_REQUIRED')
++  spec,wire,r=verify(expected)
++  need(not (JOB/'qwen4-original-response.json').exists() and not (JOB/('approved-once-'+expected+'.claim')).exists(),'ALREADY_CLAIMED')
++  need(preflight(r)['eligible'],'LIVE_PREFLIGHT_HOLD')
++  r.H=JOB
++  class Capture(io.StringIO):
++   def write(self,v):
++    sys.__stdout__.write(v);sys.__stdout__.flush();return super().write(v)
++  cap=Capture()
++  with contextlib.redirect_stdout(cap):
++   r.execute(dict(body=spec['body'],wireBodySha256=spec['wireSha256'],weights=spec['runtimeReference']['weights']),expected)
++  records=[]
++  for line in cap.getvalue().splitlines():
++   try:records.append(json.loads(line))
++   except ValueError:pass
++  raw=(JOB/'qwen4-original-response.json').read_bytes();rs=sha(raw)
++  runner_evidence(records,expected,rs,spec['runtimeReference']['portPolicy'])
++  write(JOB/'owned-run-evidence.json',canon(records))
++  data=json.loads(json.loads(raw)['choices'][0]['message']['content']);validate(SCHEMA,data)
++  brief=json.loads(spec['body']['messages'][1]['content'])['creative_request']
++  write(JOB/'brief.txt',brief.encode('utf8'))
++  env=dict(os.environ,Q4_FIXED_B143=str(ENGINE),Q4_PALETTE_ENGINE=str(P/'palette-engine.mjs'))
++  subprocess.run(['node',str(P/'review_envelope_live.mjs'),str(JOB/'qwen4-original-response.json'),rs,str(JOB/'brief.txt'),str(JOB/'reviewed')],env=env,check=True,timeout=60)
++ else:raise ValueError('NO_EXECUTION_WITHOUT_APPROVAL')
++if __name__=='__main__':main()
+--- /dev/null
++++ b/review_envelope_live.mjs
+@@ -0,0 +1,24 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import assert from 'node:assert/strict';
++import {createHash} from 'node:crypto';
++import {reviewEnvelope} from './review_envelope.mjs';
++import {compileDesign,verifyCompiled} from './palette-engine.mjs';
++import {requireGrounding} from './candidate/grounding.mjs';
++const hash=b=>createHash('sha256').update(b).digest('hex');
++const packet=d=>Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++const [input,expected,briefFile,output]=process.argv.slice(2);
++assert.ok(input&&expected&&briefFile&&output,'ARGS');
++const raw=fs.readFileSync(input),brief=fs.readFileSync(briefFile,'utf8');
++assert.ok(raw.length<4194304&&hash(raw)===expected,'RESPONSE_SHA');
++const r=reviewEnvelope(raw,expected,brief),scene=compileDesign(r.source);
++assert.ok(verifyCompiled(r.source,scene)&&scene.geometrySha256===r.scene.geometrySha256,'SOURCE_PROOF');
++assert.ok(scene.worldContacts===0&&scene.BuildPlan.operations.length===0,'DESIGN_ONLY');
++assert.ok(['width','height','depth'].every((k,i)=>r.source.bounds[k]<=[32,20,32][i]),'CAP');
++const grounding=requireGrounding(scene.primitives);
++const {envelope,...spatial}=JSON.parse(JSON.parse(raw).choices[0].message.content);
++const source=Buffer.from(JSON.stringify(r.source,null,2));
++const evidence={responseSha256:expected,spatialPacketSha256:envelope===undefined?expected:hash(packet(spatial)),loweredPacketSha256:hash(packet(r.lowered)),sourceFileSha256:hash(source),geometrySha256:scene.geometrySha256,engine:'isolated-42-material-palette',report:r.report,baseReport:r.baseReport??r.report,grounding,blocks:scene.primitives.length,layout:r.layout,constructionApproved:false,worldWrites:0};
++fs.mkdirSync(output);
++for(const [name,data] of Object.entries({'source.json':source,'scene.json':JSON.stringify(scene),'review.json':JSON.stringify(evidence,null,2)}))fs.writeFileSync(path.join(output,name),data,{flag:'wx'});
++console.log(JSON.stringify(evidence));
+--- /dev/null
++++ b/test_live_v5.py
+@@ -0,0 +1,30 @@
++from pathlib import Path
++import os,sys,json,hashlib,subprocess,tempfile
++from validate_envelope_schema import validate,SCHEMA
++P=Path(__file__).resolve().parent
++engine=Path(os.environ['LOCALAPPDATA'])/'DotIsolated/MAB-Studio-0814/product-journey-v25/compiler/source/ai/b143-building-dsl.mjs'
++env=dict(os.environ,Q4_FIXED_B143=str(engine),Q4_PALETTE_ENGINE=str(P/'palette-engine.mjs'))
++def run(args,**kw):return subprocess.run(args,cwd=P,env=env,check=True,**kw)
++def sha(b):return hashlib.sha256(b).hexdigest()
++assert sha(engine.read_bytes())=='477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d'
++with (P/'regression-live-v5.txt').open('x',encoding='utf8') as log:
++    run(['node','--test',*[str(f.name) for f in sorted(P.glob('*.test.mjs'))]],stdout=log,stderr=subprocess.STDOUT)
++print('REGRESSION', (P/'regression-live-v5.txt').read_text(encoding='utf8').splitlines()[-9:],flush=True)
++brief=json.loads((P/'envelope-live.prompt.json').read_text(encoding='utf8'))['user']['creative_request']
++with tempfile.TemporaryDirectory(prefix='mab-v5-offline-') as tmp:
++    t=Path(tmp); (t/'brief.txt').write_text(brief,encoding='utf8')
++    for label in ['chamfered-court','linked-roof','tapered-court','octagonal-room']:
++        intent=json.loads((P/(label+'-intent.json')).read_text(encoding='utf8'))
++        validate(SCHEMA,intent)
++        raw=json.dumps({'choices':[{'finish_reason':'stop','message':{'content':json.dumps(intent)}}]}).encode()
++        (t/'fixture.json').write_bytes(raw)
++        out=t/label
++        run(['node','review_envelope_live.mjs',str(t/'fixture.json'),sha(raw),str(t/'brief.txt'),str(out)],stdout=subprocess.DEVNULL)
++        result=json.loads((out/'review.json').read_text())
++        assert result['responseSha256']==sha(raw) and result['sourceFileSha256']==sha((out/'source.json').read_bytes())
++        assert result['constructionApproved'] is False and result['worldWrites']==0
++        print('OFFLINE_FIXTURE',label,result['blocks'],result['grounding'],flush=True)
++    bad=subprocess.run(['node','review_envelope_live.mjs',str(t/'fixture.json'),'0'*64,str(t/'brief.txt'),str(t/'bad')],cwd=P,env=env,capture_output=True)
++    assert bad.returncode!=0 and not (t/'bad').exists()
++print('HASH_REJECTION_PASS',flush=True)
++run([sys.executable,'envelope_once.py','--freeze'])
