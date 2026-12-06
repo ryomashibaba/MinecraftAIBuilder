@@ -1,0 +1,205 @@
+--- /dev/null
++++ b/integrate_v4.py
+@@ -0,0 +1,30 @@
++from pathlib import Path
++import json, shutil, hashlib
++p=Path(__file__).parent
++out=p.parent/'chat_integrated_v4_20261206'
++out.mkdir(exist_ok=False)
++shutil.copytree(p/'candidate',out/'candidate',ignore=shutil.ignore_patterns('__pycache__','studio-reviewed-v1-qwen4'))
++for f in ['palette-engine.mjs','materials.json','palette-plan-only.mjs','library-grounded-diagnostic-wire.json','library-grounded-diagnostic-source.json']:
++ shutil.copy2(p/f,out/f)
++schema=json.loads((p/'palette-draft.schema.json').read_text(encoding='utf8'))
++# The same supported authoring vocabulary; no unrelated schema expansion.
++(out/'schema.json').write_text(json.dumps(schema,ensure_ascii=False,separators=(',',':')),encoding='utf8')
++catalog=json.loads((out/'materials.json').read_text(encoding='utf8'))
++system="""Design one original, editable Minecraft work for the user's request. Make the site, use, sequence of spaces, volume, light and materials agree. Prefer a distinctive building body, not just a decorated rectangular box. Choose purposeful offsets, wings, recesses, multiple heights or angled edges when appropriate. No genre template. Consider the view from both sides. Keep useful exterior space and all required routes. Return one complete JSON object, no prose outside it. The schema defines the allowed fields.
++Design contract (X,Y,Z, Y up; integer block coordinates; all geometry within bounds):
++- network: width 1 or 3, material, sequence of outside floor anchors [x,y,z] and zero-based room indices, starting and ending outside. Rooms occur once in sequence or branches [sequenceIndex,roomIndex]. MAB calculates doors, short aligned connectors, exact path and grade. Opposing wall planes can be 1–5 blocks apart with <=1 level difference; shared walls require equal floor height. Leave clear span on both walls for the chosen width. Use facadePlacement adaptive only if window width may be reduced; preferred keeps width exact.
++- design: bounds, rooms, form, ops. rooms = [originXYZ,sizeXYZ,floorMaterial,wallMaterial,ceilingMaterial], 0–4; each has a protected empty interior and shell. Do not duplicate walls or use solids as furniture. Use no rooms for purely outdoor works. For major form use masses, form or surfaces; avoid redundant duplicate shapes.
++- masses (optional, up to 3): [material,solid|shell,anchor,bands]. Anchor XYZ or ["room-base",index,[dx,dy,dz]]. Band = [relativeBottomY,height,[[x,z],...]]; polygon 3–8 ordered simple vertices relative to anchor, block boundaries. Consecutive bands touch vertically and overlap in plan. Shell is a one-block outer skin, not a room. Use masses for coherent nonrectangular wings, setbacks or sculptural volume; do not obscure windows or routes.
++- form: 0–4 profiles, principal shape or terrain; profile / joined-profile tuple [shape,"+",material,axis,anchor,stations]. Axis x/z; anchor XYZ or ["room-top",index,[dx,dy,dz]] relative to upper exclusive room corner. Station [forward,sideways,rise,width,thickness]; strictly increasing forward, positive width/thickness; rise is lower face. For stepped roofs use joined-profile and attach at room-top offset Y=-1, accounting for overhang and real contact. Plain profile can leave separated steps; use it only when the actual cells connect. Use site-profile for centered terrain only if its schema fits.
++- ops: ordered supporting shapes; [shape,"+",material,args...] or [shape,"-",args...] (no material on cut). box origin,size; box-shell origin,size,thickness; ellipsoid center,radii; cylinder origin,axis,radius,length; torus center,axis,majorRadius,tubeRadius; beam start,end,thickness. MAB handles walkable steps; no raw staircase. Keep shape count economical, no arbitrary decoration or repeated geometry.
++- landforms: [axis,baseY,material,[[along,sideStart,width,topYExclusive],...],optional [capMaterial,depth]]. 2–4 increasing absolute stations, axis x/z; top exclusive. Terrain must reach every required outdoor object, including the terrace; no floating benches. Optional banked [axis,baseY,material,[[across,surfaceYExclusive],...],[[along,liftY],...],optional cap] for two-axis slope. Avoid unnecessary full-site plinths.
++- facade: [roomIndex,face,percent,width,sill,height,optional fill,optional [projectionDepth,material,top|sides|frame]]. Face -x/+x/-z/+z; percentage is preferred across usable wall. Use glass for glazing. A central door divides a short wall; avoid wide window conflict. Never cover openings with a mass.
++- details: [roomIndex,offsetXYZ,sizeXYZ,material] relative to inner lower corner; offset Y=0 rests on floor. Optional detailsPlacement adaptive allows horizontal relocation only, preserving size/material/height. Furniture outside rooms needs actual ground and supporting ops. Do not require decoration if it harms use.
++- surfaces optional: [axis,anchor,length,thickness,material,[[across,rise],...],joined|open,optional endTuple or bands or rise]. Anchor XYZ or room-top. Across increasing, thickness positive. joined closes seams; endTuple [material,endDatumY,frontInset,backInset]; ["bands",[[from,to,material],...],optional endTuple]; ["rise",[[distance,offset],...],optional bands or endTuple]. Rise covers distance 0 to length-1. lightwells lists room indices only where glass is truly above ceiling.
++- foundation optional "bounded" allows limited vertical support below the intended route, not arbitrary changes or filling an open channel.
++Use existing materials by exact ID, no invented IDs. Choose a coherent palette rather than using many randomly. All occupied cells must be face-connected to ground; this is a design-only test, not structural engineering. Preserve all strict user constraints; use adaptive only for non-strict preferences. Explain briefly the actual implemented concept and assumptions. 
++Available materials: """+', '.join(x['id'] for x in catalog)+'.'
++brief='斜面に小さな図書館を作って。道路から入口を通って閲覧室に入り、庭の読書テラスへ歩けるように。外観、屋根の形、採光、素材、地形との調和は自由に設計して。'
++user=dict(attempt=1,creative_request=brief,effectiveBoundsLimit=dict(width=32,height=20,depth=32),maxAttempts=1,mode='creation',output='One complete JSON design following schema.',previousDesign=None,strictCompilerFeedback=[])
++(out/'prompt.json').write_text(json.dumps(dict(system=system,user=user),ensure_ascii=False,indent=2),encoding='utf8')
++print('PROMPT_CHARS',len(system),'SCHEMA_BYTES',(out/'schema.json').stat().st_size)
+--- /dev/null
++++ b/validate_schema.py
+@@ -0,0 +1,43 @@
++import json,hashlib,sys
++from pathlib import Path
++P=Path(__file__).parent
++SCHEMA=json.loads((P/'schema.json').read_text(encoding='utf8'))
++def validate(s,v,path='$'):
++ def need(ok,msg):
++  if not ok:raise ValueError(path+': '+msg)
++ if 'anyOf' in s:
++  for option in s['anyOf']:
++   try:validate(option,v,path);break
++   except ValueError:pass
++  else:raise ValueError(path+': anyOf')
++ if 'const' in s:need(v==s['const'],'const')
++ if 'enum' in s:need(v in s['enum'],'enum')
++ t=s.get('type')
++ if t=='object':
++  need(isinstance(v,dict),'object')
++  props=s['properties'];need(set(s.get('required',[]))<=set(v),'required')
++  if s.get('additionalProperties') is False:need(set(v)<=set(props),'unknown property')
++  for k,x in v.items():
++   if k in props:validate(props[k],x,path+'.'+k)
++ elif t=='array':
++  need(isinstance(v,list),'array');need(s.get('minItems',0)<=len(v)<=s.get('maxItems',10**8),'array length')
++  for i,x in enumerate(v):
++   pref=s.get('prefixItems',[])
++   if i<len(pref):validate(pref[i],x,path+'['+str(i)+']')
++   elif isinstance(s.get('items'),dict):validate(s['items'],x,path+'['+str(i)+']')
++ elif t=='integer':
++  need(type(v) is int,'integer');need(s.get('minimum',-10**10)<=v<=s.get('maximum',10**10),'integer bound')
++ elif t=='string':
++  need(isinstance(v,str),'string');need(len(v)<=s.get('maxLength',10**8),'string length')
++ elif t=='null':need(v is None,'null')
++ elif t=='boolean':need(type(v) is bool,'boolean')
++ elif t is not None:raise ValueError(path+': unknown type '+t)
++if __name__=='__main__':
++ d=json.loads((P/'library-grounded-diagnostic-wire.json').read_text(encoding='utf8'))
++ validate(SCHEMA,d)
++ for field,value in [('foundation','unlimited'),('detailsPlacement','unknown')]:
++  bad=dict(d);bad[field]=value
++  try:validate(SCHEMA,bad)
++  except ValueError:pass
++  else:raise AssertionError('invalid accepted')
++ print('SCHEMA_FIXTURE_PASS')
+--- /dev/null
++++ b/review_integrated.mjs
+@@ -0,0 +1,21 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {createHash} from 'node:crypto';
++import {check} from './candidate/review.mjs';
++import {compileDesign,verifyCompiled} from './palette-engine.mjs';
++const hash=b=>createHash('sha256').update(b).digest('hex');
++const [input,expected,briefFile,output]=process.argv.slice(2);
++assert.ok(input&&expected&&briefFile&&output,'ARGS');
++const b=fs.readFileSync(input);assert.ok(b.length<4194304&&hash(b)===expected,'RESPONSE_SHA');
++const brief=fs.readFileSync(briefFile,'utf8');
++const o=check(b,expected,brief,{requireGrounded:true});
++const scene=compileDesign(o.source);
++assert.ok(verifyCompiled(o.source,scene)&&scene.geometrySha256===o.report.geometrySha256,'SOURCE_PROOF');
++assert.ok(scene.worldContacts===0&&scene.BuildPlan.operations.length===0,'DESIGN_ONLY');
++assert.ok(['width','height','depth'].every((k,i)=>o.source.bounds[k]<=[32,20,32][i]),'CAP');
++fs.mkdirSync(output);
++const source=Buffer.from(JSON.stringify(o.source,null,2));
++fs.writeFileSync(output+'/source.json',source,{flag:'wx'});
++fs.writeFileSync(output+'/scene.json',JSON.stringify(scene),{flag:'wx'});
++fs.writeFileSync(output+'/review.json',JSON.stringify({responseSha256:expected,sourceFileSha256:hash(source),geometrySha256:scene.geometrySha256,report:o.report,constructionApproved:false,worldWrites:0},null,2),{flag:'wx'});
++console.log(JSON.stringify(o.report));
+--- /dev/null
++++ b/integrated_once.py
+@@ -0,0 +1,82 @@
++from pathlib import Path
++import json,hashlib,sys,os,importlib.util,io,contextlib,subprocess,re
++from validate_schema import validate,SCHEMA
++P=Path(__file__).resolve().parent
++OLD=P.parent/'chat_portal_approach_20261206'
++RUNNER=OLD/'graph-massing-2203/qwen4-owned-desktop-replay-once.py'
++ENGINE=Path(os.environ['LOCALAPPDATA'])/'DotIsolated/MAB-Studio-0814/product-journey-v25/compiler/source/ai/b143-building-dsl.mjs'
++JOB=P/'genuine-job'
++sys.path.insert(0,str(OLD))
++from app.q4_completed import runner_evidence
++PIN='477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d'
++def sha(b):return hashlib.sha256(b).hexdigest()
++def digest(p):return sha(p.read_bytes())
++def canon(v):return json.dumps(v,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode('utf8')
++def need(ok,msg):
++ if not ok:raise ValueError(msg)
++def write(p,b):
++ with p.open('xb') as f:f.write(b)
++def materialize():
++ need(digest(ENGINE)==PIN,'FIXED_ENGINE_CHANGED')
++ mod=importlib.util.spec_from_file_location('reference_runner',RUNNER)
++ r=importlib.util.module_from_spec(mod);mod.loader.exec_module(r)
++ old=r.prepare()
++ need(old['runnerScriptSha256']==digest(RUNNER)=='5079313a49b76f664a7b10bcb34c4b91ba144862fe8df6f86ba7e4e03321575b','RUNNER_CHANGED')
++ need(old['startFloorsMiB']==(15360,20480,15000) and old['duringFloorsMiB']==(128,8192,1024),'FLOORS_CHANGED')
++ need(old['portPolicy']=='os-loopback-after-lock-v1','PORT_POLICY')
++ pair=json.loads((P/'prompt.json').read_text(encoding='utf8'))
++ body=dict(old['body'],messages=[dict(role='system',content=pair['system']),dict(role='user',content=canon(pair['user']).decode('utf8'))])
++ body['response_format']={'type':'json_schema','json_schema':{'name':'mab_b143_design','strict':True,'schema':SCHEMA}}
++ need(body['n']==1 and body['max_tokens']==6144 and body['reasoning_budget_tokens']==1024 and body['reasoning_effort']=='low' and body['stream'] is False,'BODY_SETTINGS')
++ wire=r.wirebytes(body)
++ names=['schema.json','prompt.json','validate_schema.py','review_integrated.mjs','integrated_once.py','palette-engine.mjs','materials.json']
++ files={n:digest(P/n) for n in names}
++ files.update({'candidate/'+f.name:digest(f) for f in sorted((P/'candidate').glob('*.mjs')) if not f.name.endswith('.test.mjs')})
++ spec=dict(format='mab-v4-isolated-one-shot-v1',job=str(JOB),fixedB143Sha256=PIN,candidateFiles=files,runtimeReference={k:old[k] for k in ['runnerScriptSha256','jobImplementationSha256','serverFlags','portPolicy','startFloorsMiB','duringFloorsMiB','runner','weights']},evidenceValidatorSha256=digest(OLD/'app/q4_completed.py'),body=body,wireSha256=sha(wire),maxAttempts=1,automaticRetry=False,worldWritesAllowed=False)
++ return spec,wire,r
++def preflight(r):
++ try:
++  r.check_quiet(r.owner_api());m=r.meters()
++  return dict(quiet=True,resourcesMiB=m,eligible=r.enough(m,r.START))
++ except Exception as e:return dict(quiet=False,eligible=False,hold=str(e))
++def verify(expected):
++ saved=(JOB/'request.json').read_bytes();need(sha(saved)==expected,'REQUEST_SHA')
++ spec,wire,r=materialize()
++ need(canon(spec)==saved and (JOB/'wire.json').read_bytes()==wire,'FROZEN_CHANGED')
++ return spec,wire,r
++def main():
++ args=sys.argv[1:]
++ if args==['--freeze']:
++  spec,wire,r=materialize();JOB.mkdir(exist_ok=False)
++  data=canon(spec);write(JOB/'request.json',data);write(JOB/'wire.json',wire)
++  print(json.dumps(dict(requestSha256=sha(data),wireSha256=sha(wire),candidateFiles=len(spec['candidateFiles']),preflight=preflight(r),modelPosts=0,executionAuthorized=False)),flush=True)
++ elif len(args)==2 and args[0]=='--check':
++  spec,wire,r=verify(args[1]);print(json.dumps(dict(requestSha256=args[1],preflight=preflight(r),modelPosts=0,executionAuthorized=False)),flush=True)
++ elif len(args)==2 and args[0]=='--execute-approved':
++  expected=args[1]
++  # This gate is valid only when the host has received the exact current user message.
++  need(re.fullmatch('[0-9a-f]{64}',expected) and os.environ.get('MAB_EXACT_USER_APPROVAL_TEXT')=='要求SHA '+expected+' のV4統合真正推論1回を承認します。','EXACT_USER_APPROVAL_REQUIRED')
++  spec,wire,r=verify(expected)
++  need(not (JOB/'qwen4-original-response.json').exists() and not (JOB/('approved-once-'+expected+'.claim')).exists(),'ALREADY_CLAIMED')
++  need(preflight(r)['eligible'],'LIVE_PREFLIGHT_HOLD')
++  r.H=JOB
++  class Capture(io.StringIO):
++   def write(self,v):
++    sys.__stdout__.write(v);sys.__stdout__.flush();return super().write(v)
++  cap=Capture()
++  with contextlib.redirect_stdout(cap):
++   r.execute(dict(body=spec['body'],wireBodySha256=spec['wireSha256'],weights=spec['runtimeReference']['weights']),expected)
++  records=[]
++  for line in cap.getvalue().splitlines():
++   try:records.append(json.loads(line))
++   except ValueError:pass
++  raw=(JOB/'qwen4-original-response.json').read_bytes();rs=sha(raw)
++  runner_evidence(records,expected,rs,spec['runtimeReference']['portPolicy'])
++  write(JOB/'owned-run-evidence.json',canon(records))
++  data=json.loads(json.loads(raw)['choices'][0]['message']['content']);validate(SCHEMA,data)
++  brief=json.loads(spec['body']['messages'][1]['content'])['creative_request']
++  write(JOB/'brief.txt',brief.encode('utf8'))
++  env=dict(os.environ,Q4_FIXED_B143=str(ENGINE),Q4_PALETTE_ENGINE=str(P/'palette-engine.mjs'))
++  subprocess.run(['node',str(P/'review_integrated.mjs'),str(JOB/'qwen4-original-response.json'),rs,str(JOB/'brief.txt'),str(JOB/'reviewed')],env=env,check=True,timeout=60)
++ else:raise ValueError('NO_EXECUTION_WITHOUT_APPROVAL')
++if __name__=='__main__':main()
+--- /dev/null
++++ b/offline_integration_test.py
+@@ -0,0 +1,14 @@
++from pathlib import Path
++import json,hashlib,subprocess,os
++p=Path(__file__).parent
++fixture=json.loads((p/'library-grounded-diagnostic-wire.json').read_text(encoding='utf8'))
++raw=json.dumps({'choices':[{'finish_reason':'stop','message':{'content':json.dumps(fixture,ensure_ascii=False)}}]},ensure_ascii=False).encode('utf8')
++b=p/'offline-fixture-response.json'
++with b.open('xb') as f:f.write(raw)
++brief=json.loads((p/'prompt.json').read_text(encoding='utf8'))['user']['creative_request']
++t=p/'offline-fixture-brief.txt'
++with t.open('xb') as f:f.write(brief.encode('utf8'))
++fixed=Path(os.environ['LOCALAPPDATA'])/'DotIsolated/MAB-Studio-0814/product-journey-v25/compiler/source/ai/b143-building-dsl.mjs'
++env=dict(os.environ,Q4_FIXED_B143=str(fixed),Q4_PALETTE_ENGINE=str(p/'palette-engine.mjs'))
++subprocess.run(['node',str(p/'review_integrated.mjs'),str(b),hashlib.sha256(raw).hexdigest(),str(t),str(p/'offline-fixture-reviewed')],env=env,check=True,timeout=60)
++print('OFFLINE_INTEGRATED_REVIEW_PASS')
