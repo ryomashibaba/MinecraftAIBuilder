@@ -1,0 +1,206 @@
+--- a/candidate/ordered-network.mjs
++++ b/candidate/ordered-network.mjs
+@@ -6,7 +6,7 @@
+  // them or treat missing new fields as approval of derived geometry.
+  if(!Object.hasOwn(net??{},'sequence'))return net;
+  assert.ok(keys(net,'material,sequence,width')||keys(net,'branches,material,sequence,width')||keys(net,'facadePlacement,material,sequence,width')||keys(net,'branches,facadePlacement,material,sequence,width'),'ORDERED_FIELDS');
+- assert.ok(!Object.hasOwn(net,'facadePlacement')||net.facadePlacement==='preferred','ORDERED_FACADE_PLACEMENT');
++ assert.ok(!Object.hasOwn(net,'facadePlacement')||['preferred','adaptive'].includes(net.facadePlacement),'ORDERED_FACADE_PLACEMENT');
+  const {sequence,width,material,branches=[]}=net;
+  assert.ok([1,3].includes(width)&&Array.isArray(sequence)&&sequence.length>=3&&sequence.length<=8,'ORDERED_SEQUENCE');
+  assert.ok(vec(sequence[0])&&vec(sequence.at(-1)),'ORDERED_OUTDOOR_TERMINI');
+@@ -38,7 +38,8 @@
+    }else{
+     const [p,t]=rooms[other.room],opposing=p[axis]+(sign===-1?t[axis]-1:0);
+     const gap=sign*(opposing-wall);
+-    if(!(gap===0&&o[1]===p[1]||gap===1&&Math.abs(o[1]-p[1])<=1))continue;
++    // Short aligned open connectors preserve the authored room coordinates.
++    if(!(gap===0&&o[1]===p[1]||gap>=1&&gap<=5&&Math.abs(o[1]-p[1])<=1))continue;
+     lo=Math.max(lo,p[cross]+1);hi=Math.min(hi,p[cross]+t[cross]-2);
+    }
+    if(hi-lo+1<width)continue;
+--- a/candidate/connection-graph.mjs
++++ b/candidate/connection-graph.mjs
+@@ -47,7 +47,7 @@
+  return out;
+ }
+ 
+-function adjacentPair(rooms,owner,other,spec){
++function adjacentPair(rooms,owner,other,spec,allowGap){
+  if(owner.room===undefined||other.room===undefined)return null;
+  const [o,s]=rooms[owner.room],[p,d]=rooms[other.room];
+  const possible=[];
+@@ -55,7 +55,7 @@
+   const axis=side.endsWith('x')?0:2,cross=2-axis,sign=side[0]==='+'?1:-1;
+   const a=o[axis]+(sign===1?s[axis]-1:0),b=p[axis]+(sign===-1?d[axis]-1:0);
+   const first=Math.max(o[cross]+1,p[cross]+1),last=Math.min(o[cross]+s[cross]-2,p[cross]+d[cross]-2);
+-  if(b-a===sign&&first<=last)possible.push({side,axis,cross,sign,first,last});
++  if((b-a===sign||allowGap&&sign*(b-a)>=2&&sign*(b-a)<=5)&&first<=last)possible.push({side,axis,cross,sign,first,last});
+  }
+  if(!possible.length)return null;
+  assert.ok(Array.isArray(spec)&&(spec.length===2||spec.length===3),'GRAPH_PORTAL');
+@@ -105,7 +105,7 @@
+   }
+   assert.ok(owner.room!==undefined&&('portal' in e),'GRAPH_PORTAL');
+   const i=apertures.length;
+-  const pair=adjacentPair(rooms,owner,other,e.portal);
++  const pair=adjacentPair(rooms,owner,other,e.portal,enforceShell);
+   if(pair){
+    apertures.push(...pair);
+    paired.set(i,i+1);paired.set(i+1,i);
+--- a/candidate/semantic-exit.mjs
++++ b/candidate/semantic-exit.mjs
+@@ -43,7 +43,7 @@
+    const other=paired.get(index),[otherRoom,otherSide,otherOffset,otherWidth]=doors[other];
+    const [q,t]=rooms[otherRoom],otherAxis=otherSide.endsWith('x')?0:2;
+    const otherWall=q[otherAxis]+(otherSide[0]==='+'?t[otherAxis]-1:0);
+-   assert.ok(otherAxis===axis&&otherSide[0]!==side[0]&&outside[axis]===otherWall&&
++   assert.ok(otherAxis===axis&&otherSide[0]!==side[0]&&normal*(otherWall-p[axis])>=1&&normal*(otherWall-p[axis])<=5&&
+       p[across]===q[across]+otherOffset+Math.floor((otherWidth-1)/2)&&otherWidth===doorWidth&&Math.abs(q[1]-p[1])<=1,'ITINERARY_PAIRED_GEOMETRY');
+    outside[1]=q[1];
+    if(direction==='exit'){
+@@ -89,6 +89,7 @@
+  for(const e of required){
+   const path=e.direction==='exit'?reservation.path:[...reservation.path].reverse();
+   const witness=requirePortalCrossing(rooms,doors[e.index],path,envelope);
++  e.inside=witness.inside;e.threshold=witness.threshold;e.outside=witness.outside;
+   const at=reservation.path.findIndex(p=>k(p)===k(witness.threshold));
+   assert.ok(at>previous,'ITINERARY_CROSSING_ORDER');previous=at;
+  }
+--- a/candidate/review.mjs
++++ b/candidate/review.mjs
+@@ -41,8 +41,8 @@
+  assert.ok(Array.isArray(banked)&&banked.length<=2,'BANKED_LIST');
+  const grade=[...landforms.flatMap(s=>lowerLandform(a.bounds,s)),...banked.flatMap(s=>lowerBankedSection(a.bounds,s))];
+  assert.ok(grade.length<=64,'BANKED_COMPLEXITY');
+- const preferred=Array.isArray(network.sequence)&&network.facadePlacement==="preferred";
+- const allocated=preferred?allocateWallInserts(doc,facade,itinerary):null;
++ const preferred=Array.isArray(network.sequence)&&["preferred","adaptive"].includes(network.facadePlacement);
++ const allocated=preferred?allocateWallInserts(doc,facade,itinerary,{adaptive:network.facadePlacement==="adaptive"}):null;
+  const apertures=allocated?allocated.ops:deriveWallInserts(doc,facade,itinerary);
+  const {source:shape,rooms}=expandCompactDesign({...creative,design:{...a,doors:itinerary.doors,ops:[...grade,...a.ops,...apertures,...trim,...panelOps]},route:[]},brief,{mechanicalExpansion:grade.length+apertures.length,derivedSurfaceParts:panelOps.length});
+  const intake=stageLightwells(compileDesign,shape,rooms,lightwells);
+--- a/candidate/wall-preference.mjs
++++ b/candidate/wall-preference.mjs
+@@ -3,7 +3,7 @@
+ // A percentage is a preferred position on its specified wall, not authority
+ // to overwrite another opening. Preserve room, face, width, sill, height,
+ // material and relief. Identical opening requests denote the same aperture.
+-export function allocateWallInserts(doc,inserts,network){
++export function allocateWallInserts(doc,inserts,network,{adaptive=false}={}){
+  assert.ok(Array.isArray(inserts)&&inserts.length<=12,'WALL_INSERT_LIST');
+  const rooms=doc.design.rooms,unique=[],byShape=new Map();
+  for(const a of inserts){
+@@ -23,27 +23,34 @@
+  // Stable order, exact positions first, bounded backtracking. Every candidate
+  // is checked by the original wall/door/relief compiler, including collisions.
+  const options=unique.map(a=>{
+-  const [i,face,pct,w]=a,span=rooms[i][1][face[1]==='x'?2:0]-2-w;
++  const [i,face,pct,w]=a;
++  return Array.from({length:adaptive&&a[7]===undefined?w:1},(_,k)=>w-k).flatMap(width=>{
++  const span=rooms[i][1][face[1]==='x'?2:0]-2-width;
+   const desired=Math.round(span*pct/100);
+   return Array.from({length:span+1},(_,n)=>n).sort((x,y)=>Math.abs(x-desired)-Math.abs(y-desired)||x-y).map(n=>{
+-   const b=structuredClone(a);b[2]=n===desired?pct:Math.round(100*n/span);
++   const b=structuredClone(a);b[3]=width;b[2]=n===desired?pct:Math.round(100*n/span);
+    assert.equal(Math.round(span*b[2]/100),n,'WALL_PREFERENCE_PRECISION');
+    return b;
++  });
+   });
+  });
+  const recoverable=new Set(['WALL_INSERT_OVERLAP','WALL_RELIEF_BLOCKS_OPENING','WALL_RELIEF_REACHES_ANOTHER_ROOM','WALL_RELIEF_OUTSIDE_SITE']);
+  let attempts=0,last;
+- function search(i,chosen){
++ function search(i,chosen,remaining){
+   if(i===options.length)return {inserts:chosen,ops:deriveWallInserts(doc,chosen,network)};
+   for(const a of options[i]){
++   const loss=unique[i][3]-a[3];if(loss>remaining)continue;
+    if(++attempts>512)throw Error('WALL_PREFERENCE_SEARCH_BUDGET');
+    const b=[...chosen,a];
+    try{deriveWallInserts(doc,b,network);}catch(e){if(!recoverable.has(e.message))throw e;last=e;continue;}
+-   const out=search(i+1,b);if(out)return out;
++   const out=search(i+1,b,remaining-loss);if(out)return out;
+   }
+  }
+- const result=search(0,[]);
++ let result;
++ const maxLoss=adaptive?unique.reduce((n,a)=>n+(a[7]===undefined?a[3]-1:0),0):0;
++ for(let budget=0;budget<=maxLoss&&!result;budget++)result=search(0,[],budget);
+  if(!result)throw last??Error('WALL_PREFERENCE_NO_PLACEMENT');
+  const moved=result.inserts.filter((a,i)=>a[2]!==unique[i][2]).length;
+- return {...result,report:{requested:inserts.length,distinct:unique.length,moved,attempts}};
++ const resized=result.inserts.filter((a,i)=>a[3]!==unique[i][3]).length;
++ return {...result,report:{requested:inserts.length,distinct:unique.length,moved,...(adaptive?{resized}:{}),attempts}};
+ }
+--- /dev/null
++++ b/relation.test.mjs
+@@ -0,0 +1,69 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {lowerOrderedNetwork} from './candidate/ordered-network.mjs';
++import {resolveConnectionGraph} from './candidate/connection-graph.mjs';
++import {allocateWallInserts} from './candidate/wall-preference.mjs';
++import {check} from './candidate/review.mjs';
++import {pathToFileURL} from 'node:url';
++import {assessGeometry} from './candidate/route-review.mjs';
++const {compileDesign,verifyCompiled}=await import(pathToFileURL(process.env.Q4_FIXED_B143));
++const raw=fs.readFileSync(new URL('../chat_portal_approach_20261206/library-genuine-candidate/qwen4-original-response.json',import.meta.url));
++const sha=b=>createHash('sha256').update(b).digest('hex');
++assert.equal(sha(raw),'3c16592d4ac914e38e01dc801348b6f847cace4e755233ca83e3532ea4db5d75');
++const original=JSON.parse(JSON.parse(raw).choices[0].message.content);
++function resolve(d){const a=d.design;return resolveConnectionGraph(a.rooms,lowerOrderedNetwork(d.network,a.rooms,a.bounds),a.bounds,{enforceShell:true});}
++function wire(d){return Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));}
++test('exact original network: short gap with grade',()=>{
++ const r=resolve(original);
++ assert.equal(r.portals.length,4);
++ assert.ok(r.reservation.path.some(p=>p[2]===15));
++ assert.ok(r.reservation.path.some(p=>p[2]===16));
++ console.log('ORIGINAL_ROUTE',JSON.stringify({steps:r.reservation.path.length-1,doors:r.doors,portals:r.portals}));
++});
++test('original strict preferred window contract remains unchanged',()=>{
++ assert.throws(()=>check(raw,sha(raw),'Original library'),/WALL_INSERT_OVERLAP/);
++});
++test('adaptive placement is opt-in and retains face, height, fill and count',()=>{
++ const d=structuredClone(original),r=resolve(d);
++ assert.throws(()=>allocateWallInserts(d,d.facade,r),/WALL_INSERT_OVERLAP/);
++ const a=allocateWallInserts(d,d.facade,r,{adaptive:true});
++ assert.equal(a.inserts.length,d.facade.length);
++ assert.ok(a.report.resized>0);
++ for(let i=0;i<a.inserts.length;i++){
++  const x=a.inserts[i],y=d.facade[i];
++  assert.deepEqual([x[0],x[1],...x.slice(4)],[y[0],y[1],...y.slice(4)]);
++  assert.ok(x[3]>=1&&x[3]<=y[3]);
++ }
++ console.log('ADAPTIVE',JSON.stringify({report:a.report,inserts:a.inserts}));
++});
++test('hand-authored complete gap geometry, no AI inference',()=>{
++ const d=structuredClone(original);
++ d.network.facadePlacement='adaptive';
++ d.design.form=[];
++ d.design.ops=[['box','+','stone',[0,0,0],[32,4,32]]];
++ d.landforms=[];d.details=[];
++ d.surfaces=[
++ ['z',['room-top',0,[0,-1,0]],6,1,'wood',[[0,0],[3,2],[7,0]],'joined'],
++ ['z',['room-top',1,[0,-1,0]],7,1,'wood',[[0,0],[5,3],[11,0]],'joined']];
++ const b=wire(d),out=check(b,sha(b),'Hand-authored gap and adaptive window test'),scene=compileDesign(out.source);
++ assert.ok(verifyCompiled(out.source,scene));assert.equal(scene.worldContacts,0);assert.equal(out.report.verifiedCrossings,4);
++ assert.ok(out.report.rooms.every(q=>q.filled===0));
++ const r=resolve(d),g=assessGeometry(scene.primitives,[r.reservation.path[0],r.reservation.path[Math.floor(r.reservation.path.length/2)],r.reservation.path.at(-1)],d.design.bounds);
++ assert.equal(g.floating,0);assert.equal(g.route,'connected-markers');
++ console.log('HAND_FIXTURE',JSON.stringify({...out.report,floating:g.floating}));
++ const target=new URL('gap-fixture-source.json',import.meta.url),encoded=JSON.stringify(out.source,null,2);
++ if(fs.existsSync(target))assert.equal(fs.readFileSync(target,'utf8'),encoded);else fs.writeFileSync(target,encoded,{flag:'wx'});
++});
++test('long or excessive grade rejected',()=>{
++ const d=structuredClone(original);d.design.rooms[1][0][2]=21;
++ assert.throws(()=>resolve(d),/ORDERED_NO_FEASIBLE_FACE/);
++ const e=structuredClone(original);e.design.rooms[1][0][1]=7;
++ assert.throws(()=>resolve(e),/ORDERED_NO_FEASIBLE_FACE/);
++});
++test('diagnostic copy opts in to adaptive windows; full review result is not original success',()=>{
++ const d=structuredClone(original);d.network.facadePlacement='adaptive';const b=wire(d);
++ try{const out=check(b,sha(b),'Diagnostic copy of library');console.log('DIAGNOSTIC_COPY',JSON.stringify(out.report));}
++ catch(e){console.log('DIAGNOSTIC_COPY_REJECTED',e.message);}
++});
