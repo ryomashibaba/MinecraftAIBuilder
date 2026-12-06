@@ -1,0 +1,333 @@
+--- /dev/null
++++ b/spatial.mjs
+@@ -0,0 +1,109 @@
++import assert from 'node:assert/strict';
++import {MATERIALS} from './candidate/materials.mjs';
++import {lowerOrderedNetwork} from './candidate/ordered-network.mjs';
++import {resolveConnectionGraph} from './candidate/connection-graph.mjs';
++const need=(v,m)=>assert.ok(v,'SPATIAL_'+m);
++const int=(v,a,b)=>Number.isSafeInteger(v)&&v>=a&&v<=b;
++const mat=v=>MATERIALS.includes(v),faces=['-x','+x','-z','+z'];
++const axis=f=>f[1]==='x'?0:2,sign=f=>f[0]==='+'?1:-1;
++const mid=(o,s,a)=>o[a]+Math.floor((s[a]-1)/2);
++const vec=(v,n)=>Array.isArray(v)&&v.length===n&&v.every(Number.isSafeInteger);
++const fields=(v,keys)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===keys;
++export function lowerSpatial(d){
++ need(d&&Object.keys(d).every(k=>['bounds','route','site','rooms','outdoor','court','masses','assumptions','explanation'].includes(k)),'FIELDS');
++ const {bounds,route,site,rooms}=d;
++ need(fields(bounds,'depth,height,width')&&int(bounds.width,8,32)&&int(bounds.depth,8,32)&&int(bounds.height,8,20),'BOUNDS');
++ const lim=[bounds.width,bounds.height,bounds.depth];
++ need(fields(route,'entry,exit,material,width')&&[1,3].includes(route.width)&&mat(route.material),'ROUTE');
++ for(const e of [route.entry,route.exit])need(Array.isArray(e)&&e.length===3&&int(e[0],0,3)&&faces.includes(e[1])&&int(e[2],2,5),'ENDPOINT');
++ need(route.entry[0]===0,'ROOT_ENTRY');
++ need(fields(site,'base,cap,margin,material')&&int(site.base,1,8)&&mat(site.material)&&mat(site.cap)&&int(site.margin,0,4),'SITE');
++ need(Array.isArray(rooms)&&rooms.length>=1&&rooms.length<=4,'ROOMS');
++ const layout=[],facade=[],details=[],roofSpecs=[];
++ for(const [i,r] of rooms.entries()){
++  need(fields(r,'attach,finish,furniture,role,roof,size,windows')&&typeof r.role==='string'&&r.role.length>0&&r.role.length<=60,'ROOM');
++  need(vec(r.size,3)&&r.size.every(n=>int(n,5,20))&&r.finish.length===3&&r.finish.every(mat),'SIZE');
++  const s=r.size;let o=[0,site.base,0];
++  if(i===0)need(r.attach===null,'ROOT');
++  else{
++   const a=r.attach;need(Array.isArray(a)&&a.length===5&&int(a[0],0,i-1)&&faces.includes(a[1])&&int(a[2],-1,4)&&int(a[3],-1,1)&&int(a[4],-4,4),'ATTACH');
++   const [parent,face,gap,grade,offset]=a,[p,t]=layout[parent],k=axis(face),c=2-k,n=sign(face);
++   need(gap!==-1||grade===0,'SHARED_GRADE');
++   o[k]=n>0?p[k]+t[k]+gap:p[k]-s[k]-gap;
++   o[c]=mid(p,t,c)-Math.floor((s[c]-1)/2)+offset;o[1]=p[1]+grade;
++   need(Math.min(p[c]+t[c]-1,o[c]+s[c]-1)-Math.max(p[c],o[c])-1>=route.width,'PORTAL_SPAN');
++  }
++  need(o[1]>=1&&o[1]+s[1]<=lim[1],'HEIGHT');
++  for(const [j,[p,t]] of layout.entries()){
++   const overlap=[0,2].map(k=>Math.min(p[k]+t[k],o[k]+s[k])-Math.max(p[k],o[k]));
++   need(overlap.some(v=>v<=0)||overlap.some(v=>v===1)&&o[1]===p[1]&&r.attach?.[0]===j&&r.attach?.[2]===-1,'ROOM_OVERLAP');
++  }
++  layout.push([o,[...s],...r.finish]);
++  const q=r.roof;need(Array.isArray(q)&&q.length===3&&['x','z'].includes(q[0])&&mat(q[1])&&Array.isArray(q[2])&&q[2].length>=2&&q[2].length<=4&&q[2].every((v,j)=>vec(v,2)&&int(v[0],0,100)&&int(v[1],0,4)&&(!j||v[0]>q[2][j-1][0]))&&q[2][0][0]===0&&q[2].at(-1)[0]===100&&q[2].some(v=>v[1]===0),'ROOF');
++  need(o[1]+s[1]+Math.max(...q[2].map(v=>v[1]))<=lim[1],'ROOF_HEIGHT');roofSpecs.push(q);
++  need(Array.isArray(r.windows)&&r.windows.length<=3&&Array.isArray(r.furniture)&&r.furniture.length<=3,'DETAILS');
++  for(const w of r.windows){
++   need(w.length===5&&faces.includes(w[0])&&int(w[1],0,100)&&int(w[2],1,100)&&int(w[3],1,100)&&mat(w[4]),'WINDOW');
++   facade.push([i,w[0],w[1],Math.max(1,Math.round((s[2-axis(w[0])]-2)*w[2]/100)),2,Math.max(1,Math.round((s[1]-3)*w[3]/100)),w[4]]);
++  }
++  for(const f of r.furniture){
++   need(f.length===3&&vec(f[0],2)&&f[0].every(v=>int(v,0,100))&&vec(f[1],3)&&f[1].every(v=>int(v,1,8))&&mat(f[2]),'FURNITURE');
++   const a=s.map((v,j)=>v-2-f[1][j]);need(a.every(v=>v>=0),'FURNITURE_FITS');
++   details.push([i,[Math.round(a[0]*f[0][0]/100),0,Math.round(a[2]*f[0][1]/100)],f[1],f[2]]);
++  }
++ }
++ need(layout[route.exit[0]],'EXIT_ROOM');
++ const path=[];for(let i=route.exit[0];;i=rooms[i].attach[0]){path.unshift(i);if(i===0)break;}
++ const branches=[];
++ for(let i=0;i<rooms.length;i++)if(!path.includes(i)){
++  const [parent,,gap,grade]=rooms[i].attach;
++  need(path.includes(parent)&&gap===-1&&grade===0,'BRANCH_SHARED_WALL');branches.push([path.indexOf(parent)+1,i]);
++ }
++ function endpoint([i,f,dist]){
++  const [o,s]=layout[i],a=axis(f),c=2-a,p=[...o];
++  p[a]+=sign(f)>0?s[a]-1+dist:-dist;p[c]=mid(o,s,c);return p;
++ }
++ const start=endpoint(route.entry),end=endpoint(route.exit);
++ const outdoor=d.outdoor??[];need(Array.isArray(outdoor)&&outdoor.length<=2,'OUTDOOR');
++ const pads=[],seen=new Set();
++ for(const f of outdoor){
++  need(fields(f,'end,material,role,width')&&['entry','exit'].includes(f.end)&&!seen.has(f.end)&&int(f.width,route.width,20)&&mat(f.material)&&typeof f.role==='string','PAD');seen.add(f.end);
++  const e=route[f.end],a=axis(e[1]),c=2-a,anchor=f.end==='entry'?start:end;
++  const o=[...anchor],s=[1,1,1];if(sign(e[1])>0)o[a]-=e[2]-1;s[a]=e[2];o[c]-=Math.floor((f.width-1)/2);s[c]=f.width;
++  pads.push({o,s,material:f.material});
++ }
++ let court;
++ if(d.court){
++  const q=d.court;need(fields(q,'anchor,material,offset,size')&&int(q.anchor,0,rooms.length-1)&&vec(q.offset,2)&&vec(q.size,2)&&q.size.every(v=>int(v,3,20))&&mat(q.material),'COURT');
++  const o=[...layout[q.anchor][0]];o[0]+=q.offset[0];o[2]+=q.offset[1];
++  court={o,s:[q.size[0],1,q.size[1]],material:q.material};
++  need(layout.every(([p,s])=>[0,2].some(k=>o[k]+court.s[k]<=p[k]||p[k]+s[k]<=o[k])),'COURT_OVERLAP');pads.push(court);
++ }
++ const extent=[...layout.map(([o,s])=>({o,s})),...pads,{o:start,s:[1,1,1]},{o:end,s:[1,1,1]}];
++ for(const k of [0,2]){
++  const lo=Math.min(...extent.map(e=>e.o[k])),hi=Math.max(...extent.map(e=>e.o[k]+e.s[k]));
++  need(hi-lo+2<=lim[k],'SITE_EXTENT');
++  const shift=Math.floor((lim[k]-hi+lo)/2)-lo;
++  for(const e of extent)e.o[k]+=shift;
++ }
++ const network={width:route.width,material:route.material,sequence:[start,...path,end],facadePlacement:'adaptive',...(branches.length?{branches}:{})};
++ const itinerary=resolveConnectionGraph(layout,lowerOrderedNetwork(network,layout,bounds),bounds,{enforceShell:true});
++ const ops=[],base=Math.min(...layout.map(r=>r[0][1]));
++ const lo=[0,0,0],size=[1,base,1];
++ for(const k of [0,2]){lo[k]=Math.max(0,Math.min(...extent.map(e=>e.o[k]))-site.margin);size[k]=Math.min(lim[k],Math.max(...extent.map(e=>e.o[k]+e.s[k]))+site.margin)-lo[k];}
++ ops.push(['box','+',site.material,lo,size],['box','+',site.cap,[lo[0],base-1,lo[2]],[size[0],1,size[2]]]);
++ for(const [o,s] of layout)if(o[1]>base)ops.push(['box','+',site.material,[o[0],base,o[2]],[s[0],o[1]-base,s[2]]]);
++ for(const p of pads){
++  need(layout.every(([o,s])=>[0,2].some(k=>p.o[k]+p.s[k]<=o[k]||o[k]+s[k]<=p.o[k])),'PAD_ROOM_OVERLAP');
++  if(p.o[1]>base)ops.push(['box','+',site.material,[p.o[0],base,p.o[2]],[p.s[0],p.o[1]-base,p.s[2]]]);
++  ops.push(['box','+',p.material,p.o,p.s]);
++ }
++ const form=roofSpecs.map(([f,m,points],i)=>{
++  const k=f==='x'?0:2,s=layout[i][1],stations=points.map(([p,h])=>[Math.round((s[k]-1)*p/100),0,h,s[2-k],1]);
++  need(stations.every((v,j)=>!j||v[0]>stations[j-1][0]),'ROOF_RESOLUTION');
++  return ['joined-profile','+',m,f,['room-top',i,[0,-1,0]],stations];
++ });
++ const masses=d.masses??[];need(Array.isArray(masses)&&masses.length<=3&&masses.every(m=>Array.isArray(m[2])&&m[2][0]==='room-base'&&int(m[2][1],0,rooms.length-1)),'MASSES');
++ const lowered={network,assumptions:d.assumptions,explanation:d.explanation,design:{bounds,rooms:layout,form,ops},landforms:[],facade,details,masses,detailsPlacement:'adaptive',foundation:'bounded'};
++ return {lowered,report:{layout,main:path,branches,anchors:[start,end],court:court??null,roles:rooms.map(r=>r.role),stations:itinerary.reservation.path.length}};
++}
+--- /dev/null
++++ b/spatial.test.mjs
+@@ -0,0 +1,28 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {lowerSpatial} from './spatial.mjs';
++import {check} from './candidate/review.mjs';
++import {compileDesign,verifyCompiled,MATERIALS} from './palette-engine.mjs';
++const sha=b=>createHash('sha256').update(b).digest('hex');
++const room=(role,size,attach,opts={})=>({role,size,attach,finish:['smooth_stone','stone_bricks','spruce'],roof:['x','spruce',[[0,0],[50,2],[100,0]]],windows:[],furniture:[],...opts});
++const base={bounds:{width:32,height:20,depth:32},route:{entry:[0,'-z',3],exit:[2,'+x',3],width:3,material:'stone_bricks'},site:{base:4,material:'dirt',cap:'grass',margin:1},rooms:[room('entry',[8,6,8],null,{windows:[['+x',50,50,70,'glass']]}),room('reading',[8,7,8],[0,'+z',0,0,0],{roof:['z','gray_concrete',[[0,0],[50,2],[100,0]]],windows:[['-x',50,60,70,'glass']]}),room('gallery',[8,6,8],[1,'+x',0,0,0],{windows:[['-z',50,70,60,'glass']]})],court:{anchor:0,offset:[8,0],size:[8,8],material:'birch'},outdoor:[{end:'entry',role:'approach',width:5,material:'smooth_stone'},{end:'exit',role:'terrace',width:5,material:'birch'}],assumptions:[],explanation:'Hand-authored relative turn and court.'};
++function run(label,d){
++ const {lowered,report:layout}=lowerSpatial(d),b=Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(lowered)}}]}));
++ const o=check(b,sha(b),label,{requireGrounded:true}),scene=compileDesign(o.source);
++ assert.ok(verifyCompiled(o.source,scene));assert.equal(scene.worldContacts,0);assert.equal(o.report.grounding.floatingCells,0);
++ assert.deepEqual(layout.layout.map(r=>r[1]),d.rooms.map(r=>r.size));
++ assert.equal(o.report.verifiedBranches,layout.branches.length);
++ if(layout.court){const {o,s,material}=layout.court,cells=new Map(scene.primitives.map(p=>[p.slice(0,3).join(','),MATERIALS[p[3]]]));
++ for(let x=o[0];x<o[0]+s[0];x++)for(let z=o[2];z<o[2]+s[2];z++){
++ assert.equal(cells.get([x,o[1],z].join(',')),material);for(let y=o[1]+1;y<d.bounds.height;y++)assert.ok(!cells.has([x,y,z].join(',')),'COURT_SKY');
++ }}
++ for(const [suffix,v] of [['intent',d],['lowered',lowered],['source',o.source],['scene',scene]]){const f=new URL(label+'-'+suffix+'.json',import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(v,null,2),{flag:'wx'});}
++ console.log('SPATIAL_CASE',JSON.stringify({label,...layout,...o.report}));return {layout,o};
++}
++test('L turn, open court and two paved endpoints',()=>run('courtyard-L',base));
++test('branch with shared wall and independent window',()=>{const d=structuredClone(base);d.rooms.push(room('office',[6,6,6],[1,'-x',-1,0,0],{windows:[['-x',50,50,50,'glass']]}));run('branch-court',d);});
++test('U shape around courtyard',()=>{const d=structuredClone(base);d.rooms.push(room('studio',[8,6,8],[2,'-z',0,0,0],{windows:[['+x',50,60,60,'glass']]}));delete d.court;d.rooms[2].attach[2]=3;d.route.exit=[3,'-x',2];d.outdoor=d.outdoor.filter(f=>f.end==='entry');d.court={anchor:0,offset:[8,0],size:[3,8],material:'birch'};const {layout,o}=run('courtyard-U',d);const [x,y,z]=layout.anchors[1],c=layout.court;assert.ok(x>=c.o[0]&&x<c.o[0]+c.s[0]&&z>=c.o[2]&&z<c.o[2]+c.s[2]&&y===c.o[1]);assert.equal(o.report.verifiedCrossings,8);});
++test('turn with grade and offset',()=>{const d=structuredClone(base);delete d.court;d.rooms[1].attach=[0,'+z',2,1,1];d.rooms[2].attach=[1,'+x',2,-1,1];run('stepped-turn',d);});
++test('invalid overlaps and courtyard collisions rejected',()=>{const d=structuredClone(base);d.court.offset=[0,0];assert.throws(()=>lowerSpatial(d),/SPATIAL_COURT_OVERLAP/);const e=structuredClone(base);e.rooms[2].attach=[1,'-z',0,0,0];assert.throws(()=>lowerSpatial(e),/SPATIAL_ROOM_OVERLAP/);});
+--- /dev/null
++++ b/review_spatial.mjs
+@@ -0,0 +1,26 @@
++import assert from 'node:assert/strict';
++import {createHash} from 'node:crypto';
++import {lowerSpatial} from './spatial.mjs';
++import {check} from './candidate/review.mjs';
++import {compileDesign,MATERIALS} from './palette-engine.mjs';
++const sha=b=>createHash('sha256').update(b).digest('hex');
++export function reviewSpatial(bytes,responseSha,brief){
++ assert.ok(bytes.length<4194304&&sha(bytes)===responseSha,'SPATIAL_RESPONSE_SHA');
++ const packet=JSON.parse(bytes);
++ assert.ok(packet.choices?.length===1&&packet.choices[0].finish_reason==='stop','SPATIAL_INCOMPLETE');
++ const d=JSON.parse(packet.choices[0].message.content);
++ const {lowered,report:layout}=lowerSpatial(d);
++ const derived=Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(lowered)}}]}));
++ const result=check(derived,sha(derived),brief,{requireGrounded:true});
++ const scene=compileDesign(result.source),cells=new Map(scene.primitives.map(p=>[p.slice(0,3).join(','),MATERIALS[p[3]]]));
++ let courtCells=0;
++ if(layout.court){
++  const {o,s,material}=layout.court;
++  for(let x=o[0];x<o[0]+s[0];x++)for(let z=o[2];z<o[2]+s[2];z++){
++   assert.equal(cells.get([x,o[1],z].join(',')),material,'SPATIAL_COURT_FLOOR');
++   for(let y=o[1]+1;y<d.bounds.height;y++)assert.ok(!cells.has([x,y,z].join(',')),'SPATIAL_COURT_SKY');
++   courtCells++;
++  }
++ }
++ return {...result,scene,lowered,layout,rawResponseSha256:responseSha,derivedResponseSha256:sha(derived),courtCells};
++}
+--- /dev/null
++++ b/review_spatial.test.mjs
+@@ -0,0 +1,19 @@
++import fs from 'node:fs';
++import {test} from 'node:test';
++import assert from 'node:assert/strict';
++import {createHash} from 'node:crypto';
++import {reviewSpatial} from './review_spatial.mjs';
++const hash=b=>createHash('sha256').update(b).digest('hex');
++const wire=d=>Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++const read=n=>JSON.parse(fs.readFileSync(new URL(n,import.meta.url)));
++test('spatial review keeps raw and derived identity distinct and proves open court',()=>{
++ const b=wire(read('courtyard-U-intent.json')),r=reviewSpatial(b,hash(b),'Offline U courtyard');
++ assert.equal(r.rawResponseSha256,hash(b));assert.notEqual(r.rawResponseSha256,r.derivedResponseSha256);
++ assert.equal(r.courtCells,24);assert.equal(r.report.verifiedCrossings,8);
++ assert.throws(()=>reviewSpatial(b,'0'.repeat(64),'bad'),/SPATIAL_RESPONSE_SHA/);
++});
++test('an otherwise grounded mass obstructing the courtyard cannot pass',()=>{
++ const d=read('courtyard-L-intent.json');
++ d.masses=[['stone_bricks','solid',['room-base',0,[8,0,2]],[[0,3,[[0,0],[2,0],[2,2],[0,2]]]]]];
++ const b=wire(d);assert.throws(()=>reviewSpatial(b,hash(b),'Obstructed courtyard'),/SPATIAL_COURT_(FLOOR|SKY)/);
++});
+--- a/candidate/wall-preference.mjs
++++ b/candidate/wall-preference.mjs
+@@ -36,10 +36,22 @@
+  });
+  const recoverable=new Set(['WALL_INSERT_OVERLAP','WALL_RELIEF_BLOCKS_OPENING','WALL_RELIEF_REACHES_ANOTHER_ROOM','WALL_RELIEF_OUTSIDE_SITE']);
+  let attempts=0,last;
++ // An individually illegal window cannot become legal by adding other windows.
++ // Filter only in adaptive mode; preserve the old exact preference search.
++ if(adaptive)for(let i=0;i<options.length;i++){
++  options[i]=options[i].filter(a=>{
++   try{deriveWallInserts(doc,[a],network);return true;}
++   catch(e){if(!recoverable.has(e.message))throw e;last=e;return false;}
++  });
++  if(!options[i].length)throw last??Error('WALL_PREFERENCE_NO_PLACEMENT');
++ }
++ const minLoss=options.map((opts,i)=>Math.min(...opts.map(a=>unique[i][3]-a[3])));
++ const suffix=Array(options.length+1).fill(0);
++ for(let i=options.length-1;i>=0;i--)suffix[i]=suffix[i+1]+minLoss[i];
+  function search(i,chosen,remaining){
+   if(i===options.length)return {inserts:chosen,ops:deriveWallInserts(doc,chosen,network)};
+   for(const a of options[i]){
+-   const loss=unique[i][3]-a[3];if(loss>remaining)continue;
++   const loss=unique[i][3]-a[3];if(loss+(adaptive?suffix[i+1]:0)>remaining)continue;
+    if(++attempts>512)throw Error('WALL_PREFERENCE_SEARCH_BUDGET');
+    const b=[...chosen,a];
+    try{deriveWallInserts(doc,b,network);}catch(e){if(!recoverable.has(e.message))throw e;last=e;continue;}
+@@ -48,7 +60,7 @@
+  }
+  let result;
+  const maxLoss=adaptive?unique.reduce((n,a)=>n+(a[7]===undefined?a[3]-1:0),0):0;
+- for(let budget=0;budget<=maxLoss&&!result;budget++)result=search(0,[],budget);
++ for(let budget=adaptive?suffix[0]:0;budget<=maxLoss&&!result;budget++)result=search(0,[],budget);
+  if(!result)throw last??Error('WALL_PREFERENCE_NO_PLACEMENT');
+  const moved=result.inserts.filter((a,i)=>a[2]!==unique[i][2]).length;
+  const resized=result.inserts.filter((a,i)=>a[3]!==unique[i][3]).length;
+--- /dev/null
++++ b/make_spatial_schema.py
+@@ -0,0 +1,28 @@
++from pathlib import Path
++import json
++p=Path(__file__).parent
++schema=json.loads((p/'schema.json').read_text(encoding='utf8'))
++def integer(a,b):return dict(type='integer',minimum=a,maximum=b)
++def enum(*v):return dict(enum=list(v))
++def tup(*v):return dict(type='array',prefixItems=list(v),minItems=len(v),maxItems=len(v))
++def obj(props,optional=()):return dict(type='object',properties=props,required=[k for k in props if k not in optional],additionalProperties=False)
++props=schema['properties'];r=props['rooms']['items']['properties'];mat=r['finish']['prefixItems'][0];face=enum('-x','+x','-z','+z')
++for n in ['gap','grade','offset']:del r[n]
++r['attach']={'anyOf':[{'type':'null'},tup(integer(0,3),face,integer(-1,4),integer(-1,1),integer(-4,4))]}
++r['size']=tup(integer(5,20),integer(5,20),integer(5,20))
++r['roof']['prefixItems']=r['roof']['prefixItems'][:3];r['roof']['minItems']=r['roof']['maxItems']=3
++props['rooms']['items']['required']=list(r)
++props['route']=obj(dict(entry=tup(integer(0,3),face,integer(2,5)),exit=tup(integer(0,3),face,integer(2,5)),width=enum(1,3),material=mat))
++props['court']=obj(dict(anchor=integer(0,3),offset=tup(integer(-31,31),integer(-31,31)),size=tup(integer(3,20),integer(3,20)),material=mat))
++(p/'spatial-draft.schema.json').write_text(json.dumps(schema,ensure_ascii=False,separators=(',',':')),encoding='utf8')
++old=p.parent/'chat_relative_v4_20261206'/'validate_relative_schema.py'
++validator=old.read_text(encoding='utf8').split("if __name__=='__main__':")[0].replace("P/'schema.json'","P/'spatial-draft.schema.json'")
++(p/'validate_spatial_schema.py').write_text(validator+"""if __name__=='__main__':
++ for n in ['courtyard-L','branch-court','courtyard-U','stepped-turn']:
++  validate(SCHEMA,json.loads((P/(n+'-intent.json')).read_text(encoding='utf8')))
++  print('SCHEMA_PASS',n)
++""",encoding='utf8')
++prompt="""Design a coherent original building with 1–4 rooms and an exterior-to-exterior route. Use relative room attachments, not global positions. The first room attach is null; each subsequent attach=[earlierRoomIndex,face,gap,grade,lateralOffset]. Face is -x/+x/-z/+z in the earlier room frame; gap=-1 shares one wall, 0 adjacent separate walls, 1–4 empty cells. Grade -1..1; shared wall must have equal floor heights. Offset is lateral center shift -4..4. Example attach [0,"+z",0,0,0] then [1,"+x",0,0,0] makes a turn; use only when appropriate. Every room on the main path is an ancestor of exit room; branch rooms must attach directly to a main-path room by a shared wall. No loop or disconnected room. 
++Route entry/exit=[roomIndex,face,distance], entry room 0, distances 2–5, width 1 or 3. Keep route and portal width feasible; choose exit facing a useful outdoor destination. Bounds width/depth <=32, height<=20; room size XYZ each >=5, max20. Room sizes and relative offsets are exact; MAB centers the whole layout. Finish=[floor,wall,ceiling]. Roof=[axis,material,[[percent,rise],...]]; 2–4 increasing percentages 0..100, rise 0–4 with at least one zero; MAB fits to room. First floor Y=site.base (1–8); site material, cap, margin 0–4. Window=[face,positionPercent,widthPercent,heightPercent,material]; flexible width, choose exposed walls away from doors. Furniture=[[xPercent,zPercent],[X,Y,Z],material]; exact size, flexible floor location. Optional outdoor pads [objects {end:"entry"|"exit",role,width,material}] fit outside endpoint wall. Optional court={anchor:roomIndex,offset:[dx,dz],size:[width,depth],material} from room origin, preserve open sky and floor; choose exit facing court if access is required. Optional masses anchored to room-base: [material,"solid"|"shell",["room-base",index,[dx,dy,dz]],bands] with bands=[relativeBottomY,height,[[x,z],...]] simple polygon, successive bands touch and overlap. Do not obstruct courtyard, windows, rooms, or route. Vary architectural volume and materials deliberately, not by adding arbitrary decoration. Output only complete JSON. Available materials: """+', '.join(x['id'] for x in json.loads((p/'materials.json').read_text(encoding='utf8')))+'.'
++(p/'spatial-draft.prompt.json').write_text(json.dumps({'system':prompt},ensure_ascii=False,indent=2),encoding='utf8')
++print('DRAFT_PROMPT_CHARS',len(prompt))
+--- /dev/null
++++ b/validate_spatial_schema.py
+@@ -0,0 +1,38 @@
++import json,hashlib,sys
++from pathlib import Path
++P=Path(__file__).parent
++SCHEMA=json.loads((P/'spatial-draft.schema.json').read_text(encoding='utf8'))
++def validate(s,v,path='$'):
++ def need(ok,msg):
++  if not ok:raise ValueError(path+': '+msg)
++ if 'anyOf' in s:
++  for option in s['anyOf']:
++   try:validate(option,v,path);break
++   except ValueError:pass
++  else:raise ValueError(path+': anyOf')
++ if 'const' in s:need(v==s['const'],'const')
++ if 'enum' in s:need(v in s['enum'],'enum')
++ t=s.get('type')
++ if t=='object':
++  need(isinstance(v,dict),'object')
++  props=s['properties'];need(set(s.get('required',[]))<=set(v),'required')
++  if s.get('additionalProperties') is False:need(set(v)<=set(props),'unknown property')
++  for k,x in v.items():
++   if k in props:validate(props[k],x,path+'.'+k)
++ elif t=='array':
++  need(isinstance(v,list),'array');need(s.get('minItems',0)<=len(v)<=s.get('maxItems',10**8),'array length')
++  for i,x in enumerate(v):
++   pref=s.get('prefixItems',[])
++   if i<len(pref):validate(pref[i],x,path+'['+str(i)+']')
++   elif isinstance(s.get('items'),dict):validate(s['items'],x,path+'['+str(i)+']')
++ elif t=='integer':
++  need(type(v) is int,'integer');need(s.get('minimum',-10**10)<=v<=s.get('maximum',10**10),'integer bound')
++ elif t=='string':
++  need(isinstance(v,str),'string');need(len(v)<=s.get('maxLength',10**8),'string length')
++ elif t=='null':need(v is None,'null')
++ elif t=='boolean':need(type(v) is bool,'boolean')
++ elif t is not None:raise ValueError(path+': unknown type '+t)
++if __name__=='__main__':
++ for n in ['courtyard-L','branch-court','courtyard-U','stepped-turn']:
++  validate(SCHEMA,json.loads((P/(n+'-intent.json')).read_text(encoding='utf8')))
++  print('SCHEMA_PASS',n)
+--- /dev/null
++++ b/spatial_preview.py
+@@ -0,0 +1,29 @@
++from pathlib import Path
++import json,sys,tkinter as tk,math
++from PIL import Image,ImageDraw
++p=Path(__file__).parent
++sys.path.insert(0,str(p.parent/'chat_portal_approach_20261206'))
++from app.preview import VoxelPreview
++from app.gpu_viewer import render_offline_html
++palette=[x['color'] for x in json.loads((p/'materials.json').read_text(encoding='utf8'))]
++root=tk.Tk();root.attributes('-alpha',.01);root.geometry('640x420-4000+0')
++v=VoxelPreview(root);v.pack(fill='both',expand=True);root.update()
++labels=['courtyard-L','branch-court','stepped-turn','courtyard-U']
++sheet=Image.new('RGB',(1280,1260),'#f2f5f8')
++def draw(label,n):
++ items=v.find_withtag('geometry');assert items
++ img=Image.new('RGB',(640,420),'#f2f5f8');d=ImageDraw.Draw(img)
++ for item in items:
++  q=v.coords(item);d.polygon(list(zip(q[::2],q[1::2])),fill=v.itemcget(item,'fill'))
++ d.rectangle((0,0,640,28),fill='#e9edf2');d.text((12,8),label,fill='#17212b')
++ sheet.paste(img,((n%2)*640,(n//2)*420));print(label,len(items))
++try:
++ for i,label in enumerate(labels):
++  scene=json.loads((p/(label+'-scene.json')).read_text(encoding='utf8'));scene['previewPalette']=palette;scene['previewLabel']=label
++  f=p/(label+'-preview.html')
++  with f.open('x',encoding='utf8') as a:a.write(render_offline_html(scene))
++  v.show(scene);root.update();draw(label,i)
++ v.angle+=math.pi;v.draw();root.update();draw('courtyard-U opposite view',4)
++ v.elevation=math.radians(65);v.draw();root.update();draw('courtyard-U top view',5)
++ with (p/'spatial-comparison.png').open('xb') as f:sheet.save(f,format='PNG')
++finally:root.destroy()
