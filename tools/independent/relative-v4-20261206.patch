@@ -1,0 +1,272 @@
+--- /dev/null
++++ b/relative.mjs
+@@ -0,0 +1,111 @@
++import assert from 'node:assert/strict';
++import {MATERIALS} from './candidate/materials.mjs';
++import {lowerOrderedNetwork} from './candidate/ordered-network.mjs';
++import {resolveConnectionGraph} from './candidate/connection-graph.mjs';
++const int=(x,a,b)=>Number.isSafeInteger(x)&&x>=a&&x<=b;
++const tuple=(a,n)=>Array.isArray(a)&&a.length===n;
++const fields=(o,n)=>o&&typeof o==='object'&&!Array.isArray(o)&&Object.keys(o).sort().join(',')===n;
++const mat=x=>MATERIALS.includes(x);
++const need=(v,m)=>assert.ok(v,'RELATIVE_'+m);
++const pct=x=>int(x,0,100);
++// AI supplies relative shape, not global coordinates. No silent size shrink.
++export function lowerRelative(doc){
++ need(doc&&Object.keys(doc).every(k=>['assumptions','bounds','explanation','rooms','route','site','outdoor','masses'].includes(k))&&['assumptions','bounds','explanation','rooms','route','site'].every(k=>Object.hasOwn(doc,k)),'FIELDS');
++ const {bounds,route,rooms,site}=doc;
++ need(fields(bounds,'depth,height,width')&&int(bounds.width,8,32)&&int(bounds.height,8,20)&&int(bounds.depth,8,32),'BOUNDS');
++ need(fields(route,'approach,direction,material,width')&&['+x','-x','+z','-z'].includes(route.direction)&&[1,3].includes(route.width)&&mat(route.material)&&tuple(route.approach,2)&&route.approach.every(v=>int(v,2,5)),'ROUTE');
++ need(fields(site,'base,cap,margin,material')&&int(site.base,1,8)&&mat(site.cap)&&mat(site.material)&&int(site.margin,0,4),'SITE');
++ need(Array.isArray(rooms)&&rooms.length>=1&&rooms.length<=4,'ROOMS');
++ const a=route.direction[1]==='x'?0:2,c=2-a,sign=route.direction[0]==='+'?1:-1;
++ const lim=[bounds.width,bounds.height,bounds.depth],width=route.width;
++ let u=route.approach[0]+1,v=0,y=site.base;
++ const layout=[],roofSpecs=[],facade=[],details=[],roles=[];
++ for(const [i,r] of rooms.entries()){
++  need(fields(r,'finish,furniture,gap,grade,offset,role,roof,size,windows'),'ROOM_FIELDS');
++  need(typeof r.role==='string'&&r.role.length>0&&r.role.length<=60,'ROLE');
++  need(tuple(r.size,3)&&int(r.size[a],5,20)&&int(r.size[c],width+2,20)&&int(r.size[1],5,16),'ROOM_SIZE');
++  need(tuple(r.finish,3)&&r.finish.every(mat)&&int(r.gap,0,4)&&int(r.grade,-1,1)&&int(r.offset,-4,4),'ROOM_INTENT');
++  if(i===0)need(r.gap===0&&r.grade===0&&r.offset===0,'FIRST_ROOM_RELATION');
++  else{u+=r.gap;v+=r.offset;y+=r.grade;}
++  need(y>=1&&y+r.size[1]<=lim[1],'ROOM_HEIGHT');
++  // Cross offset is relative center, not corner; exact dimensions retained.
++  const o=[0,y,0];o[a]=sign===1?u:lim[a]-u-r.size[a];
++  o[c]=v+Math.floor((lim[c]-r.size[c])/2);
++  layout.push([o,[...r.size],...r.finish]);roles.push(r.role);
++  u+=r.size[a];
++  need(o[a]>=0&&o[a]+r.size[a]<=lim[a],'LONGITUDINAL_EXTENT');
++  need(tuple(r.roof,4)&&['x','z'].includes(r.roof[0])&&mat(r.roof[1])&&Array.isArray(r.roof[2])&&r.roof[2].length>=2&&r.roof[2].length<=4&&r.roof[2].every((p,j)=>tuple(p,2)&&pct(p[0])&&int(p[1],0,4)&&(!j||p[0]>r.roof[2][j-1][0]))&&r.roof[2][0][0]===0&&r.roof[2].at(-1)[0]===100&&Math.min(...r.roof[2].map(p=>p[1]))===0&&int(r.roof[3],0,1),'ROOF_INTENT');
++  roofSpecs.push(r.roof);
++  need(Array.isArray(r.windows)&&r.windows.length<=3&&Array.isArray(r.furniture)&&r.furniture.length<=3,'DETAIL_LIST');
++  for(const w of r.windows){
++   need(tuple(w,5)&&['-x','+x','-z','+z'].includes(w[0])&&pct(w[1])&&int(w[2],1,100)&&int(w[3],1,100)&&mat(w[4]),'WINDOW');
++   const span=r.size[w[0][1]==='x'?2:0]-2, h=r.size[1]-3;
++   facade.push([i,w[0],w[1],Math.max(1,Math.round(span*w[2]/100)),2,Math.max(1,Math.round(h*w[3]/100)),w[4]]);
++  }
++  for(const f of r.furniture){
++   need(tuple(f,3)&&tuple(f[0],2)&&f[0].every(pct)&&tuple(f[1],3)&&f[1].every(n=>int(n,1,8))&&mat(f[2]),'FURNITURE');
++   const available=r.size.map((n,j)=>n-2-f[1][j]);need(available.every(n=>n>=0),'FURNITURE_SIZE');
++   details.push([i,[Math.round(available[0]*f[0][0]/100),0,Math.round(available[2]*f[0][1]/100)],f[1],f[2]]);
++  }
++ }
++ need(u+route.approach[1]+1<=lim[a],'SITE_LENGTH');
++ // Translate the entire chain as a unit only; offsets/dimensions stay exact.
++ const lo=Math.min(...layout.map(r=>r[0][c])),hi=Math.max(...layout.map(r=>r[0][c]+r[1][c]));
++ need(hi-lo+2<=lim[c],'SITE_WIDTH');
++ const shift=Math.max(1-lo,Math.min(0,lim[c]-1-hi));
++ for(const r of layout)r[0][c]+=shift;
++ const first=layout[0],last=layout.at(-1);
++ const outside=(r,s,d)=>{const p=[...r[0]];p[a]+=s>0?r[1][a]-1+d:-d;p[c]+=Math.floor((r[1][c]-1)/2);return p;};
++ const start=outside(first,-sign,route.approach[0]),end=outside(last,sign,route.approach[1]);
++ const network={width,material:route.material,sequence:[start,...layout.map((_,i)=>i),end],facadePlacement:'adaptive'};
++ // Solve/verify all room relations before any SOURCE geometry.
++ resolveConnectionGraph(layout,lowerOrderedNetwork(network,layout,bounds),bounds,{enforceShell:true});
++ const floorRuns=[];
++ // Derive ground exactly under the rooms and all approach/connector spans.
++ const anchors=[[start[a],start[1]],...[...layout].flatMap(([o,s])=>[[o[a],o[1]],[o[a]+s[a]-1,o[1]]]),[end[a],end[1]]].sort((a,b)=>a[0]-b[0]);
++ const acrossLo=Math.max(0,Math.min(...layout.map(r=>r[0][c]),start[c]-(width>>1),end[c]-(width>>1))-site.margin);
++ const acrossHi=Math.min(lim[c],Math.max(...layout.map(r=>r[0][c]+r[1][c]),start[c]+(width>>1)+1,end[c]+(width>>1)+1)+site.margin);
++ for(let x=anchors[0][0],j=0;x<=anchors.at(-1)[0];x++){
++  while(j+1<anchors.length-1&&x>anchors[j+1][0])j++;
++  const [t,h]=anchors[j],[T,H]=anchors[j+1];
++  const top=T===t?h:Math.floor(h+(H-h)*(x-t)/(T-t));
++  const previous=floorRuns.at(-1);
++  if(previous&&previous.top===top)previous.end=x;else floorRuns.push({start:x,end:x,top});
++ }
++ const ops=[];
++ for(const {start,end,top} of floorRuns){
++  const o=[0,0,0],s=[1,top,1];o[a]=start;o[c]=acrossLo;s[a]=end-start+1;s[c]=acrossHi-acrossLo;
++  ops.push(['box','+',site.material,o,s]);
++  ops.push(['box','+',site.cap,[o[0],top-1,o[2]],[s[0],1,s[2]]]);
++ }
++ // Optional named exterior endpoints: a real floor surface, not merely a marker.
++ const outdoor=doc.outdoor??[];
++ need(Array.isArray(outdoor)&&outdoor.length<=2,'OUTDOOR_LIST');
++ const used=new Set();
++ for(const f of outdoor){
++  need(fields(f,'end,material,role,width')&&['entry','exit'].includes(f.end)&&!used.has(f.end)&&typeof f.role==='string'&&f.role.length>0&&f.role.length<=60&&mat(f.material)&&int(f.width,width,20),'OUTDOOR');
++  used.add(f.end);
++  const r=f.end==='entry'?first:last,anchor=f.end==='entry'?start:end,normal=f.end==='entry'?-sign:sign;
++  const wall=r[0][a]+(normal>0?r[1][a]-1:0);
++  const o=[...anchor],size=[1,1,1];o[a]=Math.min(anchor[a],wall+normal);size[a]=Math.abs(anchor[a]-wall);
++  o[c]=anchor[c]-Math.floor((f.width-1)/2);size[c]=f.width;
++  need(o[c]>=acrossLo&&o[c]+size[c]<=acrossHi,'OUTDOOR_GROUND_WIDTH');
++  ops.push(['box','+',f.material,o,size]);
++ }
++ const masses=doc.masses??[];
++ need(Array.isArray(masses)&&masses.length<=3&&masses.every(m=>tuple(m,4)&&Array.isArray(m[2])&&m[2][0]==='room-base'&&int(m[2][1],0,rooms.length-1)),'MASS_RELATIVE_ANCHOR');
++ const form=[];
++ for(const [i,[axis,material,points,overhang]] of roofSpecs.entries()){
++  const [o,s]=layout[i],r=axis==='x'?0:2,t=2-r;
++  // Allow eaves across the route only; never overlap adjacent room roofs.
++  const e=overhang;
++  need((e===0||r===a)&&o[t]>=e&&o[t]+s[t]+e<=lim[t],'ROOF_OVERHANG_FITS');
++  const anch=[0,-1,0];anch[t]=-e;
++  const stations=points.map(([pct,h])=>[Math.round((s[r]-1)*pct/100),0,h,s[t]+2*e,1]);
++  need(stations.every((v,j)=>!j||v[0]>stations[j-1][0]),'ROOF_SAMPLE_RESOLUTION');
++  need(o[1]+s[1]+Math.max(...points.map(p=>p[1]))<=lim[1],'ROOF_HEIGHT');
++  form.push(['joined-profile','+',material,axis,['room-top',i,anch],stations]);
++ }
++ const lowered={network,assumptions:doc.assumptions,explanation:doc.explanation,design:{bounds,rooms:layout,form,ops},landforms:[],facade,details,masses,detailsPlacement:'adaptive',foundation:'bounded'};
++ return {lowered,report:{roles,layout,anchors:[start,end],groundRuns:floorRuns.length,roofProfiles:form.length,outdoor:outdoor.map(f=>({end:f.end,role:f.role,width:f.width})),massCount:masses.length}};
++}
+--- /dev/null
++++ b/relative.test.mjs
+@@ -0,0 +1,52 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {lowerRelative} from './relative.mjs';
++import {check} from './candidate/review.mjs';
++import {compileDesign,verifyCompiled,MATERIALS} from './palette-engine.mjs';
++const sha=b=>createHash('sha256').update(b).digest('hex');
++const wire=d=>Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++const room=(role,size,opts={})=>({role,size,finish:['smooth_stone','stone_bricks','spruce'],gap:0,grade:0,offset:0,roof:['x','spruce',[[0,0],[50,2],[100,0]],0],windows:[['+x',50,40,60,'glass']],furniture:[[[0,0],[2,1,2],'oak_log']],...opts});
++const base={bounds:{width:32,height:20,depth:32},route:{direction:'+z',width:3,material:'stone_bricks',approach:[3,3]},site:{base:4,material:'dirt',cap:'grass',margin:2},rooms:[room('entry',[8,6,8]),room('reading',[10,7,10],{gap:2,grade:1,offset:1,roof:['x','gray_concrete',[[0,0],[40,2],[100,1]],0]})],assumptions:[],explanation:'Relative hand-authored spatial intent'};
++function run(label,d){
++ const {lowered,report:layout}=lowerRelative(d);
++ const b=wire(lowered),o=check(b,sha(b),'Relative hand-authored '+label,{requireGrounded:true}),s=compileDesign(o.source);
++ assert.ok(verifyCompiled(o.source,s));assert.equal(s.worldContacts,0);assert.equal(o.report.grounding.floatingCells,0);
++ assert.ok(o.report.verifiedCrossings>=2);
++ assert.equal(o.report.detailCells,d.rooms.flatMap(r=>r.furniture).reduce((n,f)=>n+f[1].reduce((a,b)=>a*b,1),0));
++ assert.deepEqual(layout.layout.map(r=>r[1]),d.rooms.map(r=>r.size));
++ console.log('RELATIVE_CASE',JSON.stringify({label,...layout,...o.report,materials:[...new Set(s.primitives.map(p=>MATERIALS[p[3]]))]}));
++ for(const [suffix,v] of [['intent',d],['lowered',lowered],['source',o.source],['scene',s]]){
++ const f=new URL(label+'-'+suffix+'.json',import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(v,null,2),{flag:'wx'});
++ }
++ return {layout,o};
++}
++test('relative library with two rooms, offset and grade',()=>run('library-relative',base));
++test('reverse orientation preserves authored sizes',()=>{const d=structuredClone(base);d.route.direction='-z';d.rooms[1].grade=-1;run('reverse-relative',d);});
++test('perpendicular axis and one room',()=>{const d=structuredClone(base);d.route.direction='+x';d.rooms=[room('workshop',[10,6,9],{roof:['z','spruce',[[0,0],[40,2],[100,0]],0],windows:[['+z',50,60,60,'glass']]})];run('workshop-relative',d);});
++test('three rooms preserve sequence without coordinates',()=>{const d=structuredClone(base);d.rooms=[room('entry',[8,5,6]),room('gallery',[9,6,6],{gap:1,offset:1}),room('studio',[10,7,6],{gap:1,offset:-1,grade:1})];run('gallery-relative',d);});
++test('impossible chain, furniture and roof are rejected rather than shrunk',()=>{
++ const d=structuredClone(base);d.rooms[1].size[2]=20;assert.throws(()=>lowerRelative(d),/RELATIVE_SITE_LENGTH|RELATIVE_LONGITUDINAL_EXTENT/);
++ const e=structuredClone(base);e.rooms[0].furniture[0][1]=[8,1,8];assert.throws(()=>lowerRelative(e),/RELATIVE_FURNITURE_SIZE/);
++ const f=structuredClone(base);f.bounds.height=10;assert.throws(()=>lowerRelative(f),/RELATIVE_ROOM_HEIGHT|RELATIVE_ROOF_HEIGHT/);
++});
++test('latest genuine original unchanged and rejected',()=>{
++ const b=fs.readFileSync(new URL('../chat_integrated_v4_20261206/genuine-job/qwen4-original-response.json',import.meta.url));
++ assert.equal(sha(b),'c1b587cf674776e1b8a4f428c11ec936019efa6c9470506a8049a9e52f927df9');
++ assert.throws(()=>check(b,sha(b),'Original library'),/ORDERED_UNCONNECTED_ROOM/);
++});
++
++test('named outdoor terrace and polygon wing in the same relative design',()=>{
++ const d=structuredClone(base);
++ d.outdoor=[{end:'entry',role:'road approach',width:5,material:'smooth_stone'},{end:'exit',role:'reading terrace',width:9,material:'birch'}];
++ d.masses=[['sandstone','solid',['room-base',0,[-2,0,2]],[[0,3,[[0,0],[2,0],[3,2],[2,4],[0,4]]],[3,1,[[1,0],[2,0],[2,3],[1,3]]]]]];
++ const {layout,o}=run('terrace-wing-relative',d);
++ assert.equal(layout.outdoor.length,2);assert.equal(o.report.verifiedCrossings,4);assert.ok(o.report.massingParts>0);
++ const scene=compileDesign(o.source),cells=new Map(scene.primitives.map(p=>[p.slice(0,3).join(','),MATERIALS[p[3]]]));
++ const [x,y,z]=layout.anchors[1];for(let dx=-4;dx<=4;dx++)for(let dz=-2;dz<=0;dz++)assert.equal(cells.get([x+dx,y,z+dz].join(',')),'birch');
++});
++test('outdoor width and impossible eave stay strict',()=>{
++ const d=structuredClone(base);d.outdoor=[{end:'exit',role:'terrace',width:20,material:'birch'}];assert.throws(()=>lowerRelative(d),/RELATIVE_OUTDOOR_GROUND_WIDTH/);
++ const e=structuredClone(base);e.rooms[0].roof[3]=1;assert.throws(()=>lowerRelative(e),/RELATIVE_ROOF_OVERHANG_FITS/);
++});
+--- /dev/null
++++ b/make_relative_schema.py
+@@ -0,0 +1,27 @@
++from pathlib import Path
++import json,shutil
++p=Path(__file__).parent
++ids=[x['id'] for x in json.loads((p/'materials.json').read_text(encoding='utf8'))]
++def integer(a,b):return dict(type='integer',minimum=a,maximum=b)
++def enum(*x):return dict(enum=list(x))
++def arr(x,a,b):return dict(type='array',items=x,minItems=a,maxItems=b)
++def tup(*x):return dict(type='array',prefixItems=list(x),minItems=len(x),maxItems=len(x))
++def obj(props,optional=()):return dict(type='object',properties=props,required=[k for k in props if k not in optional],additionalProperties=False)
++mat=enum(*ids);pct=integer(0,100);role=dict(type='string',maxLength=60);face=enum('-x','+x','-z','+z');xyz=tup(integer(-31,31),integer(-19,19),integer(-31,31))
++room=obj(dict(role=role,size=tup(integer(3,20),integer(5,16),integer(3,20)),finish=tup(mat,mat,mat),gap=integer(0,4),grade=integer(-1,1),offset=integer(-4,4),roof=tup(enum('x','z'),mat,arr(tup(pct,integer(0,4)),2,4),integer(0,1)),windows=arr(tup(face,pct,integer(1,100),integer(1,100),mat),0,3),furniture=arr(tup(tup(pct,pct),tup(*[integer(1,8)]*3),mat),0,3)))
++schema=obj(dict(bounds=obj(dict(width=integer(8,32),height=integer(8,20),depth=integer(8,32))),route=obj(dict(direction=face,width=enum(1,3),material=mat,approach=tup(integer(2,5),integer(2,5)))),site=obj(dict(base=integer(1,8),material=mat,cap=mat,margin=integer(0,4))),rooms=arr(room,1,4),outdoor=arr(obj(dict(end=enum('entry','exit'),role=role,width=integer(1,20),material=mat)),0,2),masses=arr(tup(mat,enum('solid','shell'),tup(dict(const='room-base'),integer(0,3),xyz),arr(tup(integer(-19,19),integer(1,20),arr(tup(integer(-32,32),integer(-32,32)),3,8)),1,4)),0,3),assumptions=arr(dict(type='string',maxLength=180),0,4),explanation=dict(type='string',maxLength=320)),('outdoor','masses'))
++(p/'schema.json').write_text(json.dumps(schema,ensure_ascii=False,separators=(',',':')),encoding='utf8')
++prompt="""Design one original enclosed building and its outdoor approach, for the user's purpose and site. Describe spatial relationships and architectural form, NOT global room positions, path coordinates, ground coordinates, door positions or repeated wall boxes. MAB computes them. Use the relative format below. This lane supports 1–4 rooms in a traversed sequence, not arbitrary room graphs or open landscape-only works. Do not force this lane onto incompatible briefs.
++bounds: width=X,height=Y,depth=Z within 32x20x32. route.direction is +x/-x/+z/-z, width 1 or 3, material, approach [entryDistance,exitDistance] in 2–5 blocks. room array order IS the mandatory path, e.g. entry hall then reading room. Each room has role, size [X,Y,Z], finish [floor,wall,ceiling], gap (empty blocks from previous room, 0–4), grade (relative floor change -1/0/1), offset (relative lateral center shift -4..4). First room gap/grade/offset must all be zero. Ensure route-direction sum of room lengths + gaps + approach distances + 2 <= corresponding canvas length. Route-axis room length >=5, cross width >= route width +2, height >=5; enough overlapping side span between successive rooms. Never invent room coordinates.
++site.base is first room floor Y (1–8); material and cap are terrain body/surface; margin is preferred extra lateral terrain width, 0–4. Terrain is generated from ground to room floors and both approaches, within bounds. Roof height plus floor and room height must fit Y. roof=[profileAxis,material,[[percent,rise],...],eave] with 2–4 increasing samples from percent 0 to 100, at least one rise zero; rise 0–4, connected step slopes; eave 0 or 1 across roof profile, only nonzero if profile axis equals route axis. Example: ["x","spruce",[[0,0],[50,2],[100,0]],0]. Vary room heights, offsets, shapes and roof profiles with purpose; do not just decorate boxes.
++windows=[face,positionPercent,widthPercent,heightPercent,material] tuples, up to 3 per room. Fractions of usable wall width and height, positions and widths are preferences; exact user requirements must not use this flexible lane. Choose exterior sides away from route doors. furniture=[[xPercent,zPercent],[width,height,depth],material] tuples, up to 3 per room; floor placement and horizontal preference, exact dimensions, MAB relocates within legal area. Empty arrays valid. Optional outdoor=[{end:"entry" or "exit",role,width,material}], at most two, real paved floor between respective room wall and route endpoint; width >= route width and must fit terrain. Include exit terrace when requested. Optional masses: up to three [material,"solid" or "shell",["room-base",index,[dx,dy,dz]],bands]. Each band=[relativeBottomY,height,[[x,z],...]] simple ordered polygon of 3–8 local vertices. Adjacent bands touch vertically and overlap in plan. Use coherent nonrectangular wings and tiered masses if appropriate, not a genre template; attach to ground, preserve windows and routes. Explain intended use and actual features; do not claim unprovided conditions. Return complete JSON only.
++Example room syntax: {"role":"reading","size":[10,7,10],"finish":["smooth_stone","stone_bricks","spruce"],"gap":2,"grade":1,"offset":1,"roof":["x","gray_concrete",[[0,0],[40,2],[100,1]],0],"windows":[["+x",50,40,60,"glass"]],"furniture":[[[0,0],[2,1,2],"oak_log"]]}. It is syntax, not a mandatory design. Available material IDs: """+', '.join(ids)+'.'
++(p/'prompt.json').write_text(json.dumps(dict(system=prompt),ensure_ascii=False,indent=2),encoding='utf8')
++old=p.parent/'chat_integrated_v4_20261206'/'validate_schema.py'
++s=old.read_text(encoding='utf8').split("if __name__=='__main__':")[0]
++(p/'validate_relative_schema.py').write_text(s+"""if __name__=='__main__':
++ for f in sorted(P.glob('*-intent.json')):
++  validate(SCHEMA,json.loads(f.read_text(encoding='utf8')))
++  print('SCHEMA_PASS',f.name)
++ print('PROMPT_CHARS',len(json.loads((P/'prompt.json').read_text(encoding='utf8'))['system']))
++""",encoding='utf8')
+--- /dev/null
++++ b/validate_relative_schema.py
+@@ -0,0 +1,39 @@
++import json,hashlib,sys
++from pathlib import Path
++P=Path(__file__).parent
++SCHEMA=json.loads((P/'schema.json').read_text(encoding='utf8'))
++def validate(s,v,path='$'):
++ def need(ok,msg):
++  if not ok:raise ValueError(path+': '+msg)
++ if 'anyOf' in s:
++  for option in s['anyOf']:
++   try:validate(option,v,path);break
++   except ValueError:pass
++  else:raise ValueError(path+': anyOf')
++ if 'const' in s:need(v==s['const'],'const')
++ if 'enum' in s:need(v in s['enum'],'enum')
++ t=s.get('type')
++ if t=='object':
++  need(isinstance(v,dict),'object')
++  props=s['properties'];need(set(s.get('required',[]))<=set(v),'required')
++  if s.get('additionalProperties') is False:need(set(v)<=set(props),'unknown property')
++  for k,x in v.items():
++   if k in props:validate(props[k],x,path+'.'+k)
++ elif t=='array':
++  need(isinstance(v,list),'array');need(s.get('minItems',0)<=len(v)<=s.get('maxItems',10**8),'array length')
++  for i,x in enumerate(v):
++   pref=s.get('prefixItems',[])
++   if i<len(pref):validate(pref[i],x,path+'['+str(i)+']')
++   elif isinstance(s.get('items'),dict):validate(s['items'],x,path+'['+str(i)+']')
++ elif t=='integer':
++  need(type(v) is int,'integer');need(s.get('minimum',-10**10)<=v<=s.get('maximum',10**10),'integer bound')
++ elif t=='string':
++  need(isinstance(v,str),'string');need(len(v)<=s.get('maxLength',10**8),'string length')
++ elif t=='null':need(v is None,'null')
++ elif t=='boolean':need(type(v) is bool,'boolean')
++ elif t is not None:raise ValueError(path+': unknown type '+t)
++if __name__=='__main__':
++ for f in sorted(P.glob('*-intent.json')):
++  validate(SCHEMA,json.loads(f.read_text(encoding='utf8')))
++  print('SCHEMA_PASS',f.name)
++ print('PROMPT_CHARS',len(json.loads((P/'prompt.json').read_text(encoding='utf8'))['system']))
+--- /dev/null
++++ b/relative_preview.py
+@@ -0,0 +1,28 @@
++from pathlib import Path
++import json,sys,tkinter as tk,math
++from PIL import Image,ImageDraw
++p=Path(__file__).parent
++sys.path.insert(0,str(p.parent/'chat_portal_approach_20261206'))
++from app.preview import VoxelPreview
++from app.gpu_viewer import render_offline_html
++palette=[x['color'] for x in json.loads((p/'materials.json').read_text(encoding='utf8'))]
++root=tk.Tk();root.attributes('-alpha',.01);root.geometry('640x420-4000+0')
++v=VoxelPreview(root);v.pack(fill='both',expand=True);root.update()
++labels=['library-relative','reverse-relative','workshop-relative','gallery-relative','terrace-wing-relative']
++sheet=Image.new('RGB',(1280,1260),'#f2f5f8')
++def draw(label,n):
++ items=v.find_withtag('geometry');assert items
++ img=Image.new('RGB',(640,420),'#f2f5f8');d=ImageDraw.Draw(img)
++ for item in items:
++  q=v.coords(item);d.polygon(list(zip(q[::2],q[1::2])),fill=v.itemcget(item,'fill'))
++ d.rectangle((0,0,640,28),fill='#e9edf2');d.text((12,8),label,fill='#17212b')
++ sheet.paste(img,((n%2)*640,(n//2)*420));print(label,len(items))
++try:
++ for i,label in enumerate(labels):
++  scene=json.loads((p/(label+'-scene.json')).read_text(encoding='utf8'));scene['previewPalette']=palette;scene['previewLabel']=label
++  f=p/(label+'-preview.html')
++  with f.open('x',encoding='utf8') as a:a.write(render_offline_html(scene))
++  v.show(scene);root.update();draw(label,i)
++ v.angle+=math.pi;v.draw();root.update();draw('terrace-wing opposite view',5)
++ with (p/'relative-comparison.png').open('xb') as f:sheet.save(f,format='PNG')
++finally:root.destroy()
