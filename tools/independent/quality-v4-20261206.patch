@@ -1,0 +1,195 @@
+--- /dev/null
++++ b/candidate/grounding.mjs
+@@ -0,0 +1,23 @@
++import assert from 'node:assert/strict';
++export function inspectGrounding(primitives){
++ const cells=new Map(primitives.map(p=>[p.slice(0,3).join(','),p]));
++ assert.equal(cells.size,primitives.length,'GROUND_DUPLICATE');
++ const seen=new Set(),floating=[];
++ for(const [k,p] of cells){
++  if(seen.has(k))continue;
++  const q=[p];seen.add(k);let rooted=false;
++  const lo=p.slice(0,3),hi=[...lo],materials=new Map();
++  for(let i=0;i<q.length;i++){
++   const [x,y,z,m]=q[i];if(y===0)rooted=true;
++   for(let a=0;a<3;a++){lo[a]=Math.min(lo[a],q[i][a]);hi[a]=Math.max(hi[a],q[i][a]);}
++   materials.set(m,(materials.get(m)??0)+1);
++   for(const v of [[x-1,y,z],[x+1,y,z],[x,y-1,z],[x,y+1,z],[x,y,z-1],[x,y,z+1]]){
++    const k=v.join(',');if(cells.has(k)&&!seen.has(k)){seen.add(k);q.push(cells.get(k));}
++   }
++  }
++  if(!rooted)floating.push({cells:q.length,min:lo,max:hi,materials:[...materials.entries()].sort((a,b)=>a[0]-b[0])});
++ }
++ floating.sort((a,b)=>b.cells-a.cells||a.min.join(',').localeCompare(b.min.join(',')));
++ return {floatingCells:floating.reduce((n,g)=>n+g.cells,0),floatingGroups:floating.length,components:floating.slice(0,16)};
++}
++export function requireGrounding(primitives){const r=inspectGrounding(primitives);assert.equal(r.floatingCells,0,'GROUND_FLOATING '+JSON.stringify(r));return r;}
+--- a/candidate/review.mjs
++++ b/candidate/review.mjs
+@@ -16,11 +16,12 @@
+ import {allocateWallInserts} from './wall-preference.mjs';
+ import {MAX_DERIVED_SURFACE_PARTS,lowerCrossSurface} from './cross-surface.mjs';
+ import {lowerMassing} from './massing.mjs';
++import {requireGrounding} from './grounding.mjs';
+ const sha=b=>createHash('sha256').update(b).digest('hex');
+ const fixed=process.env.Q4_PALETTE_ENGINE||process.env.Q4_FIXED_B143;
+ assert.equal(sha(fs.readFileSync(fixed)) ,process.env.Q4_PALETTE_ENGINE?'651a12c72d2ece9fec3cfe026edd85544b9c71df9c158146bfee99615f4cdb85':'477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d');
+ const {compileDesign}=await import(pathToFileURL(fixed).href);
+-export function check(bytes,responseSha,brief,{allowHistoricalStairs=false}={}){
++export function check(bytes,responseSha,brief,{allowHistoricalStairs=false,requireGrounded=false}={}){
+  assert.ok(bytes.length<4194304&&sha(bytes)===responseSha,'RESPONSE_SHA');
+  const r=JSON.parse(bytes);assert.ok(r.choices?.length===1&&r.choices[0].finish_reason==='stop','INCOMPLETE_RESPONSE');
+  const doc=JSON.parse(r.choices[0].message.content);
+@@ -62,9 +63,10 @@
+  const daylightColumns=proveLightwells(scene,intake.proof,source.bounds);
+  const verifiedCrossings=proveCompiledCrossings(scene,itinerary);
+  const verifiedBranches=proveOrderedBranches(network,creative.design.rooms,itinerary,scene);
++ const grounding=requireGrounded?requireGrounding(scene.primitives):undefined;
+  assert.equal(scene.worldContacts,0);
+  assert.deepEqual(scene.BuildPlan.operations,[]);
+- return {source,report:{route,verifiedCrossings,...(Array.isArray(network.sequence)?{verifiedBranches}:{}),...(allocated?{facadeAllocation:allocated.report}:{}),...(masses.length?{massingParts:massOps.length}:{}),daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,...(movedDetails===undefined?{}:{movedDetails}),rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
++ return {source,report:{route,...(grounding?{grounding}:{}),verifiedCrossings,...(Array.isArray(network.sequence)?{verifiedBranches}:{}),...(allocated?{facadeAllocation:allocated.report}:{}),...(masses.length?{massingParts:massOps.length}:{}),daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,...(movedDetails===undefined?{}:{movedDetails}),rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
+ }
+ if(process.argv[2]==='review'){
+  const f=n=>new URL(n,import.meta.url);
+--- /dev/null
++++ b/diagnostic.mjs
+@@ -0,0 +1,31 @@
++import fs from 'node:fs';
++import {createHash} from 'node:crypto';
++import {check} from './candidate/review.mjs';
++import {compileDesign} from './palette-engine.mjs';
++import {assessGeometry} from './candidate/route-review.mjs';
++const raw=fs.readFileSync(new URL('../chat_portal_approach_20261206/library-genuine-candidate/qwen4-original-response.json',import.meta.url));
++const hash=b=>createHash('sha256').update(b).digest('hex');
++if(hash(raw)!=='3c16592d4ac914e38e01dc801348b6f847cace4e755233ca83e3532ea4db5d75')throw Error('ORIGINAL_SHA');
++const base=JSON.parse(JSON.parse(raw).choices[0].message.content);
++base.network.facadePlacement='adaptive';base.foundation='bounded';base.detailsPlacement='adaptive';
++base.design.rooms[0][2]='spruce';base.design.rooms[0][3]='stone_bricks';base.design.rooms[1][2]='birch';base.design.rooms[1][3]='sandstone';
++base.design.rooms[0][4]='quartz';base.details[0][3]='dark_oak';base.landforms[0][2]='dirt';base.landforms[0][4]=['grass',1];base.design.form[0][2]='gray_concrete';base.design.form[1][2]='spruce';base.design.ops[0][2]='deepslate';
++function run(label,d){
++ const bytes=Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++ try{
++  const o=check(bytes,hash(bytes),'Diagnostic copy only'),scene=compileDesign(o.source);
++  const g=assessGeometry(scene.primitives,[[14,3,4],[14,4,12],[14,6,26]],o.source.bounds);
++  console.log(label,JSON.stringify({blocks:o.report.blocks,geometry:g,form:d.design.form,landforms:d.landforms,report:o.report}));
++  if(g.floating===0&&g.route==='connected-markers'){
++   for(const [suffix,v] of [['wire',d],['source',o.source],['scene',scene]]){
++    const f=new URL(label+'-'+suffix+'.json',import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(v,null,2),{flag:'wx'});
++   }
++  }
++ }catch(e){console.log(label,'REJECTED',e.message)}
++}
++run('baseline',base);
++const a=structuredClone(base);
++a.design.form.forEach((f,i)=>{f[0]='joined-profile';f[4]=['room-top',i,[i===0?-2:0,-1,i===0?-1:-1]];});
++run('joined-roofs',a);
++a.landforms.push(['z',0,'dirt',[[25,9,11,5],[28,9,11,5]],['grass',1]]);
++run('library-grounded-diagnostic',a);
+--- /dev/null
++++ b/quality.test.mjs
+@@ -0,0 +1,59 @@
++import fs from 'node:fs';
++import assert from 'node:assert/strict';
++import {test} from 'node:test';
++import {createHash} from 'node:crypto';
++import {check} from './candidate/review.mjs';
++import {inspectGrounding,requireGrounding} from './candidate/grounding.mjs';
++import {compileDesign,verifyCompiled,MATERIALS} from './palette-engine.mjs';
++import {assessGeometry} from './candidate/route-review.mjs';
++const read=n=>JSON.parse(fs.readFileSync(new URL(n,import.meta.url)));
++const save=(n,v)=>{const f=new URL(n,import.meta.url);if(!fs.existsSync(f))fs.writeFileSync(f,JSON.stringify(v,null,2),{flag:'wx'});};
++const sha=b=>createHash('sha256').update(b).digest('hex');
++const wire=d=>Buffer.from(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify(d)}}]}));
++test('grounding reports actual disconnected components; never silently repairs them',()=>{
++ const old=read('library-adaptive-diagnostic-scene.json');
++ const r=inspectGrounding(old.primitives);
++ assert.equal(r.floatingCells,238);assert.equal(r.floatingGroups,8);
++ assert.throws(()=>requireGrounding(old.primitives),/GROUND_FLOATING/);
++ const d=read('library-grounded-diagnostic-wire.json'),b=wire(d),o=check(b,sha(b),'Grounded diagnostic copy only',{requireGrounded:true});
++ assert.equal(o.report.grounding.floatingCells,0);assert.equal(o.report.verifiedCrossings,4);assert.equal(o.report.detailCells,14);
++ console.log('GROUNDED_DIAGNOSTIC',JSON.stringify(o.report));
++});
++test('strict grounding detects unsupported shape even with successful route',()=>{
++ const d=read('library-grounded-diagnostic-wire.json');
++ d.design.ops.push(['box','+','stone',[30,18,30],[1,1,1]]);
++ const b=wire(d);
++ assert.throws(()=>check(b,sha(b),'Detached geometry test',{requireGrounded:true}),/GROUND_FLOATING/);
++});
++test('older valley fixture is rejected by new grounding check',()=>{const source=read('candidate/valley-offline-source.json');const scene=compileDesign(source);assert.equal(inspectGrounding(scene.primitives).floatingCells,1339);assert.throws(()=>requireGrounding(scene.primitives),/GROUND_FLOATING/);});
++const cases=[
++ ['house','raised-home-source.json',{stone:'stone_bricks',wood:'spruce',concrete:'sandstone',accent:'grass'}],
++ ['castle','castle-mass-source.json',{stone:'stone_bricks'}],
++ ['modern','modern-mass-source.json',{stone:'smooth_stone',concrete:'quartz'}],
++ ['bridge','bridge-source.json',{stone:'stone_bricks',wood:'spruce',metal:'gray_concrete'}],
++ ['valley','rising-valley-source.json',{stone:'andesite',concrete:'granite'}]
++];
++function verify(label,source){
++ const scene=compileDesign(source);
++ assert.ok(verifyCompiled(source,scene));assert.equal(scene.worldContacts,0);
++ const grounding=requireGrounding(scene.primitives);
++ const mats=[...new Set(scene.primitives.map(p=>MATERIALS[p[3]]))];
++ save(label+'-quality-source.json',source);save(label+'-quality-scene.json',scene);
++ console.log('QUALITY_CASE',JSON.stringify({label,blocks:scene.primitives.length,materials:mats,grounding}));
++}
++for(const [label,file,palette] of cases)test('grounded multi-material '+label,()=>{
++ const source=read(file);
++ for(const e of source.elements)if(e.mode==='add'&&palette[e.material])e.material=palette[e.material];
++ if(label==='castle'||label==='modern'){
++  const base=source.elements.find(e=>e.mode==='add'&&JSON.stringify(e.origin)==='[0,0,0]'&&JSON.stringify(e.size)==='[32,1,32]');
++  assert.ok(base);base.material=label==='castle'?'grass':'gray_concrete';
++  verify(label+'-v2',source);return;
++ }
++ verify(label,source);
++});
++test('park with planted trees, stepped pavilion, path and distinct natural materials',()=>{
++ const d={network:{width:3,material:'smooth_stone',sequence:[[3,0,2],[3,0,14],[3,0,28]]},assumptions:[],design:{bounds:{width:32,height:20,depth:32},rooms:[],form:[],ops:[['box','+','grass',[0,0,0],[32,1,32]],['box','+','smooth_stone',[2,0,2],[3,1,27]],['box','+','oak_log',[10,1,8],[1,4,1]],['ellipsoid','+','oak_leaves',[10,5,8],[2,2,2]],['box','+','oak_log',[21,1,20],[1,4,1]],['ellipsoid','+','oak_leaves',[21,5,20],[2,2,2]],['box','+','spruce',[7,1,22],[4,1,1]]]},facade:[],details:[],explanation:'Hand-authored park comparison fixture',masses:[['sandstone','solid',[13,1,12],[[0,2,[[0,0],[6,0],[8,3],[6,6],[0,6]]],[2,1,[[1,1],[5,1],[6,3],[5,5],[1,5]]]]]]};
++ const b=wire(d),o=check(b,sha(b),'Park comparison',{requireGrounded:true});
++ assert.equal(assessGeometry(compileDesign(o.source).primitives,d.network.sequence,d.design.bounds).route,'connected-markers');
++ verify('park',o.source);
++});
+--- /dev/null
++++ b/canvas_review.py
+@@ -0,0 +1,42 @@
++from pathlib import Path
++import sys,json,tkinter as tk,math
++from PIL import Image,ImageDraw
++p=Path(__file__).parent
++sys.path.insert(0,str(p.parent/'chat_portal_approach_20261206'))
++from app.preview import VoxelPreview
++from app.gpu_viewer import render_offline_html
++palette=[x['color'] for x in json.loads((p/'materials.json').read_text(encoding='utf8'))]
++root=tk.Tk();root.attributes('-alpha',.01);root.geometry('640x420-4000+0')
++viewer=VoxelPreview(root);viewer.pack(fill='both',expand=True);root.update()
++labels=['house','castle-v2','modern-v2','bridge','park','valley','library-grounded-diagnostic']
++try:
++ montage=Image.new('RGB',(640*2,420*4),'#f2f5f8')
++ report=[]
++ for n,label in enumerate(labels):
++  f=p/(label+('-scene.json' if label.startswith('library') else '-quality-scene.json'))
++  scene=json.loads(f.read_text(encoding='utf8'))
++  scene['previewPalette']=palette;scene['previewLabel']=label+' (offline fixture)'
++  html=p/(label+'-quality-preview.html')
++  if not html.exists():html.write_text(render_offline_html(scene),encoding='utf8')
++  viewer.show(scene);root.update()
++  items=viewer.find_withtag('geometry')
++  assert items and viewer.winfo_width()>=600
++  img=Image.new('RGB',(640,420),'#f2f5f8');draw=ImageDraw.Draw(img)
++  for item in items:
++   coords=viewer.coords(item);color=viewer.itemcget(item,'fill')
++   draw.polygon(list(zip(coords[::2],coords[1::2])),fill=color)
++  draw.rectangle((0,0,640,28),fill='#e9edf2');draw.text((12,8),label+' | '+str(len(scene['primitives']))+' voxels',fill='#17212b')
++  dest=p/(label+'-canvas.png')
++  if not dest.exists():img.save(dest)
++  montage.paste(img,((n%2)*640,(n//2)*420))
++  report.append(dict(label=label,canvasPolygons=len(items),visibleColors=len(set(viewer.itemcget(i,'fill') for i in items)),width=viewer.winfo_width(),height=viewer.winfo_height()))
++ # Inspect opposite corner of the library; same scene, actual canvas redraw.
++ viewer.angle+=math.pi;viewer.draw();root.update()
++ img=Image.new('RGB',(640,420),'#f2f5f8');draw=ImageDraw.Draw(img)
++ for item in viewer.find_withtag('geometry'):
++  c=viewer.coords(item);draw.polygon(list(zip(c[::2],c[1::2])),fill=viewer.itemcget(item,'fill'))
++ draw.text((12,8),'library | opposite view',fill='#17212b')
++ montage.paste(img,(640,1260))
++ if not (p/'quality-contact-sheet-v2.png').exists():montage.save(p/'quality-contact-sheet-v2.png')
++ print(json.dumps(report))
++finally:root.destroy()
