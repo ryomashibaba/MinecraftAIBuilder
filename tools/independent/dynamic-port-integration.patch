@@ -1,0 +1,277 @@
+--- a/graph-massing-2203/qwen4-owned-desktop-replay-once.py
++++ b/graph-massing-2203/qwen4-owned-desktop-replay-once.py
+@@ -6,6 +6,7 @@
+ import hashlib, importlib.util, json, os, re, secrets, subprocess, sys, threading, time
+ from datetime import datetime, timezone
+ import http.client as httpclient
++import socket
+ H=Path(__file__).resolve().parent
+ LOCAL=Path(os.environ['LOCALAPPDATA'])
+ HOME=Path(os.environ['USERPROFILE'])
+@@ -22,7 +23,8 @@
+  'cublasLt64_13.dll':'e1c26671801ecd435baf97c6e9cfe28196cf55005c2039356b48030b09ce5dd5',
+ }
+ MODELS=HOME/'.cache'/'huggingface'/'hub'/'models--unsloth--Qwen4-35B-A3B-GGUF'/'snapshots'/'85a51187d937d87d799be9a10fa30732ee31432c'/'UD-IQ3_XXS'
+-PORT=18187
++PORT=0 # manifest sentinel: OS-selected loopback port after exclusive shared lock
++PORT_POLICY="os-loopback-after-lock-v1"
+ ALIAS='unsloth/Qwen4-35B-A3B-GGUF'
+ START=(15360,20480,15000) # available physical RAM, commit headroom, free GPU MiB
+ RUN=(128,8192,1024)
+@@ -68,17 +70,56 @@
+         req(r.status==200 and len(raw)<=4194304,'local HTTP rejected or response too large')
+         return raw
+     finally:c.close()
++def process_rows():
++    raw=runread(['powershell.exe','-NoProfile','-Command',
++        "@(Get-CimInstance Win32_Process | Where-Object {$_.Name -match '^(llama|unsloth|strata|llmster|lmstudio|lms[.]exe)' } | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath) | ConvertTo-Json -Compress"])
++    rows=json.loads(raw or '[]')
++    return rows if isinstance(rows,list) else [rows]
++def verified_idle_strata(owner,pid,rows):
++    raw=runread(['powershell.exe','-NoProfile','-Command',
++        f"Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath | ConvertTo-Json -Compress"])
++    q=json.loads(raw)
++    req(q.get('ProcessId')==pid and q.get('Name','').casefold()=='node.exe','unverified Strata host listener')
++    parents=[r for r in rows if r['ProcessId']==q['ParentProcessId'] and r['Name'].casefold()=='strata-desktop.exe']
++    req(len(parents)==1,'unverified Strata desktop ownership')
++    parent=parents[0]
++    exe=Path(parent['ExecutablePath']).resolve(strict=True)
++    node=Path(q['ExecutablePath']).resolve(strict=True)
++    req(exe.is_relative_to(LOCAL/'StrataP'/'desktop') and node==exe.parent/'node'/'node.exe','unverified Strata host executable')
++    identity=owner._windows_process_identity_state(pid)
++    req(identity[0]=='RUNNING','Strata host not running')
++    status=json.loads(http(47831,'/api/agent/status',timeout=2))
++    req(status.get('state')=='idle' and 'runtime' in status and status['runtime'] is None,'Strata host not proven idle')
++    req(owner._listener_pid(47831,allow_absent=True)==pid and owner._windows_process_identity_state(pid)==identity,'Strata host identity changed')
++    return parent['ProcessId']
++def check_competing(owner,own_pid=None):
++    rows=process_rows()
++    desktop_pid=None
++    host_pid=owner._listener_pid(47831,allow_absent=True)
++    if host_pid is not None:desktop_pid=verified_idle_strata(owner,host_pid,rows)
++    req(all(r['ProcessId'] in (own_pid,desktop_pid) for r in rows),'competing inference process')
++    # These are known alternate inference endpoints, not the MAB listener.
++    # An unknown listener here is not proven idle. Preserve fail-closed behavior.
++    for port in (11435,1234):
++        req(owner._listener_pid(port,allow_absent=True) is None,'unverified alternate inference service')
++    if owner._listener_pid(11434,allow_absent=True) is not None:
++        req(json.loads(http(11434,'/api/ps',timeout=2)).get('models')==[],'Ollama model active')
+ def check_quiet(owner,locks=True):
+-    for port in (PORT,11435,47831,1234):
+-        req(owner._listener_pid(port,allow_absent=True) is None,'competing or occupied local port')
+-    rivals=runread(['powershell.exe','-NoProfile','-Command',
+-      "(Get-Process | Where-Object ProcessName -Match '^(unsloth|llama|strata)' | Measure-Object).Count"])
+-    req(rivals=='0','competing inference process')
+-    if owner._listener_pid(11434,allow_absent=True) is not None:
+-        req(json.loads(http(11434,'/api/ps')).get('models')==[],'Ollama model active')
+     if locks:
+         req(ROOT.is_dir() and not ROOT.is_symlink(),'unverified lock root')
+         req(not list(ROOT.glob('.strata-*.lock')),'existing shared lock')
++    check_competing(owner)
++def choose_port(owner):
++    # Exclusive Windows bind, then release just before owned server startup.
++    # A later bind race fails closed at exact-PID listener gate; no retry.
++    with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as sock:
++        if hasattr(socket,'SO_EXCLUSIVEADDRUSE'):
++            sock.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
++        sock.bind(('127.0.0.1',0))
++        port=sock.getsockname()[1]
++    req(port>=1024 and port not in (11434,11435,47831,1234),'invalid selected port')
++    req(owner._listener_pid(port,allow_absent=True) is None,'selected port occupied')
++    return port
+ 
+ def compose_creation_messages(messages):
+     # Only the fresh B143 design lane is changed. User content is copied verbatim.
+@@ -129,7 +170,7 @@
+         bs.append(item)
+     req(any(b['name']=='llama-server-impl.dll' and b['sha256']=='85794969b5b7bf779b719afecbd22b12527151bdc82be8678c6a12ee1a281067' for b in bs),'backend binary mismatch')
+     req(digest(EXE)=='5bf6289ee3d5d95940f58bbff6f6643fd176bfa4e98cc58a262277d5be3933b3','server binary mismatch')
+-    return {'format':'mab-qwen4-spatial-graph-v1','dimensionedProfileSha256':profile_sha,'centeredSiteSha256':site_sha,'reservedRouteSha256':'4c3d2cd9f08a053ae78ff4803dc032e2485602a00c78b30a9822c94924d38e96','protectedRoomsSha256':'25a8acf37d36ab6778cb9cbd9ed518650f725d46ce8865b5f913a3f8c369786d','portalLandingSha256':'264833f38758c99031f7bbab18b6fd64923d1aed21edf3e6bf5c12e5e96968cb','semanticExitSha256':'f74a85107368485d35c691027f4b491cbd798268f3ae4fba654d6ecc816dfe4f','explicitSpacesSha256':'60e713968842916949a4f8bcfadbc96c463f0553b6270e4d465b9ae3234a17bc','layoutSha256':'d540f625f622507cb2e1053973a7c83322a2a06354281df1698f90a79fddb8c0','closedStepsSha256':'95b593ad33657a133b7c35b810ed0394a5b90c68c4ca475bf2837d5084e18721','routeReviewSha256':'b27b37779e709fb63bb91876b3524a9864fb6de61e2cb430e18e4a883111e4e6','connectionGraphSha256':graph_sha,'comparisonVariant':'integrated','comparisonCase':'courtyard-house','shapeExpansionSha256':'f23575a5f525514c3e5314964e8d659a2042a4b4493325de6b5f512dfffcc894','offlineReviewSha256':'71548b47b4a3e1743a40d65f396d32be2ea0a6d1bad56463b1644c426a3e3cec','compactDecoderSha256':'01fb49b655b36ec26f59ad41321daa38572d0fc375ab917ab778e6cd9361d691','weights':recorded,'runner':bs,'body':body,'wireBodySha256':sha(wirebytes(body)),'serverFlags':ARGS,
++    return {'format':'mab-qwen4-spatial-graph-v1','dimensionedProfileSha256':profile_sha,'centeredSiteSha256':site_sha,'reservedRouteSha256':'4c3d2cd9f08a053ae78ff4803dc032e2485602a00c78b30a9822c94924d38e96','protectedRoomsSha256':'25a8acf37d36ab6778cb9cbd9ed518650f725d46ce8865b5f913a3f8c369786d','portalLandingSha256':'264833f38758c99031f7bbab18b6fd64923d1aed21edf3e6bf5c12e5e96968cb','semanticExitSha256':'f74a85107368485d35c691027f4b491cbd798268f3ae4fba654d6ecc816dfe4f','explicitSpacesSha256':'60e713968842916949a4f8bcfadbc96c463f0553b6270e4d465b9ae3234a17bc','layoutSha256':'d540f625f622507cb2e1053973a7c83322a2a06354281df1698f90a79fddb8c0','closedStepsSha256':'95b593ad33657a133b7c35b810ed0394a5b90c68c4ca475bf2837d5084e18721','routeReviewSha256':'b27b37779e709fb63bb91876b3524a9864fb6de61e2cb430e18e4a883111e4e6','connectionGraphSha256':graph_sha,'comparisonVariant':'integrated','comparisonCase':'courtyard-house','shapeExpansionSha256':'f23575a5f525514c3e5314964e8d659a2042a4b4493325de6b5f512dfffcc894','offlineReviewSha256':'71548b47b4a3e1743a40d65f396d32be2ea0a6d1bad56463b1644c426a3e3cec','compactDecoderSha256':'01fb49b655b36ec26f59ad41321daa38572d0fc375ab917ab778e6cd9361d691','weights':recorded,'runner':bs,'body':body,'wireBodySha256':sha(wirebytes(body)),'serverFlags':ARGS,'portPolicy':PORT_POLICY,
+             'startFloorsMiB':START,'duringFloorsMiB':RUN,'jobImplementationSha256':digest(JOB),
+             'runnerScriptSha256':digest(Path(__file__)), 'privateOriginalRequestSha256':sha(old)}
+ def owner_api():
+@@ -183,7 +224,7 @@
+     start=meters()
+     req(enough(start,START),'startup resources below required floor')
+     record_path=H/('approved-once-'+request_sha+'.claim')
+-    with record_path.open('x',encoding='ascii') as out:out.write(request_sha)
++    req(not record_path.exists(),'request already claimed')
+     who=os.getpid()
+     status,birth=owner._windows_process_identity_state(who)
+     req(status=='RUNNING' and birth,'owner process identity unavailable')
+@@ -191,7 +232,7 @@
+     slot=owner.SharedLocks(ROOT,run,[who,str(birth)])
+     module=importlib.util.spec_from_file_location('mab_owned_tree_q4',JOB)
+     native=importlib.util.module_from_spec(module);sys.modules[module.name]=native;module.loader.exec_module(native)
+-    tree=None; closed=False; entered=False; posts=0; cleanup=False
++    tree=None; closed=False; entered=False; posts=0; cleanup=False; port=None; proc=None
+     quit_event=threading.Event(); mutex=threading.Lock()
+     minimum=start.copy()
+     phase_minimum={}
+@@ -218,8 +259,11 @@
+                     guard_stop={'phase':phase,'cause':'resource_floor','freeMiB':meas,
+                         'below':[k for k,n in zip(('ram','commit','vram'),RUN) if meas[k]<n]}
+                     break
+-                if any(owner._listener_pid(p,allow_absent=True) is not None for p in (11435,47831,1234)):break
+-                if owner._listener_pid(11434,allow_absent=True) is not None and json.loads(http(11434,'/api/ps')).get('models')!=[]:break
++                check_competing(owner,proc)
++                listener=owner._listener_pid(port,allow_absent=True)
++                if listener not in (None,proc):
++                    guard_stop={'phase':phase,'cause':'selected_listener_changed'}
++                    break
+                 continue
+             except Exception as e:
+                 guard_stop={'phase':'generation' if post_at is not None else 'load','cause':'monitor_failure','type':type(e).__name__}
+@@ -252,10 +296,14 @@
+     try:
+         slot.acquire();entered=True;slot.verify()
+         check_quiet(owner,False);req(enough(meters(),START),'startup resources changed')
++        port=choose_port(owner)
++        args=list(ARGS);args[args.index('--port')+1]=str(port)
++        with record_path.open('x',encoding='ascii') as out:out.write(request_sha)
++        print(json.dumps({'selectedPort':port,'portPolicy':PORT_POLICY,'modelPosts':0}),flush=True)
+         with tok.open('x',encoding='ascii') as f:f.write(token+'\n')
+         tree=native.OwnedProcessTree()
+         load_proof=DesktopLoadProof()
+-        proc=tree.start(str(EXE),['-m',str(sorted(MODELS.glob('*.gguf'))[0]),*ARGS,'--api-key-file',str(tok)],
++        proc=tree.start(str(EXE),['-m',str(sorted(MODELS.glob('*.gguf'))[0]),*args,'--api-key-file',str(tok)],
+                         env={'PATH':os.pathsep.join([str(BIN),str(CUDA),os.environ.get('PATH','')])},
+                         clear_env_prefixes=('LLAMA_ARG_','GGML_','CUDA_VISIBLE_DEVICES','PATH'),diagnostics=load_proof)
+         ram_thread=threading.Thread(target=watch_windows_memory,daemon=True);ram_thread.start()
+@@ -263,9 +311,9 @@
+         limit=time.monotonic()+90
+         while time.monotonic()<limit:
+             req(not closed,'owned model stopped during readiness')
+-            if owner._listener_pid(PORT,allow_absent=True)==proc:
++            if owner._listener_pid(port,allow_absent=True)==proc:
+                 try:
+-                    models=json.loads(http(PORT,'/v1/models',token=token))
++                    models=json.loads(http(port,'/v1/models',token=token))
+                     if [q['id'] for q in models.get('data',[])]==[ALIAS]:break
+                 except Exception:pass
+             time.sleep(1)
+@@ -281,17 +329,15 @@
+         # First physical startup previously fell back to CPU. Demand GPU residency
+         # before sending any request (known Desktop run used 12,154 MiB weights).
+         req(start['vram']-ready_m['vram']>=8192,'expected CUDA weight residency absent; no POST')
+-        if owner._listener_pid(11434,allow_absent=True) is not None:
+-            req(json.loads(http(11434,'/api/ps')).get('models')==[],'shared Ollama model active')
+-        req(all(owner._listener_pid(p,allow_absent=True) is None for p in (11435,47831,1234)),
+-            'competing service before POST')
+-        req(owner._listener_pid(PORT,allow_absent=True)==proc,'listener changed')
++        slot.verify()
++        check_competing(owner,proc)
++        req(owner._listener_pid(port,allow_absent=True)==proc,'listener changed')
+         req(not closed and ram_guard_stop is None and guard_stop is None
+             and all(win_meters()[k]>=n for k,n in zip(('ram','commit'),RUN)),
+             'live memory or custody gate; no POST')
+         print(json.dumps({'phase':'before_post','freeMiB':ready_m,'modelPosts':0}),flush=True)
+         sent=time.monotonic();post_at=sent;posts=1
+-        raw=http(PORT,'/v1/chat/completions',approved_wire,token,timeout=240)
++        raw=http(port,'/v1/chat/completions',approved_wire,token,timeout=240)
+         with (H/'qwen4-original-response.json').open('xb') as f:f.write(raw)
+         print(json.dumps({'requestSha':request_sha,'responseSha':sha(raw),
+               'modelPosts':posts,'generationSeconds':round(time.monotonic()-sent,2)}),flush=True)
+@@ -301,12 +347,12 @@
+         if thread:thread.join(8)
+         try:
+             close_owned()
+-            if entered and owner._listener_pid(PORT,allow_absent=True) is None and (tree is None or closed):
++            if entered and (tree is None or closed) and (proc is None or owner._listener_pid(port,allow_absent=True)!=proc):
+                 slot.release();cleanup=True
+             if tok.is_file() and cleanup:tok.unlink()
+         finally:
+             print(json.dumps({'modelPosts':posts,'retryCount':0,'locksReleased':cleanup,
+-                'startFreeMiB':start,'minimumFreeMiB':minimum,'minimumByPhaseMiB':phase_minimum,'ramAndCommitMinimum250msMiB':ram_minimum,'guardStop':ram_guard_stop or guard_stop,'worldWrites':0}),flush=True)
++                'startFreeMiB':start,'minimumFreeMiB':minimum,'minimumByPhaseMiB':phase_minimum,'ramAndCommitMinimum250msMiB':ram_minimum,'guardStop':ram_guard_stop or guard_stop,'selectedPort':port,'worldWrites':0}),flush=True)
+ def main():
+     spec=prepare();raw=jsonbytes(spec);digest_value=sha(raw)
+     if sys.argv[1:]==['--prepare']:
+--- a/app/main.py
++++ b/app/main.py
+@@ -3651,7 +3651,7 @@
+             return
+         if revision and (candidate is None or candidate.get('kind')!='new' or candidate.get('provider')!='V11_EXTERNAL_SOURCE'):
+             return
+-        Q4_REVIEWED_RUNNER_PIN = '6d9ca8e424704eb3a33e3c26a7cdd19d91d465866c3a645c8bde0fe1147ee75b'
++        Q4_REVIEWED_RUNNER_PIN = '5079313a49b76f664a7b10bcb34c4b91ba144862fe8df6f86ba7e4e03321575b'
+         from app.q4_building_prepare import prepare, save, revision_context
+         from app.core import ENGINE_FILE
+         import hashlib, json, subprocess, sys, uuid
+@@ -3686,8 +3686,7 @@
+         tools = ((Path(sys._MEIPASS) / 'app') if getattr(sys,'frozen',False)
+                  else Path(__file__).resolve().parent) / 'q4_runtime'
+         runner = candidate_root / 'graph-massing-2203' / 'qwen4-owned-desktop-replay-once.py'
+-        if not runner.is_file():
+-            runner = Path(os.environ['LOCALAPPDATA']) / 'DotIsolated/MAB-IntegratedComparison-1205/graph-massing-2203/qwen4-owned-desktop-replay-once.py'
++
+         state = self.manager.root
+         initial_head=self.history.head()
+         initial_id=initial_head['revisionId'] if initial_head else None
+--- a/app/q4_runtime/bind_q4_runtime.py
++++ b/app/q4_runtime/bind_q4_runtime.py
+@@ -64,12 +64,13 @@
+     need(list(runtime["startFloorsMiB"])==[15360,20480,15000] and list(runtime["duringFloorsMiB"])==[128,8192,1024],"RESOURCE_FLOORS_CHANGED")
+     need(doc["proposedRuntime"]["startFloorsMiB"]==list(runtime["startFloorsMiB"]) and doc["proposedRuntime"]["duringFloorsMiB"]==list(runtime["duringFloorsMiB"]),"RESOURCE_POLICY_MISMATCH")
+     need(all(x in runtime["serverFlags"] for x in ("16384","2048","q8_0","draft-mtp","CUDA0")),"RUNTIME_SETTINGS_CHANGED")
++    need(runtime["portPolicy"]=="os-loopback-after-lock-v1" and runtime["serverFlags"][runtime["serverFlags"].index("--port")+1]=="0","PORT_POLICY_CHANGED")
+     need(runtime["body"]["model"]==doc["body"]["model"],"MODEL_ALIAS_MISMATCH")
+     body={k:doc["body"][k] for k in runtime["body"]}
+     body["response_format"]={"type":"json_schema","json_schema":{"name":"mab_b143_design","strict":True,"schema":load_json(Path(root)/schema_path(doc["generationKind"]))}}
+     wire=runner.wirebytes(body)
+     need(json.loads(wire)==doc["body"],"WIRE_CHANGED")
+-    manifest={"format":"mab-q4-runtime-bound-candidate-v1","status":"BOUND_NOT_EXECUTABLE","executionAuthorized":False,"preparationSha256":sha(canonical(doc)),"wireSha256":sha(wire),"wireLength":len(wire),"fixedB143Sha256":PIN,"bounds":doc["bounds"],"candidateFiles":doc["candidateFiles"],"runtimeReference":{"runnerScriptSha256":before,"jobImplementationSha256":runtime["jobImplementationSha256"],"serverFlags":runtime["serverFlags"],"startFloorsMiB":list(runtime["startFloorsMiB"]),"duringFloorsMiB":list(runtime["duringFloorsMiB"]),"runner":runtime["runner"],"weightsRecordedNotRehashed":runtime["weights"]},"remainingBeforeExecution":["integrate and review actual one-shot runner entry point","verify grammar and bound enforcement","rehash model weights in approved runtime","obtain exact executable request approval"],"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False}
++    manifest={"format":"mab-q4-runtime-bound-candidate-v1","status":"BOUND_NOT_EXECUTABLE","executionAuthorized":False,"preparationSha256":sha(canonical(doc)),"wireSha256":sha(wire),"wireLength":len(wire),"fixedB143Sha256":PIN,"bounds":doc["bounds"],"candidateFiles":doc["candidateFiles"],"runtimeReference":{"runnerScriptSha256":before,"jobImplementationSha256":runtime["jobImplementationSha256"],"serverFlags":runtime["serverFlags"],"portPolicy":runtime["portPolicy"],"startFloorsMiB":list(runtime["startFloorsMiB"]),"duringFloorsMiB":list(runtime["duringFloorsMiB"]),"runner":runtime["runner"],"weightsRecordedNotRehashed":runtime["weights"]},"remainingBeforeExecution":["integrate and review actual one-shot runner entry point","verify grammar and bound enforcement","rehash model weights in approved runtime","obtain exact executable request approval"],"maxAttempts":1,"automaticRetry":False,"worldWritesAllowed":False}
+     return manifest,wire,runner
+ def preflight(runner):
+     try:
+--- a/app/q4_runtime/q4_studio_one_shot.py
++++ b/app/q4_runtime/q4_studio_one_shot.py
+@@ -65,7 +65,7 @@
+ def review_completed(a,request_sha,response_sha):
+     spec,wire,runner=verify_frozen(a,request_sha)
+     evidence_bytes=read(a.job/"owned-run-evidence.json")
+-    runner_evidence(json.loads(evidence_bytes),request_sha,response_sha)
++    runner_evidence(json.loads(evidence_bytes),request_sha,response_sha,spec.get("runtimeReference",{}).get("portPolicy"))
+     claim=a.job/("approved-once-"+request_sha+".claim")
+     need(claim.is_file() and claim.read_text(encoding="ascii")==request_sha,"NO_RUN_CLAIM")
+     response=a.job/"qwen4-original-response.json"
+@@ -136,7 +136,7 @@
+             try:records.append(json.loads(line))
+             except ValueError:continue
+         response_sha=sha(read(a.job/"qwen4-original-response.json",4194303))
+-        runner_evidence(records,a.execute_approved,response_sha)
++        runner_evidence(records,a.execute_approved,response_sha,spec.get("runtimeReference",{}).get("portPolicy"))
+         write_new(a.job/"owned-run-evidence.json",canonical(records))
+         review_completed(a,a.execute_approved,response_sha)
+ 
+--- a/app/q4_completed.py
++++ b/app/q4_completed.py
+@@ -30,10 +30,16 @@
+     bounds=parse(source)["bounds"]
+     need(all(type(bounds[k]) is int and 0<bounds[k]<=spec["bounds"][k] for k in ("width","height","depth")),"RESULT_BOUNDS")
+     return doc,source,sha(review)
+-def runner_evidence(records,request_sha,raw_sha):
++def runner_evidence(records,request_sha,raw_sha,port_policy=None):
+     events=[x for x in records if isinstance(x,dict) and "responseSha" in x]
+     need(len(events)==1 and events[0]["requestSha"]==request_sha and events[0]["responseSha"]==raw_sha and events[0]["modelPosts"]==1,"RUN_RESPONSE_EVIDENCE")
+     last=records[-1]
++    if port_policy is not None:
++        need(port_policy=="os-loopback-after-lock-v1","RUN_PORT_POLICY")
++        ports=[x for x in records[:-1] if isinstance(x,dict) and "portPolicy" in x]
++        need(len(ports)==1 and ports[0]["portPolicy"]==port_policy and ports[0].get("modelPosts")==0,"RUN_PORT_EVENT")
++        port=ports[0].get("selectedPort")
++        need(type(port) is int and 1024<=port<=65535 and port not in (11434,11435,47831,1234) and last.get("selectedPort")==port,"RUN_PORT_IDENTITY")
+     need(last.get("modelPosts")==1 and last.get("retryCount")==0 and last.get("locksReleased") is True and last.get("guardStop") is None and last.get("worldWrites")==0,"RUN_CLEANUP_EVIDENCE")
+ def load_completed(job,expected_request,engine):
+     job=Path(job).resolve(strict=True)
+@@ -50,7 +56,7 @@
+     logs=read(job/"owned-run-evidence.json",1000000)
+     need(sha(logs)==receipt["runEvidenceSha256"],"RESULT_EVIDENCE_CHANGED")
+     evidence=parse(logs)
+-    runner_evidence(evidence,expected_request,receipt["responseSha256"])
++    runner_evidence(evidence,expected_request,receipt["responseSha256"],spec.get("runtimeReference",{}).get("portPolicy"))
+     review,source,review_sha=validate_review(job,expected_request,receipt["responseSha256"],spec)
+     need(receipt["reviewSha256"]==review_sha and receipt["sourceFileSha256"]==sha(source) and receipt["geometrySha256"]==review["geometrySha256"],"RESULT_RECEIPT_CHANGED")
+     return review,source,sha(receipt_bytes)
