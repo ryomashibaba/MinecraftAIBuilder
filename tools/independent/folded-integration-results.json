@@ -1,0 +1,29 @@
+[
+  {
+    "name": "library",
+    "voxels": 5106,
+    "elements": 101,
+    "daylightColumns": 0,
+    "crossings": 3,
+    "voxelPayloadSha256": "325baa55c9c575fb4194c60432eb170804242fb08146c67643323a05b6e26e93",
+    "exactCells": true
+  },
+  {
+    "name": "valley",
+    "voxels": 6247,
+    "elements": 110,
+    "daylightColumns": 0,
+    "crossings": 0,
+    "voxelPayloadSha256": "030404eaa3a48125c187e9965a5457307d7449c69d59d8fa7c1a98d2fd6b067d",
+    "exactCells": true
+  },
+  {
+    "name": "graded-lightwell",
+    "voxels": 3990,
+    "elements": 152,
+    "daylightColumns": 14,
+    "crossings": 4,
+    "voxelPayloadSha256": "1a7d6d6afbc05372aaf1b0118d0aff9fac6599a04d730f7aea5967a92cdcb260",
+    "exactCells": true
+  }
+]

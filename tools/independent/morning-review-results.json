@@ -1,0 +1,136 @@
+{
+  "compatibility": [
+    {
+      "name": "library-baseline",
+      "pass": true,
+      "voxels": 4612,
+      "oldParts": 59,
+      "newParts": 59,
+      "steps": 31,
+      "geometry": "78bf65ee12b90fcfec94d4da00f7f41b75d06445a80f5c76be656cdb5c04ac12"
+    },
+    {
+      "name": "library-canopy",
+      "pass": true,
+      "voxels": 5016,
+      "oldParts": 78,
+      "newParts": 78,
+      "steps": 31,
+      "geometry": "898d66774e9fce455f694acc860077bae78f38de6f4a05673ac5d3ba3cd9d82d"
+    },
+    {
+      "name": "library-civic",
+      "pass": true,
+      "voxels": 5106,
+      "oldParts": 101,
+      "newParts": 101,
+      "steps": 31,
+      "geometry": "0682ce6c93517421a997c443fbc5047f75de6d5a16d0abd8f363ab7acee4bed7"
+    },
+    {
+      "name": "valley-refined",
+      "pass": true,
+      "voxels": 6247,
+      "oldParts": 110,
+      "newParts": 110,
+      "steps": 31,
+      "geometry": "4b91bcfb0e22f0c169d099a5323778b560eb201b4ea7ae0a4d6955c54270932d"
+    },
+    {
+      "name": "courtyard",
+      "pass": true,
+      "voxels": 3185,
+      "oldParts": 51,
+      "newParts": 51,
+      "steps": 35,
+      "geometry": "3604b038d192af0ddc2dfdd5646a494f8b764a01ac30de5b22d52563070ae48c"
+    }
+  ],
+  "historical": [
+    {
+      "name": "semantic-exit-2110",
+      "rawSha": "468734745c0119a1ee56176735e0d5aab7d49c74944343e28b481b0579535530",
+      "finish": "stop",
+      "legacyRoute": true,
+      "currentGraph": false,
+      "currentPass": false,
+      "error": "AssertionError [ERR_ASSERTION]: GRAPH_ONLY_RELATION_AUTHORITY"
+    },
+    {
+      "name": "space-contract-2050",
+      "rawSha": "129175b1ade952af4ac1e90e296d2632d4c3eed01d999fd10ef9332ea7927e92",
+      "finish": "stop",
+      "legacyRoute": true,
+      "currentGraph": false,
+      "currentPass": false,
+      "error": "AssertionError [ERR_ASSERTION]: GRAPH_ONLY_RELATION_AUTHORITY"
+    },
+    {
+      "name": "route-contract-generation-2040",
+      "rawSha": "4359845f9e3faab2e4d637059708f3d63a3becfae03df2051c06acb47330a284",
+      "finish": "stop",
+      "legacyRoute": true,
+      "currentGraph": false,
+      "currentPass": false,
+      "error": "AssertionError [ERR_ASSERTION]: GRAPH_ONLY_RELATION_AUTHORITY"
+    },
+    {
+      "name": "erosion-valley-spatial-intent-low",
+      "rawSha": "40953a5eb94d86784bbc15a96043d998cdab7474d9040763aabb4698ff99c3e4",
+      "finish": "stop",
+      "legacyRoute": true,
+      "currentGraph": false,
+      "currentPass": false,
+      "error": "AssertionError [ERR_ASSERTION]: GRAPH_ONLY_RELATION_AUTHORITY"
+    }
+  ],
+  "compaction": [
+    {
+      "name": "home-flat.json",
+      "before": 131,
+      "after": 131,
+      "voxels": 3651,
+      "ms": 34.7,
+      "geometry": "4d0c2215c2aa3ecbff265b92a45b7b23af5e1d65b54b141659e375871cef1b78",
+      "previousGeometry": "4d0c2215c2aa3ecbff265b92a45b7b23af5e1d65b54b141659e375871cef1b78",
+      "geometryShaChanged": false
+    },
+    {
+      "name": "home-graded.json",
+      "before": 152,
+      "after": 152,
+      "voxels": 3990,
+      "ms": 37.9,
+      "geometry": "f23149df624e31ae2a3d72d6d9489d01f688fe8ddacf4baef4c25124f93f743f",
+      "previousGeometry": "f23149df624e31ae2a3d72d6d9489d01f688fe8ddacf4baef4c25124f93f743f",
+      "geometryShaChanged": false
+    },
+    {
+      "name": "banks.json",
+      "before": 143,
+      "after": 123,
+      "voxels": 7119,
+      "ms": 40.9,
+      "geometry": "45dfe905f0e9b9cfa2ee04ed7ac699b342514916b95c8af58a69e3353ecc8074",
+      "previousGeometry": "8a79c16cf21cb0d6c0ca16b2f7d201bb1d06346ab9d74950bdf27ed302c1076e",
+      "geometryShaChanged": true
+    },
+    {
+      "name": "before.json",
+      "before": 13,
+      "after": 13,
+      "voxels": 4421,
+      "ms": 12,
+      "geometry": "bd82a53b063cdf5fed1b9680290310815bb367671006ddd97ac7afd594b1a843",
+      "previousGeometry": "bd82a53b063cdf5fed1b9680290310815bb367671006ddd97ac7afd594b1a843",
+      "geometryShaChanged": false
+    }
+  ],
+  "stress": {
+    "cases": 80,
+    "reduced": 80,
+    "totalBefore": 7200,
+    "totalAfter": 6071,
+    "maxMs": 10.7
+  }
+}
