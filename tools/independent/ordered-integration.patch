@@ -1,0 +1,222 @@
+--- /dev/null
++++ b/candidate/ordered-network.mjs
+@@ -0,0 +1,111 @@
++import assert from 'node:assert/strict';
++const keys=(v,k)=>v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).sort().join(',')===k;
++const vec=v=>Array.isArray(v)&&v.length===3&&v.every(Number.isSafeInteger);
++export function lowerOrderedNetwork(net,rooms,bounds){
++ // Legacy fixtures use the old, explicitly pinned graph. Never auto-correct
++ // them or treat missing new fields as approval of derived geometry.
++ if(!Object.hasOwn(net??{},'sequence'))return net;
++ assert.ok(keys(net,'material,sequence,width')||keys(net,'branches,material,sequence,width'),'ORDERED_FIELDS');
++ const {sequence,width,material,branches=[]}=net;
++ assert.ok([1,3].includes(width)&&Array.isArray(sequence)&&sequence.length>=3&&sequence.length<=8,'ORDERED_SEQUENCE');
++ assert.ok(vec(sequence[0])&&vec(sequence.at(-1)),'ORDERED_OUTDOOR_TERMINI');
++ const spaces=[],links=[],usedRooms=new Set(),usedPoints=new Set();
++ function node(value){
++  const id='s'+spaces.length;
++  if(vec(value)){
++   assert.ok(value.every((v,i)=>v>=0&&v<[bounds.width,bounds.height,bounds.depth][i]),'ORDERED_POINT_BOUNDS');
++   assert.ok(!usedPoints.has(value.join(',')),'ORDERED_DUPLICATE_POINT');
++   usedPoints.add(value.join(','));spaces.push({id,at:value});
++  }else{
++   assert.ok(Number.isSafeInteger(value)&&rooms[value]&&!usedRooms.has(value),'ORDERED_ROOM');
++   usedRooms.add(value);spaces.push({id,room:value});
++  }
++  return id;
++ }
++ function link(a,b){
++  const A=spaces.find(s=>s.id===a),B=spaces.find(s=>s.id===b);
++  if(A.at&&B.at){links.push({from:a,to:b});return;}
++  const owner=A.room===undefined?B:A,other=owner===A?B:A;
++  const [o,s]=rooms[owner.room];
++  const faces=[];
++  for(const face of ['-x','+x','-z','+z']){
++   const axis=face[1]==='x'?0:2,cross=2-axis,sign=face[0]==='+'?1:-1;
++   const wall=o[axis]+(sign===1?s[axis]-1:0);
++   let lo=o[cross]+1,hi=o[cross]+s[cross]-2;
++   if(other.at){
++    if(sign*(other.at[axis]-wall)<=0)continue;
++   }else{
++    const [p,t]=rooms[other.room],opposing=p[axis]+(sign===-1?t[axis]-1:0);
++    const gap=sign*(opposing-wall);
++    if(!(gap===0&&o[1]===p[1]||gap===1&&Math.abs(o[1]-p[1])<=1))continue;
++    lo=Math.max(lo,p[cross]+1);hi=Math.min(hi,p[cross]+t[cross]-2);
++   }
++   if(hi-lo+1<width)continue;
++   // Center of opening at the nearest feasible position to the outdoor anchor;
++   // indoor transitions use the overlap midpoint.
++   const maxStart=hi-width+1;
++   const target=other.at?Math.max(lo,Math.min(maxStart,other.at[cross]-(width-1)/2)):(lo+maxStart)/2;
++   const pct=maxStart===lo?0:Math.round(100*(target-lo)/(maxStart-lo));
++   const start=lo+Math.round((maxStart-lo)*pct/100);
++   const score=other.at?Math.abs(other.at[axis]-wall)+Math.abs(other.at[cross]-(start+(width-1)/2)):0;
++   faces.push({face,pct,score});
++  }
++  faces.sort((a,b)=>a.score-b.score);
++  assert.ok(faces.length>0,'ORDERED_NO_FEASIBLE_FACE');
++  assert.ok(faces.length===1||faces[0].score<faces[1].score,'ORDERED_AMBIGUOUS_FACE');
++  links.push({from:a,to:b,portal:[faces[0].face,faces[0].pct,width]});
++ }
++ const main=sequence.map(node);
++ for(let i=1;i<main.length;i++)link(main[i-1],main[i]);
++ assert.ok(Array.isArray(branches)&&branches.length<=4,'ORDERED_BRANCHES');
++ for(const br of branches){
++  assert.ok(Array.isArray(br)&&br.length===2&&Number.isInteger(br[0])&&main[br[0]]&&Number.isInteger(br[1]),'ORDERED_BRANCH');
++  const parent=sequence[br[0]],child=br[1];
++  assert.ok(Number.isInteger(parent)&&rooms[child]&&rooms[parent][0][1]===rooms[child][0][1],'ORDERED_BRANCH_LEVEL_ROOM');
++  const [o,t]=rooms[parent],[q,u]=rooms[child];
++  assert.ok([0,2].some(a=>o[a]+t[a]-1===q[a]||q[a]+u[a]-1===o[a]),'ORDERED_BRANCH_SHARED_WALL');
++  link(main[br[0]],node(br[1]));
++ }
++ assert.equal(usedRooms.size,rooms.length,'ORDERED_UNCONNECTED_ROOM');
++ return {from:main[0],to:main.at(-1),width,material,envelope:[[0,0,0],[bounds.width-1,bounds.height-1,bounds.depth-1]],spaces,links};
++}
++
++ // Secondary rooms have no separately carved corridor. Prove their existing
++ // shared-wall opening and access on the actual finished floor.
++export function proveOrderedBranches(net,rooms,itinerary,scene){
++ if(!Array.isArray(net?.sequence))return 0;
++ const branches=net.branches??[],solid=new Set(scene.primitives.map(p=>p.slice(0,3).join(',')));
++ const key=p=>p.join(','),walkable=p=>solid.has(key(p))&&[1,2,3].every(h=>!solid.has(key([p[0],p[1]+h,p[2]])));
++ const inRoom=(p,r)=>p[1]===r[0][1]&&[0,2].every(i=>p[i]>=r[0][i]+1&&p[i]<r[0][i]+r[1][i]-1);
++ const seeds=itinerary.reservation.path;
++ for(const [seqIndex,child] of branches){
++  const parent=net.sequence[seqIndex],a=rooms[parent],b=rooms[child], candidates=[];
++  for(const [room,face,off,w] of itinerary.doors){
++   if(room!==parent)continue;
++   const axis=face[1]==='x'?0:2,cross=2-axis,sign=face[0]==='+'?1:-1;
++   const [o,s]=a,wall=o[axis]+(sign>0?s[axis]-1:0);
++   if(wall!==b[0][axis]+(sign<0?b[1][axis]-1:0))continue;
++   const cells=[];
++   for(let j=0;j<w;j++){
++    const p=[...o];p[axis]=wall;p[cross]+=off+j;
++    const before=[...p],after=[...p];before[axis]-=sign;after[axis]+=sign;
++    if(!inRoom(before,a)||!inRoom(after,b))break;
++    cells.push([before,p,after]);
++   }
++   if(cells.length===w&&w>=net.width)candidates.push(cells);
++  }
++  assert.equal(candidates.length,1,'ORDERED_BRANCH_APERTURE');
++  const aperture=candidates[0];
++  assert.ok(aperture.every(row=>row.every(walkable)),'ORDERED_BRANCH_BLOCKED');
++  const queue=seeds.filter(p=>inRoom(p,a)&&walkable(p)),seen=new Set(queue.map(key));
++  const target=aperture[Math.floor(aperture.length/2)][0];
++  for(let i=0;i<queue.length;i++){
++   const [x,y,z]=queue[i];
++   for(const p of [[x-1,y,z],[x+1,y,z],[x,y,z-1],[x,y,z+1]]){
++    if(inRoom(p,a)&&walkable(p)&&!seen.has(key(p))){seen.add(key(p));queue.push(p)}
++   }
++  }
++  assert.ok(seen.has(key(target)),'ORDERED_BRANCH_UNREACHABLE');
++ }
++ return branches.length;
++}
+--- a/candidate/connection-graph.mjs
++++ b/candidate/connection-graph.mjs
+@@ -75,7 +75,7 @@
+   return aperture;
+  });
+ }
+-export function resolveConnectionGraph(rooms,graph,bounds){
++export function resolveConnectionGraph(rooms,graph,bounds,{enforceShell=false}={}){
+  assert.ok(fields(graph,'envelope,from,links,material,spaces,to,width'),'GRAPH_FIELDS');
+  const {from,to,spaces,links,width,envelope,material}=graph;
+  assert.ok(Array.isArray(spaces)&&spaces.length>=3&&spaces.length<=8&&Array.isArray(links)&&links.length<=12,'GRAPH_SIZE');
+@@ -147,7 +147,7 @@
+  const routeDoors=new Set(path.filter(e=>!e.terrain).flatMap(e=>e.pair??[e.i]));
+  const physicalDoors=resolveDoors(rooms,apertures).filter((_door,i)=>routeDoors.has(i));
+  const result=resolveItinerary(rooms,apertures,{width,envelope,material,steps},bounds,
+-  (mixed||paired.size)?candidate=>keepAuthoredShell(rooms,physicalDoors,candidate):undefined,paired);
++  (enforceShell||mixed||paired.size)?candidate=>keepAuthoredShell(rooms,physicalDoors,candidate):undefined,paired);
+  return {...result,spaceOrder:[from,...path.map(e=>e.next)]};
+ }
+ 
+--- a/candidate/review.mjs
++++ b/candidate/review.mjs
+@@ -7,6 +7,7 @@
+ import {composeReservedRoute} from './reserved-route.mjs';
+ import {proveCompiledCrossings} from './semantic-exit.mjs';
+ import {resolveConnectionGraph} from './connection-graph.mjs';
++import {lowerOrderedNetwork,proveOrderedBranches} from './ordered-network.mjs';
+ import {expandCompactDesign} from './compact-decode.mjs';
+ import {stageLightwells,proveLightwells} from './lightwells.mjs';
+ import {lowerBankedSection} from './banked-section.mjs';
+@@ -26,7 +27,7 @@
+  const {details,network,landforms=[],banked=[],facade=[],trim=[],surfaces=[],lightwells=[],...creative}=doc;
+  assert.ok(!("route" in creative)&&!("doors" in creative.design),"GRAPH_ONLY_RELATION_AUTHORITY");
+  denyAmbiguousForms(creative.design.form);
+- const itinerary=resolveConnectionGraph(creative.design.rooms,network,creative.design.bounds);
++ const itinerary=resolveConnectionGraph(creative.design.rooms,lowerOrderedNetwork(network,creative.design.rooms,creative.design.bounds),creative.design.bounds,{enforceShell:Array.isArray(network.sequence)});
+  const a=creative.design;
+  assert.ok(Array.isArray(landforms)&&landforms.length<=3&&Array.isArray(trim)&&trim.length<=12,'DRAFT_LAYER_SHAPES');
+  assert.ok(a.ops.length+trim.length<=32,'DRAFT_OPERATION_BUDGET');
+@@ -51,9 +52,10 @@
+  const {source,scene,route,detailCells}=compiled;
+  const daylightColumns=proveLightwells(scene,intake.proof,source.bounds);
+  const verifiedCrossings=proveCompiledCrossings(scene,itinerary);
++ const verifiedBranches=proveOrderedBranches(network,creative.design.rooms,itinerary,scene);
+  assert.equal(scene.worldContacts,0);
+  assert.deepEqual(scene.BuildPlan.operations,[]);
+- return {source,report:{route,verifiedCrossings,daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
++ return {source,report:{route,verifiedCrossings,...(Array.isArray(network.sequence)?{verifiedBranches}:{}),daylightColumns,spaceOrder:itinerary.spaceOrder,detailCells,rooms:roomInterior(scene.primitives,rooms),blocks:scene.primitives.length,geometrySha256:scene.geometrySha256,worldWrites:0}};
+ }
+ if(process.argv[2]==='review'){
+  const f=n=>new URL(n,import.meta.url);
+--- a/app/q4_building_prepare.py
++++ b/app/q4_building_prepare.py
+@@ -8,14 +8,14 @@
+ PIN="477c4306689d9fa62e91cefb30fa2ca877e934479f824585c5f71c7fdb56455d"
+ MIXED="candidate"
+ KINDS=("housing","terrain")
+-MIXED_DEPS=("review.mjs","compact-decode.mjs","connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs","landform.mjs","wall-insert.mjs","cross-surface.mjs","lightwells.mjs","banked-section.mjs","compact-source-boxes.mjs")
++MIXED_DEPS=("review.mjs","compact-decode.mjs","connection-graph.mjs","portal-landing.mjs","semantic-exit.mjs","reserved-route.mjs","protected-rooms.mjs","layout.mjs","explicit-spaces.mjs","closed-steps.mjs","section-sweeps.mjs","dimensioned-profile.mjs","centered-site-profile.mjs","landform.mjs","wall-insert.mjs","cross-surface.mjs","lightwells.mjs","banked-section.mjs","compact-source-boxes.mjs","ordered-network.mjs")
+ def candidate_files(kind):
+     if kind not in KINDS:raise ValueError("Unknown generation kind")
+-    return {MIXED:MIXED_DEPS+("folded.schema.json","folded.gbnf","folded-prompt-experiment.json")}
++    return {MIXED:MIXED_DEPS+("ordered.schema.json","ordered-prompt.json")}
+ def schema_path(kind):
+-    return MIXED+"/folded.schema.json"
++    return MIXED+"/ordered.schema.json"
+ def prompt_path(kind):
+-    return MIXED+"/folded-prompt-experiment.json"
++    return MIXED+"/ordered-prompt.json"
+ def reviewer_path(kind):
+     return MIXED+"/review.mjs"
+ def quality_system(system,kind):
+@@ -53,14 +53,6 @@
+ def build_messages(draft,kind,prompt,bounds,ctx=None):
+     validate_revision(ctx,bounds)
+     system=quality_system(draft["system"],kind)
+-    if kind=="housing":
+-        old="Keep distinct floor levels as an intentional outdoor approach, not an unsupported shared wall."
+-        if system.count(old)!=1:raise ValueError("Upstream connection guidance changed")
+-        system=system.replace(old,"A direct indoor link needs aligned facing walls: shared wall with equal floor Y, or adjacent wall planes one cell apart with floor Y differing by at most one. MAB computes the two aligned openings and step. For larger gaps or height differences, use a real intervening space and supported route. Never declare a direct link between detached rooms.")
+-        anchor="Aperture position is a percentage of the usable common opening span: 0 first legal start, 100 last, width exact."
+-        if system.count(anchor)!=1:raise ValueError("Upstream aperture guidance changed")
+-        system=system.replace(anchor,anchor+" For EVERY portal, the last number is width in blocks and must be at least network.width; it is NOT a coordinate. For width 3, [50,3] is a centered three-block opening. Select a feasible wall span and avoid facade inserts on that opening.")
+-        system+="\nBefore returning, trace the two actual wall planes, floor Y, overlapping wall span and width of every link. A roof intended to cover a room belongs at or above the room-top anchor, not at floor level. Check visible shape, openings and supports."
+     user={**draft["user"],"creative_request":prompt,"effectiveBoundsLimit":bounds,"previousDesign":None}
+     if ctx is not None:
+         user.update(mode="revision",previousDesign=ctx["sourceJson"],
+--- a/app/q4_runtime/bounded_facade_to_source.mjs
++++ b/app/q4_runtime/bounded_facade_to_source.mjs
+@@ -39,6 +39,7 @@
+  const requestBytes=readBounded(requestFile,1000000);
+  assert.equal(sha(requestBytes),requestSha,'REVISION_REQUEST_SHA');
+  const spec=JSON.parse(requestBytes), user=JSON.parse(spec.body.messages[1].content);
++ if(spec.body.response_format.json_schema.schema.properties.network.properties.sequence)assert.ok(Array.isArray(design.network?.sequence),"ORDERED_RESPONSE_REQUIRED");
+  assert.equal(spec.generationKind,kind);
+  assert.equal(user.creative_request,brief);
+  if(user.mode==='revision'){
+--- a/app/main.py
++++ b/app/main.py
+@@ -3686,6 +3686,8 @@
+         tools = ((Path(sys._MEIPASS) / 'app') if getattr(sys,'frozen',False)
+                  else Path(__file__).resolve().parent) / 'q4_runtime'
+         runner = candidate_root / 'graph-massing-2203' / 'qwen4-owned-desktop-replay-once.py'
++        if not runner.is_file():
++            runner = Path(os.environ['LOCALAPPDATA']) / 'DotIsolated/MAB-IntegratedComparison-1205/graph-massing-2203/qwen4-owned-desktop-replay-once.py'
+         state = self.manager.root
+         initial_head=self.history.head()
+         initial_id=initial_head['revisionId'] if initial_head else None
