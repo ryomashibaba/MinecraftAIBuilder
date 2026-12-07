@@ -8,6 +8,8 @@ import {fileURLToPath} from 'node:url';
 import {compileDesign,MATERIALS} from '../source/ai/b143-building-dsl.mjs';
 import {exportB143EducationMakeCode,reviewB143EducationMaterials,rotateB143Placement} from '../source/ai/r125-education-makecode-export.mjs';
 
+import {renderEducationSections} from './r125-education-site-sections.mjs';
+
 const axes=['width','height','depth'];
 const valid=v=>Number.isSafeInteger(v)&&v>0&&v<=2048;
 export function prepareEducationSite({design,site,verifiedPalette=null,rotationDegrees=0,includeSitePreview=false}={}){
@@ -32,7 +34,7 @@ export function prepareEducationSite({design,site,verifiedPalette=null,rotationD
   flatSupportRequiredBelowOccupiedColumns:true,
   worldIdentityVerified:false,worldContacts:0,worldWrites:0,
   constructionApproved:false};
- const render=next=>includeSitePreview?{preview:sitePreview(next,site,scene)}:{};
+ const render=next=>includeSitePreview?{preview:sitePreview(next,site,scene),sections:renderEducationSections(next,site,scene)}:{};
  if(report.status==='HOLD')return {report,code:null,...render(report)};
  let packet;
  try{
@@ -129,11 +131,12 @@ function main([source,width,height,depth,output,rotation],length){
     (rotation!==undefined&&!/^--rotate=(0|90|180|270)$/.test(rotation)))
   throw Error('Usage: node scripts/r125-education-site-fit.mjs DESIGN.json WIDTH HEIGHT DEPTH NEW_OUTPUT_DIRECTORY [--rotate=0|90|180|270]');
  const profile=new URL('../configs/r125-education-verified-palette-v26.33.json',import.meta.url);
- const {report,code,preview}=prepareEducationSite({design:readBounded(source,512*1024),includeSitePreview:true,
+ const {report,code,preview,sections}=prepareEducationSite({design:readBounded(source,512*1024),includeSitePreview:true,
   site:{width:Number(width),height:Number(height),depth:Number(depth)},verifiedPalette:readBounded(profile,16384),rotationDegrees:rotation?Number(rotation.slice(9)):0});
  // Refuse any existing output, including symlinks. Never alter the source.
  fs.mkdirSync(output);
  if(code)fs.writeFileSync(path.join(output,'MAKECODE_EDUCATION_UNAPPROVED.ts'),code,{flag:'wx'});
+ if(sections)fs.writeFileSync(path.join(output,'SITE_SECTIONS.html'),sections,{flag:'wx'});
  if(preview)fs.writeFileSync(path.join(output,'SITE_FOOTPRINT_PREVIEW.svg'),preview,{flag:'wx'});
  fs.writeFileSync(path.join(output,'SITE_FIT.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});
  const count=report.materialCoverage;
@@ -145,6 +148,7 @@ function main([source,width,height,depth,output,rotation],length){
   '入力した寸法との差: '+axes.map(a=>report.spare[a]).join(' / '),
   '素材確認済みセル: '+count.verifiedCells+' / '+count.totalCells,
   ...count.unverifiedMaterials.map(m=>m.material+' '+m.plannedCount+'セルは未確認。候補名: '+m.suggestedBlockName),
+  'SITE_SECTIONS.html をブラウザーで開くと、設計を各階・東西・南北の断面で確認できます。',
   '基準位置から東に8・南に8の角を起点とし、その下に平坦な支持面が必要です。',
   ...(report.exportLimit?['現行MakeCode出力の上限: '+report.exportLimit]:[]),
   code?'寸法と素材の確認を通過した未承認候補。施工後検査は配置ブロックと対象列の空気を別々に照合します。ワールドの空き・床・復元方法は未確認。':'不足があるため施工用コードを作っていません。',

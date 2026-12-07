@@ -56,7 +56,7 @@ test('CLI writes a review-only report when short and refuses existing output unt
   const result=run(11);
   assert.equal(result.status,0,result.stderr);
   assert.match(result.stdout,/"HOLD"/);
-  assert.deepEqual(fs.readdirSync(output),['SITE_FIT.json','SITE_FOOTPRINT_PREVIEW.svg','結果.txt']);
+  assert.deepEqual(fs.readdirSync(output),['SITE_FIT.json','SITE_FOOTPRINT_PREVIEW.svg','SITE_SECTIONS.html','結果.txt']);
   assert.equal(run(12).status,1);
   assert.equal(fs.readFileSync(input,'utf8'),bytes);
   assert.equal(JSON.parse(fs.readFileSync(path.join(output,'SITE_FIT.json'))).status,'HOLD');
@@ -236,4 +236,45 @@ test('held orientation exposes an exact plan and four offline elevations without
  assert.deepEqual(result.report.needed,{width:4,height:4,depth:6});
  assert.equal(result.report.worldWrites,0);
  assert.equal(result.report.materialCoverage.geometrySha256,compileDesign(design).geometrySha256);
+});
+
+test('interactive sections retain exact rotated air and materials without relying on a facades projection',()=>{
+ const design=structuredClone(SIMPLE_HOUSE),scene=compileDesign(design);
+ const hold=prepareEducationSite({design,site:{width:11,height:6,depth:7},verifiedPalette,
+  rotationDegrees:90,includeSitePreview:true});
+ assert.equal(hold.report.status,'HOLD');assert.equal(hold.code,null);
+ const html=hold.sections;
+ assert.match(html,/保留：施工コード出力なし/);
+ assert.match(html,/default-src 'none'/);
+ assert.doesNotMatch(html,/<script src|fetch\(|iframe|http[s]?:\/\/(?!www\.w3\.org)/);
+ const nodes=new Map();
+ const fake=()=>({listeners:{}, attrs:{},value:'',append(){},style:{},
+  setAttribute(k,v){this.attrs[k]=v},replaceChildren(){},addEventListener(k,fn){this.listeners[k]=fn}});
+ for(const key of ['axis','layer','section','prev','next','position','legend']) nodes.set(key,fake());
+ nodes.get('axis').value='y';
+ vm.runInNewContext(html.match(/<script>([\s\S]+)<\/script>/)[1],{document:{getElementById:i=>nodes.get(i),createElement:fake,createTextNode:s=>s}});
+ const selection=nodes.get('axis'),range=nodes.get('layer'),section=nodes.get('section'),text=nodes.get('position');
+ assert.match(text.textContent,/上 \+2/);
+ let n=0;
+ for(const axis of ['x','y','z']){
+  selection.value=axis;selection.listeners.change();
+  for(let layer=0;layer<=Number(range.max);layer++){
+   range.value=String(layer);range.listeners.input();
+   const positioned=scene.primitives.map(([x,y,z,m])=>[
+    scene.bounds.maxZ-z,y-scene.bounds.minY,x-scene.bounds.minX,m
+   ]);
+   const expected=positioned.filter(row=>row[{x:0,y:1,z:2}[axis]]===layer).map(([x,y,z,m])=>
+    (axis==='x'?z:x)+','+(axis==='y'?z:hold.report.needed.height-1-y)+','+m).sort();
+   const cells=[...section.innerHTML.matchAll(/data-material="(\d+)"[^>]+d="([^"]+)"/g)].flatMap(([,m,path])=>
+    [...path.matchAll(/M(\d+),(\d+)h1v1h-1z/g)].map(([,u,v])=>u+','+v+','+m)).sort();
+   assert.deepEqual(cells,expected,axis+' '+layer);
+   assert.equal(nodes.get('prev').disabled,layer===0);
+   assert.equal(nodes.get('next').disabled,layer===Number(range.max));
+   n++;
+  }
+ }
+ assert.equal(n,31);
+ assert.match(text.textContent,/入力敷地の外/);
+ assert.match(text.textContent,/南 \+19/);
+ assert.doesNotMatch(section.innerHTML,/data-site="true"/);
 });
