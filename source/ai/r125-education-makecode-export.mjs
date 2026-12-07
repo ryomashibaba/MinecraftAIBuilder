@@ -114,7 +114,7 @@ export function compactB143Cuboids(scene,{maxCuboids=2500}={}){
  return cuboids;
 }
 
-export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],provenance='UNVERIFIED_DESIGN',groundLowestLayer=false,tightVoxelEnvelope=false,columnClearance=false,rotationDegrees=0,includeSitePreview=false,verifiedPalette=null,legacyStoneFallback=false,unverifiedTestWorldPreview=false}={}){
+export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],provenance='UNVERIFIED_DESIGN',groundLowestLayer=false,tightVoxelEnvelope=false,columnClearance=false,rotationDegrees=0,includeSitePreview=false,verifyInteriorAir=false,verifiedPalette=null,legacyStoneFallback=false,unverifiedTestWorldPreview=false}={}){
  if(!design||!scene||!verifyCompiled(design,scene))fail('SOURCE_GEOMETRY_SHA_MISMATCH');
  if(!['UNVERIFIED_DESIGN','SYNTHETIC_TEST_FIXTURE','LOCAL_MODEL_CAPTURE','USER_AUTHORED'].includes(provenance))
   fail('PROVENANCE');
@@ -170,6 +170,27 @@ export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],p
    }).sort((a,b)=>a[1]-b[1]||a[2]-b[2]||a[0]-b[0])));
  const palette=resolvePalette(scene,verifiedPalette,legacyStoneFallback,unverifiedTestWorldPreview);
  const expectedCounts=MATERIALS.map(n=>palette.materialCounts[n]);
+ // The exact complement inside checked columns, independent of cuboid
+ // packing. Save runs, not voxel lists, to keep MakeCode source bounded.
+ const airRuns=[];
+ if(verifyInteriorAir){
+  const solid=new Set();
+  for(const [x,y,z] of scene.primitives){
+   const [px,pz]=rotated(x,z);
+   solid.add(key(px,y-baseY,pz));
+  }
+  for(const [x,z,top] of columns){
+   let start=-1;
+   for(let y=0;y<=top;y++){
+    if(!solid.has(key(x,y,z))){
+     if(start<0)start=y;
+    }else if(start>=0){
+     airRuns.push([x,z,start,y-1]);
+     start=-1;
+    }
+   }
+  }
+ }
  const lines=[
  '// Auto-generated B143 voxels. Not a live bridge. Test-world COPY ONLY.',
  ...(unverifiedTestWorldPreview?[
@@ -263,11 +284,26 @@ export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],p
  '            }',
  '        }',
  '    }',
+ ...(verifyInteriorAir?[
+ '    let airMismatch = 0',
+ '    let airRuns: number[][] = '+JSON.stringify(airRuns),
+ '    for (let i = 0; i < airRuns.length; i++) {',
+ '        let r = airRuns[i]',
+ '        for (let y = r[2]; y <= r[3]; y++) {',
+ '            if (!blocks.testForBlock(AIR, mabAt(r[0], y, r[1]))) airMismatch++',
+ '        }',
+ '    }'
+ ]:[]),
  '    mabBusy = false',
  '    let countMismatch = 0',
  '    for (let m = 0; m < 7; m++) if (matchedCounts[m] != mabExpectedCounts[m]) countMismatch++',
+ ...(verifyInteriorAir?[
+ '    if (mismatch == 0 && countMismatch == 0 && airMismatch == 0) player.say("Positions and material counts match. Planned interior air matches. Inspect access.")',
+ '    else player.say("HOLD: " + mismatch + " positions, " + countMismatch + " material counts, " + airMismatch + " planned air mismatch. Inspect test world and its backup.")'
+ ]:[
  '    if (mismatch == 0 && countMismatch == 0) player.say("Positions and material counts match. Inspect air/entrances/rooms.")',
- '    else player.say("HOLD: " + mismatch + " positions, " + countMismatch + " material counts mismatch. Restore world backup.")',
+ '    else player.say("HOLD: " + mismatch + " positions, " + countMismatch + " material counts mismatch. Restore world backup.")'
+ ]),
  '})'
  ];
  const code=lines.join('\n')+'\n';
@@ -281,6 +317,7 @@ export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],p
    offsetFromAnchor:[...originOffset]
   }),
   ...(includeSitePreview?{topSurface}:{}),
+  ...(verifyInteriorAir?{checksPlannedAirInFootprint:true,plannedAirChecks:clearanceCells-scene.primitives.length}:{}),
   ...(columnClearance?{clearanceMode:'SOURCE_FOOTPRINT_GROUND_TO_COLUMN_TOP',
    clearanceCells,supportCells:columns.length,
    clearanceScope:'Occupied X/Z columns only, including interior air below their highest voxel; unused columns and air above roofs are not checked'}:{}),

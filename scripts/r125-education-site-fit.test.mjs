@@ -97,7 +97,7 @@ test('rotation is explicit and retains exact dimensions, materials, and clearanc
  const design=structuredClone(SIMPLE_HOUSE);
  design.elements=[
   {id:'main',shape:'box',mode:'add',material:'stone',origin:[3,2,4],size:[5,1,2]},
-  {id:'tip',shape:'box',mode:'add',material:'glass',origin:[6,3,5],size:[2,2,1]},
+  {id:'tip',shape:'box',mode:'add',material:'glass',origin:[6,4,5],size:[2,1,1]},
   {id:'chimney',shape:'box',mode:'add',material:'stone',origin:[3,3,4],size:[1,1,1]}
  ];
  const scene=compileDesign(design), original=JSON.stringify(design);
@@ -142,9 +142,10 @@ test('rotation is explicit and retains exact dimensions, materials, and clearanc
   assert.equal(previewCells.length,tops.size);
   assert.deepEqual(new Set(previewCells),new Set(tops.keys()));
   assert.equal(report.offlineExport.clearanceCells,[...tops.values()].reduce((n,y)=>n+1+y,0));
+  assert.equal(report.offlineExport.plannedAirChecks,report.offlineExport.clearanceCells-expected.size);
   if(rotationDegrees)assert.match(report.offlineExport.placementGeometrySha256,/^[a-f0-9]{64}$/);
   if(rotationDegrees===90){
-   const run=(obstacle,missingSupport)=>{
+   const run=(obstacle,missingSupport,lateObstacle=false)=>{
     const events={},messages=[],world=new Map(),fills=[];
     const pos=(x,y,z)=>({x,y,z}), anchor=pos(44,70,-12);
     const abs=(x,y,z)=>[anchor.x+8+x,anchor.y+y,anchor.z+8+z].join(',');
@@ -163,11 +164,14 @@ test('rotation is explicit and retains exact dimensions, materials, and clearanc
     });
     events.mabset();events.mabbuild();
     if(obstacle||missingSupport){assert.equal(fills.length,0);assert.match(messages.at(-1),/Wrote zero blocks/);return;}
-    events.mabverify();assert.match(messages.at(-1),/Positions and material counts match/);
+    if(lateObstacle)world.set(abs(0,1,4),'stone');
+    events.mabverify();
+    if(lateObstacle){assert.match(messages.at(-1),/HOLD: 0 positions, 0 material counts, 1 planned air mismatch/);return;}
+    assert.match(messages.at(-1),/Positions and material counts match.*Planned interior air matches/);
     for(const [key,m] of expected)assert.equal(world.get(abs(...key.split(',').map(Number))),report.offlineExport.materialMapping[m]);
     assert.equal([...world.keys()].filter(k=>!k.includes(',69,')).length,expected.size);
    };
-   run(true,false);run(false,true);run(false,false);
+   run(true,false);run(false,true);run(false,false);run(false,false,true);
   }
  }
  assert.equal(JSON.stringify(design),original);

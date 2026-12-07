@@ -36,7 +36,7 @@ export function prepareEducationSite({design,site,verifiedPalette=null,rotationD
  let packet;
  try{
   packet=exportB143EducationMakeCode({
-   design,scene,verifiedPalette,groundLowestLayer:true,tightVoxelEnvelope:true,columnClearance:true,rotationDegrees,includeSitePreview
+   design,scene,verifiedPalette,groundLowestLayer:true,tightVoxelEnvelope:true,columnClearance:true,rotationDegrees,includeSitePreview,verifyInteriorAir:true
   });
  }catch(error){
   const limit=/^R125_EDUCATION_EXPORT_(PILOT_SIZE|VOXEL_LIMIT|TOO_MANY_CUBOIDS|MAKECODE_SOURCE_SIZE)$/.exec(error.message);
@@ -103,7 +103,7 @@ function main([source,width,height,depth,output,rotation],length){
   ...count.unverifiedMaterials.map(m=>m.material+' '+m.plannedCount+'セルは未確認。候補名: '+m.suggestedBlockName),
   '基準位置から東に8・南に8の角を起点とし、その下に平坦な支持面が必要です。',
   ...(report.exportLimit?['現行MakeCode出力の上限: '+report.exportLimit]:[]),
-  code?'寸法と素材の確認を通過した未承認候補。ワールドの空き・床・復元方法は未確認。':'不足があるため施工用コードを作っていません。',
+  code?'寸法と素材の確認を通過した未承認候補。施工後検査は配置ブロックと対象列の空気を別々に照合します。ワールドの空き・床・復元方法は未確認。':'不足があるため施工用コードを作っていません。',
   '別途承認なしに Minecraft Education で実行しないでください。'];
  fs.writeFileSync(path.join(output,'結果.txt'),lines.join('\n')+'\n',{flag:'wx'});
  console.log(JSON.stringify({status:report.status,worldWrites:0}));
