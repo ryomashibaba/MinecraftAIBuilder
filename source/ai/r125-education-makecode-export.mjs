@@ -14,7 +14,7 @@ export const PREVIEW=Object.freeze({
  glass:'glass',wood:'oak_planks',glow:'glowstone',accent:'yellow_concrete'
 });
 const validName=s=>typeof s==='string'&&/^[a-z][a-z0-9_]{1,63}$/.test(s);
-function resolvePalette(scene,profile,legacy,preview){
+function resolvePalette(scene,profile,legacy,preview,allowMissing=false){
  if(typeof legacy!=='boolean'||typeof preview!=='boolean'||
     (legacy&&profile!==null)||(preview&&(legacy||profile!==null)))
   fail('PALETTE_MODE');
@@ -39,12 +39,16 @@ function resolvePalette(scene,profile,legacy,preview){
  const materialCounts=Object.fromEntries(MATERIALS.map(n=>[n,0]));
  for(const row of scene.primitives)materialCounts[MATERIALS[row[3]]]++;
  const materialMapping=Array(MATERIALS.length).fill(null);
- const blockCounts={},used=[];
+ const blockCounts={},used=[],missing=[];
  for(let i=0;i<MATERIALS.length;i++){
   const material=MATERIALS[i],count=materialCounts[material];if(!count)continue;
   const blockName=preview?PREVIEW[material]:
    KNOWN[material]??blocks[material]?.blockName??(legacy?'stone':null);
-  if(!blockName)fail('UNVERIFIED_MATERIAL_'+material.toUpperCase());
+  if(!blockName){
+   if(!allowMissing)fail('UNVERIFIED_MATERIAL_'+material.toUpperCase());
+   missing.push({id:i,material,plannedCount:count,suggestedBlockName:PREVIEW[material]});
+   continue;
+  }
   if(!validName(blockName))fail('BAD_BLOCK_NAME');
   if(!legacy&&(materialMapping.includes(blockName)||
    (!Object.hasOwn(KNOWN,material)&&Object.values(KNOWN).includes(blockName))))
@@ -53,8 +57,24 @@ function resolvePalette(scene,profile,legacy,preview){
   blockCounts[blockName]=(blockCounts[blockName]??0)+count;
   used.push({id:i,material,blockName,plannedCount:count});
  }
- return {materialCounts,materialMapping,blockCounts,used,
+ return {materialCounts,materialMapping,blockCounts,used,missing,
   profileSha256:profile?sha(Buffer.from(JSON.stringify(profile))):null};
+}
+/**
+ * Read-only coverage for an exact fixed-B143 submission. A suggested name
+ * is not a verified mapping and is never used to generate code here.
+ */
+export function reviewB143EducationMaterials({design,scene,verifiedPalette=null}={}){
+ if(!design||!scene||!verifyCompiled(design,scene))fail('SOURCE_GEOMETRY_SHA_MISMATCH');
+ const palette=resolvePalette(scene,verifiedPalette,false,false,true);
+ return {
+  sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,
+  verifiedPaletteSha256:palette.profileSha256,
+  verifiedMaterials:palette.used,unverifiedMaterials:palette.missing,
+  totalCells:scene.primitives.length,
+  verifiedCells:palette.used.reduce((n,m)=>n+m.plannedCount,0),
+  missingCells:palette.missing.reduce((n,m)=>n+m.plannedCount,0)
+ };
 }
 const int=(x,a,b)=>Number.isSafeInteger(x)&&x>=a&&x<=b;
 
@@ -94,7 +114,7 @@ export function compactB143Cuboids(scene,{maxCuboids=2500}={}){
  return cuboids;
 }
 
-export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],provenance='UNVERIFIED_DESIGN',groundLowestLayer=false,tightVoxelEnvelope=false,columnClearance=false,verifiedPalette=null,legacyStoneFallback=false,unverifiedTestWorldPreview=false}={}){
+export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],provenance='UNVERIFIED_DESIGN',groundLowestLayer=false,tightVoxelEnvelope=false,columnClearance=false,rotationDegrees=0,includeSitePreview=false,verifiedPalette=null,legacyStoneFallback=false,unverifiedTestWorldPreview=false}={}){
  if(!design||!scene||!verifyCompiled(design,scene))fail('SOURCE_GEOMETRY_SHA_MISMATCH');
  if(!['UNVERIFIED_DESIGN','SYNTHETIC_TEST_FIXTURE','LOCAL_MODEL_CAPTURE','USER_AUTHORED'].includes(provenance))
   fail('PROVENANCE');
@@ -111,22 +131,43 @@ export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],p
  const maxX=tightVoxelEnvelope?Math.max(...scene.primitives.map(v=>v[0])):design.bounds.width-1;
  const maxY=tightVoxelEnvelope?Math.max(...scene.primitives.map(v=>v[1])):design.bounds.height-1;
  const maxZ=tightVoxelEnvelope?Math.max(...scene.primitives.map(v=>v[2])):design.bounds.depth-1;
- const b={width:maxX-minX+1,height:maxY-baseY+1,depth:maxZ-minZ+1};
+ const sourceWidth=maxX-minX+1,sourceDepth=maxZ-minZ+1;
+ // Clockwise quarter turns in the top-down X/east, Z/south plane. The
+ // measured site's minimum corner remains the origin. Rotate the draft,
+ // not the user anchor or the sealed B143 source. No flip or resampling.
+ const rotated=(x,z)=>{
+  x-=minX;z-=minZ;
+  if(rotationDegrees===90)return [sourceDepth-1-z,x];
+  if(rotationDegrees===180)return [sourceWidth-1-x,sourceDepth-1-z];
+  if(rotationDegrees===270)return [z,sourceWidth-1-x];
+  return [x,z];
+ };
+ const swap=rotationDegrees===90||rotationDegrees===270;
+ const b={width:swap?sourceDepth:sourceWidth,height:maxY-baseY+1,depth:swap?sourceWidth:sourceDepth};
  // Opt-in footprint clearance: every occupied X/Z column from the grounded
  // floor through its highest voxel, including all intervening interior air.
  // Unused columns and air above the roof are outside this clearance scope.
  const columnTops=new Map();
- if(columnClearance)for(const [x,y,z] of scene.primitives){
-  const k=key(x-minX,0,z-minZ);
+ if(columnClearance)for(const [x,y,z,m] of scene.primitives){
+  const [px,pz]=rotated(x,z);
+  const k=key(px,0,pz);
   const prior=columnTops.get(k);
-  if(!prior||y-baseY>prior[2])columnTops.set(k,[x-minX,z-minZ,y-baseY]);
+  if(!prior||y-baseY>prior[2])columnTops.set(k,[px,pz,y-baseY,m]);
  }
- const columns=[...columnTops.values()].sort((a,b)=>a[1]-b[1]||a[0]-b[0]);
+ const topSurface=[...columnTops.values()].sort((a,b)=>a[1]-b[1]||a[0]-b[0]);
+ const columns=topSurface.map(row=>row.slice(0,3));
  const clearanceCells=columnClearance?columns.reduce((n,c)=>n+c[2]+1,0):b.width*b.height*b.depth;
  if([b.width,b.height,b.depth].some(n=>!int(n,1,128))||
     clearanceCells>40000||scene.primitives.length>20000)fail('PILOT_SIZE');
- const cuboids=compactB143Cuboids(scene).map(([x,y,z,X,Y,Z,m])=>
-  [x-minX,y-baseY,z-minZ,X-minX,Y-baseY,Z-minZ,m]);
+ const cuboids=compactB143Cuboids(scene).map(([x,y,z,X,Y,Z,m])=>{
+  const [px,pz]=rotated(x,z),[qx,qz]=rotated(X,Z);
+  return [Math.min(px,qx),y-baseY,Math.min(pz,qz),Math.max(px,qx),Y-baseY,Math.max(pz,qz),m];
+ });
+ const placementGeometrySha256=rotationDegrees===0?null:sha(JSON.stringify(
+   scene.primitives.map(([x,y,z,m])=>{
+    const [px,pz]=rotated(x,z);
+    return [px,y-baseY,pz,m];
+   }).sort((a,b)=>a[1]-b[1]||a[2]-b[2]||a[0]-b[0])));
  const palette=resolvePalette(scene,verifiedPalette,legacyStoneFallback,unverifiedTestWorldPreview);
  const expectedCounts=MATERIALS.map(n=>palette.materialCounts[n]);
  const lines=[
@@ -235,13 +276,18 @@ export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],p
   status:'OFFLINE_CODE_GENERATED_ONLY',provenance,
   sourceSha256:scene.sourceSha256,geometrySha256:scene.geometrySha256,
   makecodeSourceSha256:sha(Buffer.from(code)),bounds:structuredClone(b),
+  ...(rotationDegrees===0?{}:{
+   rotationDegrees,placementGeometrySha256,placementGeometryFrame:'SITE_MINIMUM_CORNER_X_EAST_Z_SOUTH',
+   offsetFromAnchor:[...originOffset]
+  }),
+  ...(includeSitePreview?{topSurface}:{}),
   ...(columnClearance?{clearanceMode:'SOURCE_FOOTPRINT_GROUND_TO_COLUMN_TOP',
    clearanceCells,supportCells:columns.length,
    clearanceScope:'Occupied X/Z columns only, including interior air below their highest voxel; unused columns and air above roofs are not checked'}:{}),
   plannedVoxelCount:scene.primitives.length,plannedCuboids:cuboids.length,
   sourceVerticalOffset:-baseY,
   ...(tightVoxelEnvelope?{sourceHorizontalOffset:[-minX,-minZ],
-   envelopeTranslation:'EXACT_OCCUPIED_B143_VOXELS_ONLY',
+   envelopeTranslation:rotationDegrees===0?'EXACT_OCCUPIED_B143_VOXELS_ONLY':'EXACT_OCCUPIED_B143_VOXELS_THEN_ROTATED',
    originalDesignBounds:structuredClone(design.bounds)}:{}),
   materialMapping:palette.materialMapping,plannedMaterialCounts:palette.materialCounts,
   plannedBlockCounts:palette.blockCounts,usedMaterials:palette.used,
