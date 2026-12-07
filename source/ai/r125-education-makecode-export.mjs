@@ -114,6 +114,15 @@ export function compactB143Cuboids(scene,{maxCuboids=2500}={}){
  return cuboids;
 }
 
+// Transform for the same clockwise placement shown in the review and used
+// in MakeCode. Origin is the minimum corner of the rotated occupied box.
+export function rotateB143Placement(x,z,width,depth,degrees){
+ if(degrees===90)return [depth-1-z,x];
+ if(degrees===180)return [width-1-x,depth-1-z];
+ if(degrees===270)return [z,width-1-x];
+ return [x,z];
+}
+
 export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],provenance='UNVERIFIED_DESIGN',groundLowestLayer=false,tightVoxelEnvelope=false,columnClearance=false,rotationDegrees=0,includeSitePreview=false,verifyInteriorAir=false,verifiedPalette=null,legacyStoneFallback=false,unverifiedTestWorldPreview=false}={}){
  if(!design||!scene||!verifyCompiled(design,scene))fail('SOURCE_GEOMETRY_SHA_MISMATCH');
  if(!['UNVERIFIED_DESIGN','SYNTHETIC_TEST_FIXTURE','LOCAL_MODEL_CAPTURE','USER_AUTHORED'].includes(provenance))
@@ -135,13 +144,7 @@ export function exportB143EducationMakeCode({design,scene,originOffset=[8,0,8],p
  // Clockwise quarter turns in the top-down X/east, Z/south plane. The
  // measured site's minimum corner remains the origin. Rotate the draft,
  // not the user anchor or the sealed B143 source. No flip or resampling.
- const rotated=(x,z)=>{
-  x-=minX;z-=minZ;
-  if(rotationDegrees===90)return [sourceDepth-1-z,x];
-  if(rotationDegrees===180)return [sourceWidth-1-x,sourceDepth-1-z];
-  if(rotationDegrees===270)return [z,sourceWidth-1-x];
-  return [x,z];
- };
+ const rotated=(x,z)=>rotateB143Placement(x-minX,z-minZ,sourceWidth,sourceDepth,rotationDegrees);
  const swap=rotationDegrees===90||rotationDegrees===270;
  const b={width:swap?sourceDepth:sourceWidth,height:maxY-baseY+1,depth:swap?sourceWidth:sourceDepth};
  // Opt-in footprint clearance: every occupied X/Z column from the grounded

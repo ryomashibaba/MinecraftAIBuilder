@@ -56,7 +56,7 @@ test('CLI writes a review-only report when short and refuses existing output unt
   const result=run(11);
   assert.equal(result.status,0,result.stderr);
   assert.match(result.stdout,/"HOLD"/);
-  assert.deepEqual(fs.readdirSync(output),['SITE_FIT.json','結果.txt']);
+  assert.deepEqual(fs.readdirSync(output),['SITE_FIT.json','SITE_FOOTPRINT_PREVIEW.svg','結果.txt']);
   assert.equal(run(12).status,1);
   assert.equal(fs.readFileSync(input,'utf8'),bytes);
   assert.equal(JSON.parse(fs.readFileSync(path.join(output,'SITE_FIT.json'))).status,'HOLD');
@@ -116,7 +116,7 @@ test('rotation is explicit and retains exact dimensions, materials, and clearanc
   assert.equal(report.offlineExport.geometrySha256,scene.geometrySha256);
   assert.equal(report.worldWrites,0);
   assert.equal(report.constructionApproved,false);
-  const previewCells=[...preview.matchAll(/M(\d+),(\d+)h1v1h-1z/g)].map(([,x,z])=>x+','+z);
+  const previewCells=[...preview.split('data-view="from-south"')[0].matchAll(/M(\d+),(\d+)h1v1h-1z/g)].map(([,x,z])=>x+','+z);
   assert.match(preview,/No world survey, no approval/);
   const expected=new Map(), tops=new Map();
   for(const [sx,sy,sz,m] of scene.primitives){
@@ -204,4 +204,36 @@ test('CLI rotation places a previously captured Qwen design without rewriting it
   assert.deepEqual(fs.readFileSync(original),raw);
   console.log('saved capture dimensions ' + width + 'x' + height + 'x' + depth + ' -> ' + depth + 'x' + height + 'x' + width + '; ' + previous.plannedVoxelCount + ' voxels');
  }finally{fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('held orientation exposes an exact plan and four offline elevations without a MakeCode program',()=>{
+ const design=structuredClone(SIMPLE_HOUSE);
+ design.bounds={width:12,height:12,depth:12};
+ design.elements=[
+  {id:'floor',shape:'box',mode:'add',material:'stone',origin:[3,2,4],size:[6,1,4]},
+  {id:'glass',shape:'box',mode:'add',material:'glass',origin:[7,3,5],size:[1,1,1]},
+  {id:'tower',shape:'box',mode:'add',material:'glow',origin:[7,3,6],size:[1,3,1]},
+ ];
+ const result=prepareEducationSite({design,site:{width:3,height:6,depth:6},rotationDegrees:90,includeSitePreview:true,verifiedPalette});
+ assert.equal(result.code,null);
+ assert.equal(result.report.status,'HOLD');
+ assert.match(result.preview,/data-view="top"/);
+ assert.match(result.preview,/data-view="from-south"/);
+ assert.match(result.preview,/data-view="from-east"/);
+ assert.match(result.preview,/data-view="from-north"/);
+ assert.match(result.preview,/data-view="from-west"/);
+ assert.match(result.preview,/data-status="hold"/);
+ assert.match(result.preview,/Width short by 1 block/);
+ assert.match(result.preview,/glow.*mapped block not verified/);
+ // In the east-facing panel both accents share the same projected z.
+ // The nearer glass occludes only the lower voxel of the glow tower.
+ const east=result.preview.split('data-view="from-east"')[1].split('</g>')[0];
+ const pathOf=color=>east.match(new RegExp('<path d="([^"]+)" fill="'+color+'"/>'))[1];
+ assert.equal(pathOf('#92d8e6'),'M1,2h1v1h-1z');
+ assert.doesNotMatch(pathOf('#e78d38'),/M1,2/);
+ assert.match(pathOf('#e78d38'),/M1,1/);
+ assert.match(pathOf('#e78d38'),/M1,0/);
+ assert.deepEqual(result.report.needed,{width:4,height:4,depth:6});
+ assert.equal(result.report.worldWrites,0);
+ assert.equal(result.report.materialCoverage.geometrySha256,compileDesign(design).geometrySha256);
 });

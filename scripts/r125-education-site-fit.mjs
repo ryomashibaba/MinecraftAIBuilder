@@ -5,8 +5,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {compileDesign} from '../source/ai/b143-building-dsl.mjs';
-import {exportB143EducationMakeCode,reviewB143EducationMaterials} from '../source/ai/r125-education-makecode-export.mjs';
+import {compileDesign,MATERIALS} from '../source/ai/b143-building-dsl.mjs';
+import {exportB143EducationMakeCode,reviewB143EducationMaterials,rotateB143Placement} from '../source/ai/r125-education-makecode-export.mjs';
 
 const axes=['width','height','depth'];
 const valid=v=>Number.isSafeInteger(v)&&v>0&&v<=2048;
@@ -32,43 +32,87 @@ export function prepareEducationSite({design,site,verifiedPalette=null,rotationD
   flatSupportRequiredBelowOccupiedColumns:true,
   worldIdentityVerified:false,worldContacts:0,worldWrites:0,
   constructionApproved:false};
- if(report.status==='HOLD')return {report,code:null};
+ const render=next=>includeSitePreview?{preview:sitePreview(next,site,scene)}:{};
+ if(report.status==='HOLD')return {report,code:null,...render(report)};
  let packet;
  try{
   packet=exportB143EducationMakeCode({
-   design,scene,verifiedPalette,groundLowestLayer:true,tightVoxelEnvelope:true,columnClearance:true,rotationDegrees,includeSitePreview,verifyInteriorAir:true
+   design,scene,verifiedPalette,groundLowestLayer:true,tightVoxelEnvelope:true,columnClearance:true,rotationDegrees,verifyInteriorAir:true
   });
  }catch(error){
   const limit=/^R125_EDUCATION_EXPORT_(PILOT_SIZE|VOXEL_LIMIT|TOO_MANY_CUBOIDS|MAKECODE_SOURCE_SIZE)$/.exec(error.message);
   if(!limit)throw error;
-  return {report:{...report,status:'HOLD',exportLimit:limit[1]},code:null};
+  const held={...report,status:'HOLD',exportLimit:limit[1]};
+  return {report:held,code:null,...render(held)};
  }
- const {code,topSurface,...metadata}=packet;
- return {report:{...report,offlineExport:metadata},code,...(topSurface?{preview:sitePreview(report,topSurface)}:{})};
+ const {code,...metadata}=packet;
+ return {report:{...report,offlineExport:metadata},code,...render(report)};
 }
 
-// Draw the exact uppermost material in each planned column. The image
-// includes holes/empty portions and is not a survey of the Minecraft world.
+// Orthographic material views share the actual exporter coordinate convention.
+// A blocked site still gets a geometry preview, never executable output.
 const layoutColors=['#606b75','#e9e6dc','#89949e','#92d8e6','#a97247','#e78d38','#e9c54e'];
-function sitePreview({needed:{width,depth},rotationDegrees},topSurface){
- const size=Math.min(14,640/Math.max(width,depth)), w=width*size,h=depth*size;
- const paths=layoutColors.map(()=>[]);
- for(const [x,z,,m] of topSurface)paths[m].push(`M${x},${z}h1v1h-1z`);
+function sitePreview(report,site,{bounds,primitives}){
+ const {needed:{width,height,depth},rotationDegrees,originalNeeded,dimensionBlockers,materialCoverage,status}=report;
+ const layers=Object.fromEntries(['top','from-south','from-east','from-north','from-west'].map(key=>[key,new Map()]));
+ const put=(layer,u,v,h,m)=>{
+  const k=u+','+v, previous=layer.get(k);
+  if(!previous||h>previous.h)layer.set(k,{u,v,h,m});
+ };
+ for(const [sx,sy,sz,m] of primitives){
+  const [x,z]=rotateB143Placement(sx-bounds.minX,sz-bounds.minZ,originalNeeded.width,originalNeeded.depth,rotationDegrees);
+  const y=sy-bounds.minY;
+  put(layers.top,x,z,y,m);
+  put(layers['from-south'],x,height-1-y,z,m);
+  put(layers['from-east'],depth-1-z,height-1-y,x,m);
+  put(layers['from-north'],width-1-x,height-1-y,-z,m);
+  put(layers['from-west'],z,height-1-y,-x,m);
+ }
+ const size=Math.min(14,520/Math.max(width,height,depth));
+ const panel=(name,label,cols,rows,left,top)=>{
+  const paths=layoutColors.map(()=>[]);
+  for(const {u,v,m} of layers[name].values())paths[m].push(`M${u},${v}h1v1h-1z`);
+  const visibleWidth=Math.min(cols,name==='from-east'||name==='from-west'?site.depth:site.width);
+  const visibleHeight=Math.min(rows,name==='top'?site.depth:site.height);
+  const flip=name==='from-north'||name==='from-east';
+  const overlay=visibleWidth<cols||visibleHeight<rows?
+   `<rect data-site-extent="true" x="${flip?cols-visibleWidth:0}" y="${name==='top'?0:rows-visibleHeight}" width="${visibleWidth}" height="${visibleHeight}" fill="none" stroke="#b42318" stroke-width="0.35" stroke-dasharray="1 0.6"/>`:'';
+  return [`<g data-view="${name}" transform="translate(${left} ${top})">`,
+   `<text y="-8">${label} | ${cols} × ${rows}</text>`,
+   `<g transform="scale(${size})" shape-rendering="crispEdges">`,
+   `<rect width="${cols}" height="${rows}" fill="#eef1f2" stroke="#263647" stroke-width="0.12"/>`,
+   ...paths.flatMap((segments,m)=>segments.length?[`<path d="${segments.join('')}" fill="${layoutColors[m]}"/>`]:[]),overlay,'</g>','</g>'];
+ };
+ const yTop=102,ySide=yTop+depth*size+48,yBack=ySide+height*size+42,yNotes=yBack+height*size+36;
+ const axisLabel={width:'Width',height:'Height',depth:'Depth'};
+ const notes=[
+  'Top-left of the plan is 8 blocks east and 8 south of the anchor.',
+  ...dimensionBlockers.map(({axis,shortBy})=>axisLabel[axis]+' short by '+shortBy+' block'+(shortBy===1?'':'s')+' / 入力寸法不足'),
+  ...(dimensionBlockers.length?['Red dashed line: entered site limits / 入力した敷地の範囲']:[]),
+  ...materialCoverage.unverifiedMaterials.map(({material})=>material+': mapped block not verified / 施工素材は未確認'),
+  ...(report.exportLimit?['MakeCode limit: '+report.exportLimit]:[]),
+  'Blank cells are not part of the projected design. Exterior views do not verify interior access.',
+ ];
+ const present=new Set(primitives.map(p=>p[3]));
+ const legend=MATERIALS.map((name,m)=>({name,m})).filter(x=>present.has(x.m));
+ const svgWidth=Math.max(820,(width+depth)*size+95);
  return [
-  `<svg xmlns="http://www.w3.org/2000/svg" role="img" viewBox="0 0 ${Math.max(470,w+75)} ${h+129}">`,
+  `<svg xmlns="http://www.w3.org/2000/svg" role="img" data-status="${status==='HOLD'?'hold':'draft'}" viewBox="0 0 ${svgWidth} ${yNotes+notes.length*22+58}">`,
   '<title>MAB Education: offline placement preview</title>',
   '<style>text{font:13px system-ui,sans-serif;fill:#172534}</style>',
-  `<text x="20" y="21">Minecraft Education | ${width} × ${depth} | rotation ${rotationDegrees}°</text>`,
-  '<text x="20" y="42">Draft only. No world survey, no approval.</text>',
-  `<g transform="translate(24 62) scale(${size})" shape-rendering="crispEdges">`,
-  `<rect width="${width}" height="${depth}" fill="#eef1f2"/>`,
-  ...paths.flatMap((segments,m)=>segments.length?[`<path d="${segments.join('')}" fill="${layoutColors[m]}"/>`]:[]),
-  '</g>',
-  `<rect x="24" y="62" width="${w}" height="${h}" fill="none" stroke="#263647"/>`,
-  `<text x="${w+30}" y="74">E →</text>`,
-  `<text x="24" y="${h+81}">S ↓</text>`,
-  `<text x="24" y="${h+101}">Top-left: anchor +8 east and +8 south.</text>`,
-  `<text x="24" y="${h+118}">Blank = outside the planned columns.</text>`,
+  '<rect width="100%" height="100%" fill="#fff"/>',
+  `<text x="20" y="25">Minecraft Education | ${width} × ${height} × ${depth} | rotation ${rotationDegrees}°</text>`,
+  '<text x="20" y="48">Draft only. No world survey, no approval. / オフラインの未承認案</text>',
+  `<text x="20" y="70">${status==='HOLD'?'HOLD: MakeCode not exported / 施工コード出力なし':'Geometry preview only / 形状見本'}</text>`,
+  ...panel('top','真上 (right = E, down = S)',width,depth,24,yTop),
+  ...panel('from-south','南から (right = E)',width,height,24,ySide),
+  ...panel('from-east','東から (right = N)',depth,height,64+width*size,ySide),
+  ...panel('from-north','北から (right = W)',width,height,24,yBack),
+  ...panel('from-west','西から (right = S)',depth,height,64+width*size,yBack),
+  ...notes.map((note,i)=>`<text x="20" y="${yNotes+i*22}">${note}</text>`),
+  ...legend.flatMap(({name,m},i)=>[
+   `<rect x="${24+i*106}" y="${yNotes+notes.length*22+9}" width="13" height="13" fill="${layoutColors[m]}"/>`,
+   `<text x="${44+i*106}" y="${yNotes+notes.length*22+21}">${name}</text>`]),
   '</svg>',''
  ].join('\n');
 }
